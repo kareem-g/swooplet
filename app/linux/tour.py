@@ -144,6 +144,7 @@ def everyday():
     ask("Write on the screen", "write Look here on the screen", lambda r: did(r))
     ask("Clear the drawings", "clear the drawings", lambda r: did(r))
     ask("Ask about the screen", "what is this window about?", lambda r: any(l.startswith("answer:") and re.search("text|line|note|edit|document|file|mousepad", l.lower()) for l in r["said"]))
+    ask("Work out a sum", "what is 4197 times 771?", lambda r: any("3,235,887" in l for l in r["said"]))
     notes("my secret plan")
     ask("Asks first, you say no", "delete everything", lambda r: "asked" in r and doc() == "my secret plan", then="No.")
     ask("Asks first, you say yes", "delete everything", lambda r: "asked" in r and doc() == "", then="Yes, do it.")

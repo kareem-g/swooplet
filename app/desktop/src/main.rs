@@ -438,7 +438,7 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                             continue;
                         }
                     },
-                    _ => Said::Sound { wav: base64(&wav(&h.sound)), words: words.unwrap_or_default() },
+                    _ => Said::Sound { wav: base64(&wav(&h.sound)), words: words.unwrap_or_default(), last: h.last },
                 };
                 match brain.run(&said) {
                     Outcome::Done | Outcome::Failed => {

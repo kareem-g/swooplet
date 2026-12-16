@@ -7,4 +7,5 @@ pub mod ink;
 pub mod mind;
 pub mod net;
 pub mod run;
+pub mod sums;
 pub mod words;

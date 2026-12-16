@@ -20,6 +20,7 @@
 | Move around | `scroll down` · `go to the top` · `put this window on the left` |
 | Use the keyboard | `select everything` · `undo that` · `press ctrl+5` |
 | Find something by looking | `click the green circle` |
+| Work something out | `509 * 100` · `what is 12.5 percent of 840` (exact, no model needed) |
 | Ask about the screen | `what is this window about?` |
 | Be shown something | `where is the save button` |
 | Draw on the screen | `draw a red arrow at the save button` · `write Look here on the screen` |

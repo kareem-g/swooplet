@@ -2,6 +2,7 @@
 use crate::ink::{Drawing, Ink, Shape, Target, ink};
 use crate::mind::{Ask, Mind};
 use crate::net::Stopper;
+use crate::sums::sum;
 use crate::words::*;
 use std::time::{Duration, Instant};
 
@@ -95,8 +96,8 @@ pub trait Tell {
 #[derive(Clone, Debug)]
 pub enum Said {
     Text(String),
-    /// the sound (WAV in base64) and the words as far as they are known
-    Sound { wav: String, words: String },
+    /// the sound (WAV in base64), the words as far as they are known, and whether the person has finished
+    Sound { wav: String, words: String, last: bool },
 }
 impl Said {
     fn words(&self) -> &str {
@@ -105,7 +106,7 @@ impl Said {
     pub fn ask(&self) -> Ask<'_> {
         match self {
             Said::Text(t) => Ask { words: t, sound: None },
-            Said::Sound { wav, words } => Ask { words, sound: Some(wav) },
+            Said::Sound { wav, words, .. } => Ask { words, sound: Some(wav) },
         }
     }
 }
@@ -232,6 +233,20 @@ impl<H: Host, T: Tell> Brain<H, T> {
         match ink(said.words()) {
             Some(i) if i != Ink::Clear || !self.drawn.is_empty() || self.penned => return self.ink(i, deep, job),
             _ => {}
+        }
+        if let Some((what, result)) = sum(said.words()) {
+            // "509 times 1" may still become "509 times 100"
+            if matches!(said, Said::Sound { last: false, .. }) || (deep == 0 && !self.stopper.acting(job)) {
+                return Ok(false);
+            }
+            let text = format!("{what} {} {result}", if result.starts_with("about") { "is" } else { "=" });
+            if self.alone {
+                self.tell.plan(said.words(), &[]);
+                self.tell.answer(&format!("# {result}\n{text}"), true);
+            }
+            self.before = Some((said.words().into(), text.clone(), Instant::now()));
+            self.did.push(text);
+            return Ok(true);
         }
         let steps = match reflex(said.words(), &self.list.rows, &self.screen.all_apps) {
             Some(Reflex::Open(app)) => {
@@ -714,6 +729,12 @@ mod tests {
     fn without_the_model() {
         let (o, p, seen) = go("open notes", vec![], false);
         assert_eq!((o, p.did.borrow()[0].clone(), seen.len()), (Outcome::Done, Act::Open("Notes".into()), 0));
+    }
+    #[test]
+    fn sums_need_no_model() {
+        let (o, p, seen) = go("what is 509 times 100?", vec![], false);
+        assert_eq!((o, p.did.borrow().len(), seen.len()), (Outcome::Done, 0, 0));
+        assert_eq!(*p.told.borrow(), "# 50,900\n509 \u{d7} 100 = 50,900");
     }
     #[test]
     fn the_panel_shows_each_step() {

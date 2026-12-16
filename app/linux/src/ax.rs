@@ -205,7 +205,9 @@ impl Ax {
                 w.bars.lock().unwrap().push(n);
                 return vec![];
             }
-            if (deep > 0 && now & state::SHOWING == 0) || matches!(kind, role::SCROLL_BAR | role::SEPARATOR) {
+            let shown = now & state::SHOWING != 0;
+            // a tab holds its page, also when the row of tabs itself is hidden
+            if (deep > 0 && !shown && kind != role::PAGE_TAB) || matches!(kind, role::SCROLL_BAR | role::SEPARATOR) {
                 return vec![];
             }
             let editable = now & state::EDITABLE != 0;
@@ -225,7 +227,7 @@ impl Ax {
                 _ if editable && now & state::MULTI_LINE != 0 => "field",
                 _ => "",
             };
-            let whole = matches!(role, "link" | "tab" | "text" | "checkbox" | "slider" | "dropdown" | "field") || (matches!(role, "button" | "menu item" | "icon") && !name.trim().is_empty());
+            let whole = matches!(role, "link" | "text" | "checkbox" | "slider" | "dropdown" | "field") || (matches!(role, "button" | "menu item" | "icon") && !name.trim().is_empty());
             let kids = if whole { vec![] } else { self.kids(&n).await };
             let mut inside: Vec<Found> = join_all(kids.into_iter().map(|k| self.walk(k, w, deep + 1))).await.into_iter().flatten().collect();
             if role.is_empty() || now & state::SENSITIVE == 0 {
@@ -256,6 +258,14 @@ impl Ax {
                     }
                 }
                 _ => {}
+            }
+            if role == "tab" {
+                if inside.len() < 4 && inside.iter().all(|f| matches!(f.role, "button" | "icon" | "text")) {
+                    inside.clear(); // only its picture, name and close button
+                }
+                if !shown {
+                    return inside;
+                }
             }
             if role == "item" {
                 // in a row, keep what can be pressed and leave out its plain words

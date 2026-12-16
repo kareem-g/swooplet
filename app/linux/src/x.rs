@@ -119,7 +119,13 @@ impl X {
         say((|| match what {
             "close" => self.tell(w, a._NET_CLOSE_WINDOW, [0, 2, 0, 0, 0]),
             "minimize" => self.tell(w, a.WM_CHANGE_STATE, [3, 0, 0, 0, 0]),
-            "full" => full(1),
+            "full" if {
+                full(1)?;
+                (0..15).any(|_| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    self.numbers(w, a._NET_WM_STATE).contains(&a._NET_WM_STATE_MAXIMIZED_VERT)
+                })
+            } => Ok(()),
             _ => {
                 full(0)?;
                 std::thread::sleep(Duration::from_millis(60));
@@ -130,7 +136,8 @@ impl X {
                 let work = self.numbers(self.root, a._NET_WORKAREA);
                 let free = if work.len() >= 4 { Rect { x: work[0].into(), y: work[1].into(), w: work[2].into(), h: work[3].into() } } else { m };
                 let (x0, y0, x1, y1) = (free.x.max(m.x), free.y.max(m.y), (free.x + free.w).min(m.x + m.w), (free.y + free.h).min(m.y + m.h));
-                let half = ((x1 - x0) / 2.0) as i32;
+                // some windows can't be maximised: then they only get the size
+                let half = (x1 - x0) as i32 / if what == "full" { 1 } else { 2 };
                 let x = x0 as i32 + if what == "right" { half } else { 0 };
                 let wide = half - of(&f, 0) - of(&f, 1) + of(&s, 0) + of(&s, 1);
                 let high = (y1 - y0) as i32 - of(&f, 2) - of(&f, 3) + of(&s, 2) + of(&s, 3);

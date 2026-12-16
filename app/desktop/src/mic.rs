@@ -1,5 +1,6 @@
 //! The microphone: gives the brain's ears 80 ms pieces at 16,000 samples a second. It is only open while the popup listens.
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use crate::live::Part;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 use swooplet_brain::ears::{Ears, Heard, PIECE};
@@ -20,6 +21,8 @@ pub enum Order {
 }
 pub enum News {
     Level(f32),
+    /// sound for the live words
+    Live(Part),
     Heard(Heard),
     Trouble(String),
 }
@@ -61,8 +64,12 @@ impl Slower {
 }
 
 fn open(orders: &Sender<Order>) -> Result<(cpal::Stream, u32), String> {
-    let device = cpal::default_host().default_input_device().ok_or("There is no microphone")?;
-    let config = device.default_input_config().map_err(|e| format!("The microphone does not open: {e}"))?;
+    let device = cpal::default_host().default_input_device().ok_or("I can't find a microphone. You can still type")?;
+    let closed = |e: cpal::Error| {
+        eprintln!("microphone: {e}");
+        "The microphone does not open. You can still type".to_string()
+    };
+    let config = device.default_input_config().map_err(closed)?;
     let (rate, channels, format) = (config.sample_rate(), config.channels() as usize, config.sample_format());
     let (tx, broken) = (orders.clone(), orders.clone());
     let wrong = move |e: cpal::Error| {
@@ -87,8 +94,8 @@ fn open(orders: &Sender<Order>) -> Result<(cpal::Stream, u32), String> {
         cpal::SampleFormat::I32 => listen!(i32),
         f => return Err(format!("This microphone uses a format I don't know ({f})")),
     }
-    .map_err(|e| format!("The microphone does not open: {e}"))?;
-    stream.play().map_err(|e| e.to_string())?;
+    .map_err(closed)?;
+    stream.play().map_err(closed)?;
     Ok((stream, rate))
 }
 
@@ -98,6 +105,7 @@ pub fn run(tx: Sender<Order>, orders: Receiver<Order>, news: impl Fn(News)) {
     let mut mic: Option<(cpal::Stream, Slower)> = None;
     let mut sound: Vec<i16> = vec![];
     let mut deaf = Instant::now();
+    let mut sent = None; // what the live words know
     for o in orders {
         match o {
             Order::On if mic.is_none() => {
@@ -136,6 +144,12 @@ pub fn run(tx: Sender<Order>, orders: Receiver<Order>, news: impl Fn(News)) {
                     }
                     let heard = ears.feed(&piece);
                     news(News::Level(ears.level));
+                    let place = ears.place();
+                    if let Some((turn, from)) = place {
+                        let whole = place != sent;
+                        news(News::Live(Part { turn, from, whole, sound: if whole { ears.said() } else { piece } }));
+                    }
+                    sent = place;
                     if let Some(h) = heard {
                         news(News::Heard(h));
                     }

@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod engine;
 mod host;
+mod live;
 mod mic;
 mod settings;
 mod sound;
@@ -51,6 +52,9 @@ struct App {
     settings: Mutex<Settings>,
     file: PathBuf,
     mind: Mutex<Result<Mind, String>>,
+    live: live::Live,
+    /// what was wrong with the microphone
+    trouble: Mutex<String>,
 }
 impl App {
     fn set(&self) -> Settings {
@@ -69,9 +73,14 @@ impl App {
     }
 }
 
+/// For tests: with SWOOPLET_LOG set, everything the popup shows is also printed.
+fn log(what: std::fmt::Arguments) {
+    if cfg!(debug_assertions) || std::env::var_os("SWOOPLET_LOG").is_some() {
+        eprintln!("{}", what.to_string().replace('\n', " / "));
+    }
+}
 fn say(app: &AppHandle, state: &str, text: &str) {
-    #[cfg(debug_assertions)]
-    eprintln!("{state}: {text}");
+    log(format_args!("{state}: {text}"));
     let _ = app.emit_to("pill", "pill", json!({"state": state, "text": text}));
 }
 fn window(app: &AppHandle, name: &str) -> Option<WebviewWindow> {
@@ -189,6 +198,7 @@ fn submit(app: AppHandle, s: State<App>, text: String) {
 }
 #[tauri::command]
 fn talk(app: AppHandle, on: bool) {
+    app.state::<App>().trouble.lock().unwrap().clear();
     talk_now(&app, on);
 }
 #[tauri::command]
@@ -341,12 +351,14 @@ impl Tell for Popup {
         s.cue(if yes { Cue::Yes } else { Cue::No });
         yes
     }
-    fn answer(&self, text: &str, _finished: bool) {
+    fn answer(&self, text: &str, finished: bool) {
+        if finished {
+            log(format_args!("answer: {text}"));
+        }
         let _ = self.0.emit_to("card", "answer", text);
     }
     fn done(&self, did: &[String], seconds: f64) {
-        #[cfg(debug_assertions)]
-        eprintln!("done: {} ({seconds:.3} s)", did.join(", "));
+        log(format_args!("done: {} ({seconds:.3} s)", did.join(", ")));
         let _ = self.0.emit_to("pill", "pill", json!({"state": "done", "text": did.join(", "), "seconds": seconds}));
         self.0.state::<App>().cue(Cue::Done);
     }
@@ -372,13 +384,21 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
             },
             Ok(Job::Hear(h)) => {
                 let Some(h) = h.after(done.0, done.1) else { continue };
-                if let Some(Mind::Provider(_)) = &brain.mind {
-                    Popup(app.clone()).status(Kind::Sorry, "With another provider I can't hear you yet. Please type it");
-                    let _ = s.mic.send(mic::Order::Used(h.turn, h.to()));
-                    done = (h.turn, h.to());
-                    continue;
-                }
-                match brain.run(&Said::Sound { wav: base64(&wav(&h.sound)), words: String::new() }) {
+                let words = s.live.words(&h);
+                let said = match &brain.mind {
+                    // the sound stays here: a provider only gets the words, and only once the sentence is over
+                    Some(Mind::Provider(_)) => match words {
+                        _ if !h.last => continue,
+                        Some(w) if w.is_empty() => continue,
+                        Some(w) => Said::Text(w),
+                        None => {
+                            Popup(app.clone()).status(Kind::Sorry, "The part that hears words is missing. Please type it");
+                            continue;
+                        }
+                    },
+                    _ => Said::Sound { wav: base64(&wav(&h.sound)), words: words.unwrap_or_default() },
+                };
+                match brain.run(&said) {
                     Outcome::Done | Outcome::Failed => {
                         done = (h.turn, h.to());
                         let _ = s.mic.send(mic::Order::Used(done.0, done.1));
@@ -419,8 +439,13 @@ fn hear(app: &AppHandle, news: mic::News) {
         mic::News::Level(v) => {
             let _ = app.emit_to("pill", "level", v);
         }
+        mic::News::Live(p) => s.live.feed(p),
         mic::News::Trouble(e) => {
             s.talking.store(false, SeqCst);
+            // a computer without a microphone says so once, and again only when the person wants to talk
+            if std::mem::replace(&mut *s.trouble.lock().unwrap(), e.clone()) == e {
+                return say(app, "idle", "");
+            }
             say(app, "sorry", &e);
             s.cue(Cue::Sorry);
         }
@@ -435,10 +460,10 @@ fn hear(app: &AppHandle, news: mic::News) {
                 return;
             }
             // a question is open, so this is a yes or a no
-            let (app, mind) = (app.clone(), s.mind.lock().unwrap().clone());
+            let (app, mind, live) = (app.clone(), s.mind.lock().unwrap().clone(), s.live.clone());
             std::thread::spawn(move || {
-                let sound = base64(&wav(&h.sound));
-                if let Some(yes) = mind.ok().and_then(|m| m.yes_or_no(&Ask { words: "", sound: Some(&sound) }, &Stopper::default())) {
+                let (sound, words) = (base64(&wav(&h.sound)), live.words(&h).unwrap_or_default());
+                if let Some(yes) = mind.ok().and_then(|m| m.yes_or_no(&Ask { words: &words, sound: Some(&sound) }, &Stopper::default())) {
                     app.state::<App>().answer(yes);
                 }
             });
@@ -449,6 +474,7 @@ fn hear(app: &AppHandle, news: mic::News) {
 fn keep_engine(app: AppHandle, engine: engine::Engine, change: Receiver<()>) {
     let s = app.state::<App>();
     let tell = |m: Result<Mind, String>| {
+        log(format_args!("model: {}", m.as_ref().err().map_or("ready", String::as_str)));
         *s.mind.lock().unwrap() = m.clone();
         let _ = s.jobs.send(Job::Mind(m));
         let _ = app.emit_to("settings", "changed", ());
@@ -541,7 +567,16 @@ fn main() {
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let file = app.path().app_config_dir()?.join("settings.json");
             let set = Settings::load(&file);
-            app.manage(App { jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, mind: Mutex::new(Err("The model is starting".into())) });
+            let (folder, beside) = folders(app.handle());
+            let pill = app.handle().clone();
+            let live = live::Live::start(vec![beside.join("voice"), folder.join("voice")], move |w| {
+                let s = pill.state::<App>();
+                // only while the person is in the middle of it: afterwards the popup shows what is being done
+                if s.speaking.load(SeqCst) && s.asked.lock().unwrap().is_none() {
+                    let _ = pill.emit_to("pill", "pill", json!({"state": "hear", "text": w.text, "guess": w.guess}));
+                }
+            });
+            app.manage(App { live, trouble: Mutex::default(), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, mind: Mutex::new(Err("The model is starting".into())) });
             let h = app.handle().clone();
             build(&h)?;
             let item = |id: &str, name: &str, keys: Option<&str>| MenuItem::with_id(app, id, name, true, keys);

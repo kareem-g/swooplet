@@ -1,0 +1,211 @@
+#!/usr/bin/python3
+"""Uses Swooplet like a person does, on a real (invisible) desktop: types and says commands, then looks into the apps to see
+whether it really happened. `tour.py OUT` tests; `tour.py OUT film` also makes OUT/film.mp4.
+Run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" /usr/bin/python3 app/linux/tour.py OUT [film]"""
+import json, os, re, subprocess as sp, sys, tempfile, time
+import gi
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+
+out = os.path.abspath(sys.argv[1]); film = "film" in sys.argv[2:]; os.makedirs(out, exist_ok=True)
+tmp = tempfile.mkdtemp(); voice = os.environ.get("VOICE", "en_US-libritts_r-medium"); only = os.environ.get("ONLY", "")
+os.environ.update(XDG_SESSION_TYPE="x11", XDG_CURRENT_DESKTOP="XFCE", GTK_THEME="Adwaita", NO_AT_BRIDGE="0", SWOOPLET_LOG="1", RUST_BACKTRACE="1")
+os.environ.setdefault("XDG_RUNTIME_DIR", tempfile.mkdtemp()); os.chmod(os.environ["XDG_RUNTIME_DIR"], 0o700)
+def run(*a, **k): return sp.run([str(x) for x in a], capture_output=True, text=True, **k).stdout.strip()
+def start(*a, log=None): return sp.Popen([str(x) for x in a], stdout=log or sp.DEVNULL, stderr=sp.STDOUT, stdin=sp.DEVNULL)
+def until(f, most=20, every=0.25):
+    end = time.time() + most
+    while time.time() < end:
+        try:
+            if f(): return True
+        except Exception: pass
+        time.sleep(every)
+    return False
+
+# ---------- the desktop ----------
+run("convert", "-size", "1280x800", "gradient:#2b5a9b-#c98fb4", f"{tmp}/wall.png")
+start("xfwm4", "--compositor=on"); start("/usr/libexec/at-spi-bus-launcher", "--launch-immediately"); time.sleep(3); run("feh", "--no-fehbg", "--bg-fill", f"{tmp}/wall.png")
+run("pulseaudio", "--start", "--exit-idle-time=-1"); run("pactl", "load-module", "module-null-sink", "sink_name=speaker"); run("pactl", "load-module", "module-null-sink", "sink_name=voice")
+run("pactl", "set-default-sink", "speaker"); run("pactl", "set-default-source", "voice.monitor")
+with open(os.path.expanduser("~/.asoundrc"), "w") as f: f.write("pcm.!default pulse\nctl.!default pulse\n")
+run("gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus", "--method", "org.freedesktop.DBus.Properties.Set", "org.a11y.Status", "IsEnabled", "<true>")
+Atspi.init()
+
+def app(name):
+    d = Atspi.get_desktop(0)
+    for i in range(d.get_child_count()):
+        a = d.get_child_at_index(i)
+        if a and name in (a.get_name() or "").lower(): return a
+def every(n, deep=0):
+    if n is None or deep > 25: return
+    yield n
+    for i in range(min(n.get_child_count(), 300)): yield from every(n.get_child_at_index(i), deep + 1)
+def part(name, role): return next((n for n in every(app(name)) if n.get_role_name() in role and n.get_state_set().contains(Atspi.StateType.SHOWING)), None)
+def words_of(n): return Atspi.Text.get_text(n, 0, -1) if n else ""
+def doc(): return words_of(part("mousepad", ("text",)))
+def caret(): return Atspi.Text.get_caret_offset(part("mousepad", ("text",)))
+def down(): return max((Atspi.Value.get_current_value(n) for n in every(app("mousepad")) if n.get_role_name() == "scroll bar"), default=0)
+def calc(): return " ".join(words_of(n) or n.get_name() or "" for n in every(app("calculator")) if n.get_role_name() in ("text", "entry", "label", "static"))
+def window(kind):
+    i = run("xdotool", "search", "--onlyvisible", "--class", kind).split()
+    g = [dict(l.split("=") for l in run("xdotool", "getwindowgeometry", "--shell", w).splitlines()) for w in i]
+    g = [{k: int(v) for k, v in x.items()} for x in g if int(x.get("WIDTH", 0)) > 100]
+    for x in g:                                         # without the shadow
+        e = re.findall(r"\d+", run("xprop", "-id", x["WINDOW"], "_GTK_FRAME_EXTENTS").split("=")[-1]) if x else []
+        if len(e) == 4: l, r, t, b = map(int, e); x["X"] += l; x["Y"] += t; x["WIDTH"] -= l + r; x["HEIGHT"] -= t + b
+    return g[-1] if g else None
+def left(kind): w = window(kind); return w and w["X"] < 100 and w["WIDTH"] < 760
+def right(kind): w = window(kind); return w and w["X"] > 560
+def saved(): return open(f"{tmp}/notes.txt").read()
+
+def end(*names):
+    for n in names: run("pkill", "-x", n)
+    time.sleep(0.6)
+def notes(text):
+    end("mousepad", "gnome-calculator", "soffice.bin"); open(f"{tmp}/notes.txt", "w").write(text); start("mousepad", f"{tmp}/notes.txt"); until(lambda: app("mousepad") and part("mousepad", ("text",))); time.sleep(1.2)
+def lines300(): notes("\n".join(f"line {i}" for i in range(1, 301)))
+def nothing(): end("mousepad", "gnome-calculator", "soffice.bin")
+SHAPES = """
+import tkinter as t
+w=t.Tk();w.title("Shapes");w.geometry("640x460+90+60");c=t.Canvas(w,bg="white");c.pack(fill="both",expand=True);s=t.Label(w,text="Nothing pressed",font=("DejaVu Sans",16));s.pack()
+def hit(n):
+    def f(e): s.config(text=n+" pressed");open(%r,"w").write(n)
+    return f
+for n,k,x,y in [("green circle","oval",90,60),("red square","rect",380,50),("blue circle","oval",400,250),("yellow square","rect",100,260)]:
+    i=(c.create_oval if k=="oval" else c.create_rectangle)(x,y,x+120,y+120,fill=n.split()[0],outline="");c.tag_bind(i,"<Button-1>",hit(n))
+w.mainloop()""" % f"{tmp}/shape"
+def shapes():
+    nothing(); open(f"{tmp}/shape", "w").close(); open(f"{tmp}/shapes.py", "w").write(SHAPES); start("/usr/bin/python3", f"{tmp}/shapes.py"); time.sleep(2.5)
+def sheet(): nothing(); run("pkill", "-f", "shapes.py"); start("soffice", "--calc", "--norestore", "--nologo"); until(lambda: window("libreoffice"), 60); time.sleep(6)
+def cell(x, y):
+    run("xdotool", "key", "ctrl+Home", *["Right"] * x, *["Down"] * y, "ctrl+c"); time.sleep(1); return run("xclip", "-o", "-selection", "clipboard")
+
+# ---------- Swooplet ----------
+log = open(f"{out}/app.log", "w"); swooplet = start("swooplet", log=log)
+def said(): return [l for l in open(f"{out}/app.log", errors="replace").read().splitlines() if not l.startswith("ALSA")]
+def popup(): return next((w for w in run("xdotool", "search", "--onlyvisible", "--name", "^Swooplet$").split()), None)
+def show():
+    if not popup(): start("swooplet").wait(); until(popup, 8)
+    run("xdotool", "windowactivate", "--sync", popup() or 0, timeout=10); time.sleep(0.3)
+def speak(text, wait=True):
+    f = f"{tmp}/say{abs(hash(text))}.wav"
+    if not os.path.exists(f): sp.run([os.environ.get("PIPER", "piper"), "-m", voice, "--data-dir", os.environ.get("VOICES", "."), "-f", f, "--", text], capture_output=True)
+    a = start("paplay", "-d", "speaker", f); b = start("paplay", "-d", "voice", f)
+    if wait: a.wait(); b.wait()
+ANSWER = re.compile(r"^(done|sorry|ask): ?(.*)"); begin = time.time(); film_p = None; R = []
+def now(): return time.time() - begin
+def ask(title, text, check, how="type", then=None, most=170, kind="one"):
+    """then: what to answer to a question, "yes" or "no", said aloud"""
+    r = {"kind": kind, "title": title, "words": text, "how": how}
+    if how == "say":
+        if popup(): start("swooplet").wait(); time.sleep(0.6)
+        show(); time.sleep(0.5)
+    else: show()
+    n = len(said()); r["t0"] = now()
+    if how == "say": speak(text)
+    else: run("xdotool", "type", "--delay", "28", text); time.sleep(0.4); run("xdotool", "key", "Return")
+    r["t1"] = now(); answer = lambda a: [m for m in map(ANSWER.match, said()[n:]) if m][a:]
+    until(lambda: answer(0), most, 0.1); got = answer(0)
+    if then and got and got[0][1] == "ask":
+        r["asked"] = got[0][2]; time.sleep(0.8); speak(then); until(lambda: answer(1), 60, 0.1); got = answer(1)
+    r["t2"] = now(); r["took"] = round(r["t2"] - r["t1"], 1); r["said"] = [l for l in said()[n:] if not l.startswith(("idle", "listen"))][-6:]
+    time.sleep(1.2)
+    try: r["ok"] = bool(until(lambda: check(r), 4))
+    except Exception as e: r["ok"] = False; r["error"] = repr(e)
+    time.sleep(1.0); r["t3"] = now(); run("import", "-window", "root", f"{out}/{len(R) + 1:02d}.jpg"); R.append(r)
+    print(("ok    " if r["ok"] else "FAIL  ") + f"{title}: {text!r} {r['took']} s | {' | '.join(r['said'][-3:])}"[:420], flush=True)
+    json.dump(R, open(f"{out}/results.json", "w"), indent=1)
+def did(r, *w): s = " ".join(r["said"]).lower(); return all(x.lower() in s for x in w) and "done:" in s
+
+def everyday():
+    nothing()
+    ask("Open an app", "open the calculator", lambda r: window("calculator"))
+    ask("Press a button", "press the seven button", lambda r: "7" in calc())
+    ask("Move a window", "put this window on the right side", lambda r: right("calculator"))
+    notes("")
+    ask("Write a list", "make me a grocery list with milk, eggs, bread and two lemons", lambda r: all(w in doc().lower() for w in ("milk", "egg", "bread", "lemon")))
+    ask("Keys", "select everything", lambda r: did(r))
+    ask("Keys", "cut it", lambda r: doc().strip() == "")
+    ask("Keys", "undo that", lambda r: "milk" in doc().lower())
+    notes("")
+    ask("Type exact words", "type Meeting at 10:30 with Lena & Omar, room #4", lambda r: "Meeting at 10:30 with Lena & Omar, room #4" in doc())
+    ask("Use a menu", "turn on the line numbers", lambda r: run("gsettings", "get", "org.xfce.mousepad.preferences.view", "show-line-numbers") == "true" or did(r, "line numbers"))
+    notes("")
+    ask("Write an email", "write an email to Sam that I will be ten minutes late", lambda r: "sam" in doc().lower() and ("10" in doc() or "ten" in doc().lower()) and len(doc()) > 40)
+    lines300(); at = down()
+    ask("Scroll", "scroll down a bit", lambda r: down() > at)
+    ask("Scroll", "take me to the very end", lambda r: caret() > 2000 or down() > 4000)
+    ask("Scroll", "go back to the top", lambda r: caret() < 10 or down() < 5)
+    ask("Show where something is", "where is the file menu", lambda r: did(r))
+    ask("Draw", "draw a red arrow at the middle of the screen", lambda r: did(r, "arrow"))
+    ask("Draw", "circle the top left corner in blue", lambda r: did(r, "circle"))
+    ask("Write on the screen", "write Look here on the screen", lambda r: did(r))
+    ask("Clear the drawings", "clear the drawings", lambda r: did(r))
+    ask("Ask about the screen", "what is this window about?", lambda r: any(l.startswith("answer:") and re.search("text|line|note|edit|document|file|mousepad", l.lower()) for l in r["said"]))
+    notes("my secret plan")
+    ask("Asks first, you say no", "delete everything", lambda r: "asked" in r and doc() == "my secret plan", then="No.")
+    ask("Asks first, you say yes", "delete everything", lambda r: "asked" in r and doc() == "", then="Yes, do it.")
+    lines300(); at = down()
+    ask("By voice", "Scroll down.", lambda r: down() > at, how="say")
+    ask("By voice", "Open the calculator.", lambda r: window("calculator"), how="say")
+    notes("")
+    ask("By voice", "Make a shopping list with apples, rice and olive oil.", lambda r: all(w in doc().lower() for w in ("apple", "rice", "oil")), how="say")
+    shapes(); pressed = lambda: open(f"{tmp}/shape").read()
+    ask("Find it by looking", "click the green circle", lambda r: pressed() == "green circle")
+    ask("Find it by looking", "click the yellow square", lambda r: pressed() == "yellow square")
+    run("pkill", "-f", "shapes.py")
+    if run("which", "soffice"):
+        sheet(); ask("Spreadsheet", "go to cell B3 and type 25", lambda r: cell(1, 2) == "25")
+def long():
+    nothing(); L = dict(kind="long", most=420)
+    ask("5 steps: calculate", "open the calculator, then press 7, then press times, then press 8, then press equals", lambda r: "56" in calc(), **L)
+    notes("First line")
+    ask("4 steps: add and save", "go to the end of the document, then press enter, then type Buy batteries, then save the file", lambda r: saved().split() == "First line Buy batteries".split(), **L)
+    ask("4 steps: two windows", "put this window on the left, then open the calculator, then put the window on the right", lambda r: left("mousepad") and right("calculator"), **L)
+    notes("one two three\n")
+    ask("5 steps: copy", "select everything, then copy it, then go to the end of the document, then paste it, then save it", lambda r: saved().split() == "one two three one two three".split(), **L)
+    notes("")
+    ask("4 steps: list and layout", "make a shopping list with rice and apples, then save it, then put the window on the left, then go to the top", lambda r: "rice" in saved().lower() and "apple" in saved().lower() and left("mousepad"), **L)
+    ask("10 steps: two apps", "open the calculator, then press 1, then press 2, then press plus, then press 3, then press equals, then put the window on the right, then open mousepad, then go to the end, then type The answer is 15", lambda r: "The answer is 15" in doc() and "15" in calc() and right("calculator"), **L)
+    nothing()
+    ask("In your own words", "open the calculator and work out 12 plus 30", lambda r: "42" in calc(), **L)
+
+ready = until(lambda: any(l.startswith("model: ready") for l in said()), 240, 1); print("model ready" if ready else "THE MODEL DID NOT START", [l for l in said() if l.startswith("model")], f"{now():.0f} s", flush=True)
+assert swooplet.poll() is None, "\n".join(said()[-30:])
+if film:
+    raw = f"{tmp}/raw.mkv"; begin = time.time()
+    film_p = sp.Popen(["ffmpeg", "-loglevel", "error", "-y", "-thread_queue_size", "512", "-f", "x11grab", "-framerate", "12", "-video_size", "1280x800", "-i", os.environ["DISPLAY"], "-thread_queue_size", "512", "-f", "pulse", "-i", "speaker.monitor", "-c:v", "libx264", "-preset", "ultrafast", "-qp", "20", "-c:a", "aac", raw], stdin=sp.PIPE); time.sleep(1.5)
+if only != "long": everyday()
+if only != "everyday": long()
+use = run("ps", "-eo", "rss=,comm="); print("memory in MB:", {l.split()[1]: int(l.split()[0]) // 1024 for l in use.splitlines() if re.search("swooplet|llama|WebKit", l)})
+for k in ("one", "long"):
+    a = [r for r in R if r["kind"] == k]
+    if a: print(f"{'everyday' if k == 'one' else 'long tasks'}: {sum(r['ok'] for r in a)} of {len(a)} right, middle time {sorted(r['took'] for r in a)[len(a) // 2]} s")
+if film: film_p.communicate(b"q", timeout=60)
+swooplet.terminate(); time.sleep(3); nothing(); print("left over:", run("pgrep", "-l", "llama-server") or "nothing")
+
+# ---------- the film: waiting is shown faster, and says so ----------
+if film:
+    font = "/usr/share/fonts/truetype/dejavu/DejaVuSans%s.ttf"; parts = []
+    def clip(a, b, fast, top, low, colour="white"):
+        i = len(parts); f = f"{tmp}/p{i:03d}.mp4"; long_ = max(0.2, b - a)
+        for n, t in (("a", top), ("b", low)): open(f"{tmp}/{n}{i}.txt", "w").write(t)
+        v = f"setpts=(PTS-STARTPTS)/{fast},fps=24,pad=1280:896:0:96:color=0x15171c,drawtext=fontfile={font % '-Bold'}:textfile={tmp}/a{i}.txt:x=28:y=18:fontsize=26:fontcolor=white,drawtext=fontfile={font % ''}:textfile={tmp}/b{i}.txt:x=28:y=58:fontsize=19:fontcolor={colour},format=yuv420p"
+        sound = "asetpts=PTS-STARTPTS" if fast == 1 else "volume=0"
+        sp.run(["ffmpeg", "-loglevel", "error", "-y", "-ss", f"{a:.2f}", "-t", f"{long_:.2f}", "-i", raw, "-vf", v, "-af", f"{sound},aresample=44100,apad", "-t", f"{long_ / fast:.2f}", "-c:v", "libx264", "-crf", "23", "-preset", "fast", "-c:a", "aac", "-ac", "2", f], check=True); parts.append(f)
+    def card(text, secs=4):
+        i = len(parts); f = f"{tmp}/p{i:03d}.mp4"; open(f"{tmp}/c{i}.txt", "w").write(text)
+        sp.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=0x15171c:s=1280x896:r=24", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-vf", f"drawtext=fontfile={font % ''}:textfile={tmp}/c{i}.txt:x=90:y=(h-text_h)/2:fontsize=30:line_spacing=16:fontcolor=white,format=yuv420p", "-t", str(secs), "-c:v", "libx264", "-crf", "23", "-c:a", "aac", f], check=True); parts.append(f)
+    off = 0.0
+    good = lambda k: f"{sum(r['ok'] for r in R if r['kind'] == k)} of {sum(r['kind'] == k for r in R)}"
+    card("Swooplet - test with the trial model\n\nEverything here runs offline on a small GitHub computer\nwithout a graphics chip, so the model is slow.\nWaiting is sped up. The real time is always shown.", 6)
+    for i, r in enumerate(R):
+        if r["kind"] == "long" and (i == 0 or R[i - 1]["kind"] == "one"): card("Long tasks\n\nSeveral steps from one sentence", 3)
+        how = "says" if r["how"] == "say" else "types"; top = f"{i + 1}/{len(R)}  {r['title']}"; q = r["words"] if len(r["words"]) < 100 else r["words"][:97] + "..."
+        wait = r["t2"] - r["t1"]; aim = 3.0 if r["kind"] == "one" else 12.0; fast = round(max(1.0, wait / aim), 1)
+        clip(r["t0"] - off, r["t1"] - off, 1, top, f"The person {how}: {q}")
+        clip(r["t1"] - off, r["t2"] - off, fast, top, f"{q}" if fast == 1 else f"Working, shown {fast:g} times faster")
+        clip(r["t2"] - off, r["t3"] - off, 1, top, f"{'Worked' if r['ok'] else 'Went wrong'}. It took {r['took']:g} s here", "0x7ee2a8" if r["ok"] else "0xff9b8f")
+    card(f"Everyday commands: {good('one')} worked\nLong tasks: {good('long')} worked\n\nTrial model. The final one is still training.", 5)
+    open(f"{tmp}/all.txt", "w").write("".join(f"file '{p}'\n" for p in parts))
+    sp.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", f"{tmp}/all.txt", "-c", "copy", "-movflags", "+faststart", f"{out}/film.mp4"], check=True); print("film:", os.path.getsize(f"{out}/film.mp4") // 1000000, "MB")

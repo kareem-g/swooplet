@@ -60,6 +60,8 @@ impl Linux {
         let mut old = self.front.borrow_mut();
         match self.ahead(ax) {
             Some(f) => *old = Some(f),
+            // another program is in front that does not say what is in it: then only looking helps
+            None if self.x.as_ref().is_some_and(|x| x.front().is_some()) => *old = None,
             None if old.as_ref().is_some_and(|f| ax.gone(&f.1)) => *old = None,
             None => {}
         }
@@ -203,6 +205,9 @@ impl Linux {
                     };
                     if quiet {
                         return Ok(());
+                    }
+                    if ax.gone(&n) {
+                        return Err("That is gone".into()); // never click on whatever is there now
                     }
                 }
                 let p = self.place(spot)?;

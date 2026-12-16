@@ -62,6 +62,14 @@ impl Ears {
     pub fn reset(&mut self) {
         *self = Ears { floor: self.floor, turn: self.turn + 1, ..Default::default() };
     }
+    /// The sentence that is being said and how much of it is done. None while it is quiet.
+    pub fn place(&self) -> Option<(u64, usize)> {
+        self.on.then_some((self.turn, self.gone))
+    }
+    /// Everything that was said and is not done yet.
+    pub fn said(&self) -> Vec<i16> {
+        self.said.concat()
+    }
     fn pause(&self, last: bool) -> Option<Heard> {
         Some(Heard::Pause(Speech { sound: self.said.concat(), turn: self.turn, from: self.gone, last }))
     }

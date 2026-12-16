@@ -36,6 +36,12 @@ jobs:
           cp -L "$from/llama-server" "$from"/*.so* app/desktop/engine/
           find all -iname 'LICENSE*' -exec cp {} app/desktop/engine/ \;
           ls -la app/desktop/engine && app/desktop/engine/llama-server --version
+      - name: Live words (Earlybird-29M, MIT)
+        run: |
+          mkdir -p app/desktop/voice && cd app/desktop/voice
+          for f in earlybird.safetensors tokenizer.json LICENSE NOTICE; do curl -fsSL --retry 8 --retry-all-errors --retry-delay 10 -o "$f" "https://huggingface.co/sahilmahendrakar/Earlybird-29M/resolve/b24d6bd6b92ab2a0ef31e438b775662d495c0860/$f"; done
+          echo "ef56c731f5270515e27f2fbd32a95b86b47b34874a58fccd1800d4f154695be2  earlybird.safetensors" | sha256sum -c
+          echo "3f8d7c0b5de24149c35ed0a56d88af2ab2a2a0b6c25a90448efa802b074ab987  tokenizer.json" | sha256sum -c
       - name: Tests
         working-directory: app
         run: |
@@ -67,4 +73,5 @@ jobs:
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           deb=$(ls app/target/release/bundle/deb/*.deb) && dpkg-deb -I "$deb" && sha256sum "$deb"
-          gh release create "test-${{ github.run_number }}" "$deb" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Linux test ${{ github.run_number }}" --notes "Built from $GITHUB_SHA"
+          { echo "Swooplet for Linux (Debian, Ubuntu, Mint; 64-bit). Install: \`sudo apt install ./$(basename "$deb")\`"; echo; echo "Tried on a real desktop (X11) before this release:"; echo; cat out/report.md; } > notes.md
+          gh release create "test-${{ github.run_number }}" "$deb" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Linux test ${{ github.run_number }}" --notes-file notes.md

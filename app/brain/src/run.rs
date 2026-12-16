@@ -102,6 +102,10 @@ pub enum Outcome {
     Stopped,
     Failed,
 }
+/// How often the model may pass on the rest of a request.
+const MOST: u32 = 24;
+/// what is shown after the person said no
+const LEFT: &str = "Left it alone";
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
     /// ask before deleting, sending, buying or publishing
@@ -185,6 +189,8 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 Outcome::Done
             }
             Err(Stop(why)) => {
+                // part of it was done: say where it ended
+                let why = if self.did.is_empty() { why } else { format!("{why}. Done before that: {}", self.did.join(", ")) };
                 self.tell.status(Kind::Sorry, &why);
                 Outcome::Failed
             }
@@ -192,7 +198,14 @@ impl<H: Host, T: Tell> Brain<H, T> {
     }
     /// One request. False with nothing done: the sentence is not finished yet.
     fn one(&mut self, said: &Said, deep: u32, job: u64) -> Go {
+        if let Said::Text(t) = said {
+            let parts = steps_in(t);
+            if parts.len() > 1 {
+                return self.each(&parts, deep, job);
+            }
+        }
         self.see_screen();
+        self.list = make_list_for(&self.screen, said.words());
         match ink(said.words()) {
             Some(i) if i != Ink::Clear || !self.drawn.is_empty() || self.penned => return self.ink(i, deep, job),
             _ => {}
@@ -223,6 +236,29 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         Ok(true)
     }
+    /// A long request, step by step. The screen is read again before each step.
+    fn each(&mut self, parts: &[String], deep: u32, job: u64) -> Go {
+        if deep == 0 && !self.stopper.acting(job) {
+            return Ok(false);
+        }
+        for (i, p) in parts.iter().enumerate() {
+            if i > 0 {
+                self.host.settle();
+            }
+            let before = self.did.len();
+            let ok = self.stopper.alive(job) && self.one(&Said::Text(p.clone()), deep + 1, job)?;
+            if !self.stopper.alive(job) {
+                return Ok(false);
+            }
+            if self.did.len() == before {
+                return Err(Stop(format!("I don't know how to do this step: {p}")));
+            }
+            if !ok || self.did.last().is_some_and(|d| d == LEFT) {
+                return Ok(false); // the person said no, or the rest was not understood
+            }
+        }
+        Ok(true)
+    }
     fn act(&mut self, a: Act) -> Result<(), String> {
         self.did.push(in_words(&a));
         if !self.options.practice {
@@ -237,7 +273,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
         if !self.options.careful || self.options.practice || !risky(what) || self.tell.confirm(what) {
             return true;
         }
-        self.did.push("Left it alone".into());
+        self.did.push(LEFT.into());
         false
     }
     fn row(&self, n: usize) -> Result<Row, Stop> {
@@ -306,8 +342,8 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 self.did.push(format!("Went to {c}"));
             }
             Step::Next(words) => {
-                if deep > 3 {
-                    return Ok(false);
+                if deep > MOST {
+                    return Err(Stop("That has too many steps for me".into()));
                 }
                 self.host.settle();
                 if !self.stopper.alive(job) {
@@ -666,6 +702,20 @@ mod tests {
         let (o, p, seen) = go("open notes and write hi", vec!["click 006\nnext write hi", "type hi"], false);
         assert_eq!((o, p.did.borrow().clone()), (Outcome::Done, vec![Act::Open("Notes".into()), Act::Type("hi".into(), false)]));
         assert!(seen[1]["prompt"].as_str().unwrap().contains("The person said: write hi<"));
+    }
+    #[test]
+    fn long_tasks() {
+        // twelve steps, of which the model answers only those that no rule knows
+        let (o, p, seen) = go("open notes, then scroll down, then make it bold, then press enter, then copy that, then paste it, then undo that, then scroll up, then go to the top, then save this, then turn on the dark mode, then select all", vec!["click 001", "set 004 on"], false);
+        assert_eq!((o, p.did.borrow().len(), seen.len()), (Outcome::Done, 12, 2));
+        // the model may also pass on the rest itself, more often than five times
+        let (o, p, _) = go("do the thing", vec!["key tab\nnext again"; 8].into_iter().chain(["key tab"]).collect(), false);
+        assert_eq!((o, p.did.borrow().len()), (Outcome::Done, 9));
+        let (o, p, _) = go("open notes, then press the blue bird, then save this", vec!["wait"], false);
+        assert_eq!((o, p.did.borrow().len()), (Outcome::Failed, 1));
+        assert_eq!(*p.told.borrow(), "I don't know how to do this step: press the blue bird. Done before that: Opened Notes");
+        let (o, p, _) = go("open notes, then delete it, then save this", vec!["click 003"], false);
+        assert_eq!((o, p.did.borrow().len(), p.asked.borrow().len()), (Outcome::Done, 1, 1), "after a no, the rest is left alone too");
     }
     #[test]
     fn writes_and_answers() {

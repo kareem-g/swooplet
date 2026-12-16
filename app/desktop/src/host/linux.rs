@@ -24,6 +24,8 @@ pub fn show(w: &WebviewWindow, key: bool) {
         if key {
             g.present_with_time(gtk::gdk::ffi::GDK_CURRENT_TIME as u32);
             let _ = x.set_focus();
+            // the page inside has to have the keyboard too, also the very first time
+            let _ = x.with_webview(|v| v.inner().grab_focus());
         }
     });
 }

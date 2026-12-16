@@ -22,10 +22,24 @@ const TURN: usize = 32;
 
 // ---------- numbers ----------
 
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let (mut sum, x, y) = ([0f32; 32], a.chunks_exact(32), b.chunks_exact(32));
+    let rest: f32 = x.remainder().iter().zip(y.remainder()).map(|(a, b)| a * b).sum();
+    for (x, y) in x.zip(y) {
+        for i in 0..32 {
+            sum[i] += x[i] * y[i];
+        }
+    }
+    rest + sum.iter().sum::<f32>()
+}
 /// c = a · bᵀ with rows of `k` numbers each
 fn rows_by_rows(a: &[f32], b: &[f32], k: usize, c: &mut [f32]) {
     let (m, n) = (a.len() / k, b.len() / k);
     assert_eq!(c.len(), m * n);
+    if m < 5 {
+        // for a few rows, sorting `b` for the fast way below would take longer than the work itself
+        return a.chunks(k).zip(c.chunks_mut(n)).for_each(|(a, c)| c.iter_mut().zip(b.chunks(k)).for_each(|(c, b)| *c = dot(a, b)));
+    }
     // the sizes are checked above, so this stays inside the three slices
     unsafe { matrixmultiply::sgemm(m, k, n, 1.0, a.as_ptr(), k as isize, 1, b.as_ptr(), 1, k as isize, 0.0, c.as_mut_ptr(), n as isize, 1) }
 }
@@ -268,13 +282,14 @@ impl Stream {
     /// Takes sound (16,000 samples a second) and gives the words when there is something new.
     pub fn feed(&mut self, sound: &[i16]) -> Option<Words> {
         self.left.extend(sound.iter().map(|&s| s as f32 / 32768.0));
-        let mut new = false;
-        while self.left.len() >= STEP {
-            let x: Vec<f32> = self.left.drain(..STEP).collect();
-            self.step(&x, true);
-            new = true;
+        let n = self.left.len() / STEP * STEP;
+        if n == 0 {
+            return None;
         }
-        new.then(|| self.words())
+        // all of it in one step: that gives the same words, also when the computer is too slow for every 80 ms
+        let x: Vec<f32> = self.left.drain(..n).collect();
+        self.step(&x, true);
+        Some(self.words())
     }
     /// All the words of a whole recording at once.
     pub fn all(b: Arc<Bird>, sound: &[i16]) -> Words {

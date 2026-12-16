@@ -100,7 +100,17 @@ pub fn tidy(s: &str) -> String {
     if s.chars().count() > 40 { s.chars().take(40).collect::<String>().trim().to_string() } else { s }
 }
 
+/// Are these words about this menu? "turn on the line numbers" is about "View > Line Numbers".
+fn about(words: &str, menu: &str) -> bool {
+    let name = plain_words(menu.rsplit(" > ").next().unwrap_or(menu));
+    name.len() > 4 && name.split_whitespace().all(|w| words.contains(&format!(" {w} ")))
+}
 pub fn make_list(screen: &Screen) -> List {
+    make_list_for(screen, "")
+}
+/// `words`: what the person said. The menus they speak about are always on the list.
+pub fn make_list_for(screen: &Screen, words: &str) -> List {
+    let words = plain_words(words);
     let mut rows: Vec<Row> = Vec::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut add = |id: u64, role: &'static str, name: &str, value: &str| -> bool {
@@ -118,7 +128,7 @@ pub fn make_list(screen: &Screen) -> List {
         true
     };
     // the menus people use most come first when there are too many, but they keep their order
-    let rank = |m: &str| COMMON_MENUS.iter().position(|c| c.eq_ignore_ascii_case(m)).unwrap_or(99);
+    let rank = |m: &str| if about(&words, m) { 0 } else { COMMON_MENUS.iter().position(|c| c.eq_ignore_ascii_case(m)).map_or(99, |i| i + 1) };
     let mut menus: Vec<(usize, usize, String)> = screen.menus.iter().enumerate().map(|(i, m)| (rank(&tidy(m)), i, tidy(m))).collect();
     menus.sort();
     menus.truncate(MOST_MENUS);
@@ -319,6 +329,41 @@ pub fn enter_sends(app: &str) -> bool {
 
 // ---------- things that are asked about first ----------
 
+/// Splits a long request into its steps: "open notes, then type hi and then save it". Words that should be typed or written
+/// stay together unless "then" and a new action follow.
+pub fn steps_in(said: &str) -> Vec<String> {
+    const VERBS: [&str; 46] = [
+        "open", "launch", "start", "click", "double", "right", "press", "hit", "tap", "type", "write", "enter", "scroll", "go", "save", "select", "copy", "paste", "cut", "undo", "redo", "close", "minimize", "maximize", "move", "drag", "put", "set", "turn", "switch", "search", "find",
+        "draw", "circle", "point", "show", "tell", "read", "make", "add", "delete", "clear", "play", "pause", "choose", "check",
+    ];
+    let lower = said.to_lowercase();
+    if lower.len() != said.len() {
+        return vec![said.trim().into()]; // places in the two texts would not match
+    }
+    let verb = |s: &str| s.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty()).is_some_and(|w| VERBS.contains(&w));
+    let (mut out, mut from, mut at): (Vec<String>, usize, usize) = (vec![], 0, 0);
+    while at < said.len() {
+        let rest = &lower[at..];
+        // the longest way to say it comes first
+        let gap = [", and then ", "; and then ", ". and then ", " and then ", ", then ", "; then ", ". then ", " then ", " and after that ", ". after that ", ", after that ", ". finally ", ", and finally ", ", finally ", " and finally ", ", and ", "; ", ", "].into_iter().find(|g| rest.starts_with(g));
+        let Some(g) = gap else {
+            at += rest.chars().next().map_or(1, char::len_utf8);
+            continue;
+        };
+        let part = lower[from..at].trim();
+        let words = ["type", "write", "make", "draft", "compose", "search", "tell", "note"].iter().any(|v| part.starts_with(v) || part.contains(&format!(" {v} ")));
+        let strong = g.contains("then") || g.contains("after that") || g.contains("finally");
+        let next = rest[g.len()..].trim_start_matches(|c: char| !c.is_alphanumeric());
+        if !part.is_empty() && verb(next) && (strong || !words) {
+            out.push(said[from..at].trim().into());
+            from = at + g.len();
+        }
+        at += g.len() - 1; // the blank at the end may begin the next gap
+    }
+    out.push(said[from..].trim().into());
+    out.retain(|p| !p.is_empty());
+    out
+}
 fn plain_words(s: &str) -> String {
     let s: String = s.to_lowercase().chars().filter(|c| !matches!(c, '\'' | '\u{2019}')).map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
     format!(" {} ", s.split_whitespace().collect::<Vec<_>>().join(" "))
@@ -548,6 +593,27 @@ mod tests {
         assert_eq!(r("click new note"), None, "the menu and the button have the same name: the model decides");
         assert_eq!(r("click more"), None, "two links have this name");
         assert_eq!(r("open spotify and play kind of blue"), None);
+    }
+    #[test]
+    fn menus_that_are_meant() {
+        let s = Screen { menus: (0..30).map(|i| format!("Edit > Thing {i}")).chain(["View > Line Numbers".into()]).collect(), ..Default::default() };
+        assert!(!make_list(&s).text.contains("Line Numbers"));
+        let l = make_list_for(&s, "Turn on the line numbers, please");
+        assert_eq!((l.rows.len(), l.rows[15].name.as_str()), (16, "View > Line Numbers"));
+        assert_eq!(make_list_for(&s, "scroll down").text, make_list(&s).text, "nothing has to be read again");
+    }
+    #[test]
+    fn long_requests() {
+        let s = |t: &str| steps_in(t);
+        assert_eq!(s("Open the calculator, then press 7, then press times and then press 8, and finally press equals"), ["Open the calculator", "press 7", "press times", "press 8", "press equals"]);
+        assert_eq!(s("open notes, press 1, press 2; scroll down"), ["open notes", "press 1", "press 2", "scroll down"]);
+        assert_eq!(s("Go to the end. Then type Buy milk, eggs and bread, then save it."), ["Go to the end", "type Buy milk, eggs and bread", "save it."]);
+        assert_eq!(s("write an email to Sam, tell him that I am late"), ["write an email to Sam, tell him that I am late"], "that is one email");
+        assert_eq!(s("make a list with milk, then eggs"), ["make a list with milk, then eggs"], "eggs are not an action");
+        assert_eq!(s("open spotify and play kind of blue"), ["open spotify and play kind of blue"], "the model knows this one");
+        assert_eq!(s("scroll down"), ["scroll down"]);
+        assert_eq!(s(" \u{645}\u{631}\u{62d}\u{628}\u{627}, then open notes"), ["\u{645}\u{631}\u{62d}\u{628}\u{627}", "open notes"]);
+        assert_eq!(s(""), Vec::<String>::new());
     }
     #[test]
     fn blanks_are_left_out() {

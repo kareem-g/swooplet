@@ -52,7 +52,14 @@ impl App {
         !n.is_empty() && (n == self.name.to_lowercase() || n == id || n == self.class.to_lowercase() || n == program || id.rsplit('.').next() == Some(&n))
     }
     pub fn start(&self) -> Result<(), String> {
-        let quiet = |c: &mut Command| c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        self.run(false)
+    }
+    /// Starts it without taking the keyboard from the person, on desktops that listen to this.
+    pub fn start_behind(&self) -> Result<(), String> {
+        self.run(true)
+    }
+    fn run(&self, behind: bool) -> Result<(), String> {
+        let quiet = |c: &mut Command| if behind { c.env("DESKTOP_STARTUP_ID", format!("swooplet-{}_TIME0", std::process::id())) } else { c }.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
         let wait = quiet(Command::new("gio").arg("launch").arg(&self.file)).and_then(|mut c| c.wait());
         if wait.is_ok_and(|s| s.success()) {
             return Ok(());

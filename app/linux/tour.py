@@ -184,7 +184,8 @@ keep();w.mainloop()""" % f"{tmp}/mine"
 STORY = "I keep writing my own text here while Swooplet does its job in the other window. My mouse stays where I put it, and every letter has to arrive. "
 def beside(title, text, check, before=lambda: None, most=420):
     """Like `ask`, but the person goes on typing and moves their own mouse at the same time."""
-    run("pkill", "-f", "mine.py"); before(); open(f"{tmp}/mine.py", "w").write(MINE); start("/usr/bin/python3", f"{tmp}/mine.py"); until(lambda: run("xdotool", "search", "--name", "^My work$")); time.sleep(1)
+    run("pkill", "-f", "mine.py"); time.sleep(0.3); open(f"{tmp}/mine.py", "w").write(MINE); start("/usr/bin/python3", f"{tmp}/mine.py"); until(lambda: run("xdotool", "search", "--name", "^My work$")); time.sleep(1)
+    before()                                            # the window for Swooplet is in front when the command is given; then the person goes to their own
     me = run("xdotool", "search", "--name", "^My work$").split()[-1]; typed = []; lost = []; stop = []
     def person():
         until(lambda: len([l for l in said()[n:] if l.startswith(("think", "done"))]), 60, 0.05)      # as soon as the command is given

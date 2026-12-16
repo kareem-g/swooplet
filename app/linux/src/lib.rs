@@ -105,7 +105,9 @@ impl Linux {
         }
         b.pid = w.and_then(|w| x?.pid(w));
         b.known = x.map(X::windows).unwrap_or_default();
-        b.person = x.and_then(X::front).or(b.person).or(w);
+        // the window from the last task may be closed by now
+        let still = b.person.filter(|p| b.known.contains(p));
+        b.person = x.and_then(X::front).or(still).or(w);
         b.put_back.clear();
         self.given.set(false);
         *self.field.borrow_mut() = None;
@@ -344,15 +346,20 @@ impl Linux {
             return Ok(());
         }
         let before = x.windows();
-        app.start()?;
+        app.start_behind()?;
         let until = Instant::now() + Duration::from_secs(20);
         while Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(60));
-            let Some(w) = x.windows().into_iter().rev().find(|w| !before.contains(w)) else { continue };
+            // every moment counts here: the person may be typing
+            std::thread::sleep(Duration::from_millis(8));
+            let Some(w) = x.windows().into_iter().rev().find(|w| !before.contains(w)) else {
+                self.give_front_back(false); // notices where the person goes in the meantime
+                continue;
+            };
             here(w);
-            for _ in 0..12 {
-                self.give_front_back(true); // the desktop puts new windows in front
-                std::thread::sleep(Duration::from_millis(40));
+            let calm = Instant::now() + Duration::from_millis(700);
+            while Instant::now() < calm {
+                self.give_front_back(true); // most desktops put new windows in front
+                std::thread::sleep(Duration::from_millis(8));
             }
             return Ok(());
         }

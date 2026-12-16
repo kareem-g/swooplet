@@ -1,0 +1,15 @@
+[package]
+name = "swooplet-linux"
+description = "Sees and controls a Linux desktop, on X11 and on Wayland"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+swooplet-brain = { path = "../brain" }
+serde = "1"
+zbus = "5"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+x11rb = { version = "0.13", features = ["xtest", "randr", "xkb"] }
+png = "0.18"
+jpeg-encoder = "0.6"

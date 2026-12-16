@@ -1,0 +1,359 @@
+//! Reads apps through AT-SPI, the accessibility service of Linux desktops. It works the same on X11 and Wayland.
+use futures_util::future::{BoxFuture, join, join_all, join3};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+use swooplet_brain::run::Rect;
+use zbus::Connection;
+use zbus::zvariant::{DynamicDeserialize, DynamicType, OwnedObjectPath, OwnedValue, Value};
+
+/// One thing in an app: the app's address and the path of the thing in it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Node {
+    pub bus: String,
+    pub path: String,
+}
+pub struct Found {
+    pub node: Node,
+    pub rect: Option<Rect>,
+    pub role: &'static str,
+    pub name: String,
+    pub value: String,
+}
+pub struct Ax {
+    c: Connection,
+}
+
+const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
+const ACTION: &str = "org.a11y.atspi.Action";
+const COMPONENT: &str = "org.a11y.atspi.Component";
+const TEXT: &str = "org.a11y.atspi.Text";
+const VALUE: &str = "org.a11y.atspi.Value";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+
+// the numbers of the accessibility standard
+mod role {
+    pub const CHECK_BOX: u32 = 7;
+    pub const CHECK_MENU_ITEM: u32 = 8;
+    pub const COMBO_BOX: u32 = 11;
+    pub const DESKTOP_ICON: u32 = 13;
+    pub const ICON: u32 = 26;
+    pub const IMAGE: u32 = 27;
+    pub const LABEL: u32 = 29;
+    pub const LIST_ITEM: u32 = 32;
+    pub const MENU: u32 = 33;
+    pub const MENU_BAR: u32 = 34;
+    pub const MENU_ITEM: u32 = 35;
+    pub const PAGE_TAB: u32 = 37;
+    pub const PASSWORD: u32 = 40;
+    pub const BUTTON: u32 = 43;
+    pub const RADIO_BUTTON: u32 = 44;
+    pub const RADIO_MENU_ITEM: u32 = 45;
+    pub const SCROLL_BAR: u32 = 48;
+    pub const SEPARATOR: u32 = 50;
+    pub const SLIDER: u32 = 51;
+    pub const SPIN_BUTTON: u32 = 52;
+    pub const TABLE_CELL: u32 = 56;
+    pub const TERMINAL: u32 = 60;
+    pub const TEXT: u32 = 61;
+    pub const TOGGLE_BUTTON: u32 = 62;
+    pub const ENTRY: u32 = 79;
+    pub const HEADING: u32 = 83;
+    pub const LINK: u32 = 88;
+    pub const TABLE_ROW: u32 = 90;
+    pub const TREE_ITEM: u32 = 91;
+    pub const STATIC: u32 = 116;
+    pub const MENU_BUTTON: u32 = 129;
+    pub const SWITCH: u32 = 130;
+}
+mod state {
+    pub const ACTIVE: u64 = 1 << 1;
+    pub const CHECKED: u64 = 1 << 4;
+    pub const DEFUNCT: u64 = 1 << 6;
+    pub const EDITABLE: u64 = 1 << 7;
+    pub const MULTI_LINE: u64 = 1 << 17;
+    pub const PRESSED: u64 = 1 << 20;
+    pub const SENSITIVE: u64 = 1 << 24;
+    pub const SHOWING: u64 = 1 << 25;
+}
+
+struct Walk {
+    until: Instant,
+    left: AtomicI32,
+    /// 0: places on the screen, 1: places in the window, to which `at` is added
+    places: u32,
+    at: (f64, f64),
+    bars: Mutex<Vec<Node>>,
+}
+
+impl Ax {
+    pub fn new() -> Result<Ax, String> {
+        zbus::block_on(async {
+            let s = Connection::session().await?;
+            // apps show what is in them only when somebody asks for it
+            let _ = s.call_method(Some("org.a11y.Bus"), "/org/a11y/bus", Some(PROPERTIES), "Set", &("org.a11y.Status", "IsEnabled", Value::from(true))).await;
+            let m = s.call_method(Some("org.a11y.Bus"), "/org/a11y/bus", Some("org.a11y.Bus"), "GetAddress", &()).await?;
+            let address: String = m.body().deserialize()?;
+            let c = zbus::connection::Builder::address(address.as_str())?.method_timeout(Duration::from_millis(500)).build().await?;
+            Ok(Ax { c })
+        })
+        .map_err(|e: zbus::Error| format!("The accessibility service is not running: {e}"))
+    }
+    async fn call<B, R>(&self, n: &Node, of: &str, what: &str, with: &B) -> Option<R>
+    where
+        B: serde::Serialize + DynamicType,
+        R: for<'d> DynamicDeserialize<'d>,
+    {
+        let m = self.c.call_method(Some(n.bus.as_str()), n.path.as_str(), Some(of), what, with).await.ok()?;
+        m.body().deserialize::<R>().ok()
+    }
+    async fn get<T: TryFrom<OwnedValue>>(&self, n: &Node, of: &str, what: &str) -> Option<T> {
+        self.call::<_, OwnedValue>(n, PROPERTIES, "Get", &(of, what)).await.and_then(|v| T::try_from(v).ok())
+    }
+    async fn name(&self, n: &Node) -> String {
+        self.get(n, ACCESSIBLE, "Name").await.unwrap_or_default()
+    }
+    async fn state(&self, n: &Node) -> u64 {
+        let s: Vec<u32> = self.call(n, ACCESSIBLE, "GetState", &()).await.unwrap_or_default();
+        s.iter().take(2).enumerate().fold(0, |a, (i, &x)| a | (x as u64) << (32 * i))
+    }
+    async fn kids(&self, n: &Node) -> Vec<Node> {
+        let one = |(bus, path): (String, OwnedObjectPath)| Node { bus, path: path.as_str().to_string() };
+        // a spreadsheet says that it has a billion children
+        let many: i32 = self.get(n, ACCESSIBLE, "ChildCount").await.unwrap_or(0);
+        if many > 300 {
+            return join_all((0..80i32).map(|i| async move { self.call::<_, (String, OwnedObjectPath)>(n, ACCESSIBLE, "GetChildAtIndex", &(i,)).await })).await.into_iter().flatten().map(one).collect();
+        }
+        if many == 0 {
+            return vec![];
+        }
+        self.call::<_, Vec<(String, OwnedObjectPath)>>(n, ACCESSIBLE, "GetChildren", &()).await.unwrap_or_default().into_iter().map(one).collect()
+    }
+    async fn pid(&self, bus: &str) -> u32 {
+        let m = self.c.call_method(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", Some("org.freedesktop.DBus"), "GetConnectionUnixProcessID", &(bus,)).await;
+        m.ok().and_then(|m| m.body().deserialize().ok()).unwrap_or(0)
+    }
+    /// The app in front and its window; Swooplet itself does not count.
+    pub fn front(&self) -> Option<(Node, Node)> {
+        let root = Node { bus: "org.a11y.atspi.Registry".into(), path: "/org/a11y/atspi/accessible/root".into() };
+        let me = std::process::id();
+        zbus::block_on(async {
+            let apps = self.kids(&root).await;
+            let all = join_all(apps.into_iter().map(|a| async move {
+                let (pid, name) = join(self.pid(&a.bus), self.name(&a)).await;
+                if pid == me || name == "gnome-shell" || name == "mutter-x11-frames" {
+                    return None;
+                }
+                let windows = self.kids(&a).await;
+                let states = join_all(windows.iter().map(|w| self.state(w))).await;
+                windows.into_iter().zip(states).find(|(_, s)| s & state::ACTIVE != 0).map(|(w, _)| (a, w))
+            }))
+            .await;
+            all.into_iter().flatten().next()
+        })
+    }
+    pub fn gone(&self, n: &Node) -> bool {
+        zbus::block_on(async {
+            let s = self.state(n).await;
+            s == 0 || s & state::DEFUNCT != 0
+        })
+    }
+    pub fn names(&self, n: &Node) -> String {
+        zbus::block_on(self.name(n))
+    }
+    /// Names of all programs that are open.
+    pub fn open_apps(&self) -> Vec<String> {
+        let root = Node { bus: "org.a11y.atspi.Registry".into(), path: "/org/a11y/atspi/accessible/root".into() };
+        zbus::block_on(async {
+            let apps = self.kids(&root).await;
+            join_all(apps.iter().map(|a| self.name(a))).await
+        })
+    }
+    /// Some toolkits only know places inside their window.
+    pub fn knows_only_window(&self, app: &Node) -> bool {
+        let of = "org.a11y.atspi.Application";
+        let (kit, version): (Option<String>, Option<String>) = zbus::block_on(join(self.get(app, of, "ToolkitName"), self.get(app, of, "Version")));
+        kit.is_some_and(|k| k.eq_ignore_ascii_case("gtk")) && version.is_some_and(|v| v.starts_with('4') || v.starts_with('5'))
+    }
+    pub fn rect(&self, n: &Node, at: Option<(f64, f64)>) -> Option<Rect> {
+        zbus::block_on(self.extents(n, at.map_or(0, |_| 1), at.unwrap_or_default()))
+    }
+    async fn extents(&self, n: &Node, places: u32, at: (f64, f64)) -> Option<Rect> {
+        let ((x, y, w, h),): ((i32, i32, i32, i32),) = self.call(n, COMPONENT, "GetExtents", &(places,)).await?;
+        (w > 0 && h > 0 && x > -30000 && y > -30000).then_some(Rect { x: x as f64 + at.0, y: y as f64 + at.1, w: w as f64, h: h as f64 })
+    }
+
+    /// Everything in a window from top to bottom, in the same words as in training, and its menu bars.
+    pub fn read(&self, window: &Node, at: Option<(f64, f64)>, time: Duration) -> (Vec<Found>, Vec<Node>) {
+        let w = Walk { until: Instant::now() + time, left: AtomicI32::new(1600), places: at.map_or(0, |_| 1), at: at.unwrap_or_default(), bars: Mutex::default() };
+        let found = zbus::block_on(self.walk(window.clone(), &w, 0));
+        (found, w.bars.into_inner().unwrap())
+    }
+    fn walk<'a>(&'a self, n: Node, w: &'a Walk, deep: u32) -> BoxFuture<'a, Vec<Found>> {
+        Box::pin(async move {
+            if deep > 45 || w.left.fetch_sub(1, Relaxed) <= 0 || Instant::now() > w.until {
+                return vec![];
+            }
+            let (kind, now, mut name) = join3(self.call::<_, u32>(&n, ACCESSIBLE, "GetRole", &()), self.state(&n), self.name(&n)).await;
+            let kind = kind.unwrap_or(0);
+            if kind == role::MENU_BAR {
+                w.bars.lock().unwrap().push(n);
+                return vec![];
+            }
+            if (deep > 0 && now & state::SHOWING == 0) || matches!(kind, role::SCROLL_BAR | role::SEPARATOR) {
+                return vec![];
+            }
+            let editable = now & state::EDITABLE != 0;
+            let role = match kind {
+                role::BUTTON | role::MENU_BUTTON | role::TOGGLE_BUTTON | role::MENU => "button",
+                role::CHECK_BOX | role::SWITCH | role::CHECK_MENU_ITEM => "checkbox",
+                role::RADIO_BUTTON | role::LIST_ITEM | role::TABLE_CELL | role::TABLE_ROW | role::TREE_ITEM => "item",
+                role::PAGE_TAB => "tab",
+                role::LINK => "link",
+                role::COMBO_BOX => "dropdown",
+                role::SLIDER => "slider",
+                role::MENU_ITEM | role::RADIO_MENU_ITEM => "menu item",
+                role::DESKTOP_ICON | role::ICON | role::IMAGE => "icon",
+                role::PASSWORD | role::SPIN_BUTTON | role::TERMINAL => "field",
+                role::ENTRY | role::TEXT if editable => "field",
+                role::LABEL | role::HEADING | role::STATIC | role::TEXT | role::ENTRY => "text",
+                _ if editable && now & state::MULTI_LINE != 0 => "field",
+                _ => "",
+            };
+            let whole = matches!(role, "link" | "tab" | "text" | "checkbox" | "slider" | "dropdown" | "field") || (matches!(role, "button" | "menu item" | "icon") && !name.trim().is_empty());
+            let kids = if whole { vec![] } else { self.kids(&n).await };
+            let mut inside: Vec<Found> = join_all(kids.into_iter().map(|k| self.walk(k, w, deep + 1))).await.into_iter().flatten().collect();
+            if role.is_empty() || now & state::SENSITIVE == 0 {
+                return inside;
+            }
+            let mut value = String::new();
+            if name.trim().is_empty() {
+                name = self.get(&n, ACCESSIBLE, "Description").await.unwrap_or_default();
+            }
+            match role {
+                // a row or a button without a name is called like the words in it
+                "item" | "button" | "menu item" if name.trim().is_empty() => name = inside.iter().find(|f| f.role == "text").or(inside.first()).map(|f| f.name.clone()).unwrap_or_default(),
+                "text" if name.trim().is_empty() => name = self.text(&n, 80).await,
+                "checkbox" => value = if now & (state::CHECKED | state::PRESSED) != 0 { "on" } else { "off" }.into(),
+                "dropdown" => value = self.text(&n, 40).await,
+                "slider" => {
+                    if let Some((a, b, v)) = self.range(&n).await {
+                        value = format!("{:.0}", if b > a { (v - a) / (b - a) * 100.0 } else { v });
+                    }
+                }
+                "field" => {
+                    let secret = kind == role::PASSWORD; // passwords are never read
+                    if name.trim().is_empty() {
+                        name = self.label(&n).await.unwrap_or(if secret { "Password" } else if kind == role::TERMINAL { "Terminal" } else if now & state::MULTI_LINE != 0 { "Text" } else { "Field" }.into());
+                    }
+                    if !secret {
+                        value = Some(self.text(&n, 60).await).filter(|v| !v.trim().is_empty()).unwrap_or("empty".into());
+                    }
+                }
+                _ => {}
+            }
+            if role == "item" {
+                // in a row, keep what can be pressed and leave out its plain words
+                inside.retain(|f| !matches!(f.role, "text" | "item" | "icon"));
+            } else if matches!(role, "button" | "menu item") {
+                inside.clear();
+            }
+            if !name.trim().is_empty() {
+                let role = if role == "field" && name.to_lowercase().contains("search") { "search field" } else { role };
+                let rect = self.extents(&n, w.places, w.at).await;
+                inside.insert(0, Found { node: n, rect, role, name, value });
+            }
+            inside
+        })
+    }
+    async fn text(&self, n: &Node, most: i32) -> String {
+        self.call(n, TEXT, "GetText", &(0i32, most)).await.unwrap_or_default()
+    }
+    async fn range(&self, n: &Node) -> Option<(f64, f64, f64)> {
+        let (a, b, v) = join3(self.get(n, VALUE, "MinimumValue"), self.get(n, VALUE, "MaximumValue"), self.get(n, VALUE, "CurrentValue")).await;
+        Some((a?, b?, v?))
+    }
+    /// What a field without a name is called: its grey hint, or the label next to it.
+    async fn label(&self, n: &Node) -> Option<String> {
+        let more: std::collections::HashMap<String, String> = self.call(n, ACCESSIBLE, "GetAttributes", &()).await.unwrap_or_default();
+        if let Some(p) = more.get("placeholder-text").filter(|p| !p.trim().is_empty()) {
+            return Some(p.clone());
+        }
+        let all: Vec<(u32, Vec<(String, OwnedObjectPath)>)> = self.call(n, ACCESSIBLE, "GetRelationSet", &()).await?;
+        let (bus, path) = all.into_iter().find(|r| r.0 == 2)?.1.into_iter().next()?;
+        Some(self.name(&Node { bus, path: path.as_str().into() }).await).filter(|s| !s.trim().is_empty())
+    }
+    /// "File > New" and the thing to press for it.
+    pub fn menus(&self, bars: &[Node]) -> Vec<(String, Node)> {
+        zbus::block_on(async {
+            let mut all = vec![];
+            for b in bars {
+                let tops = self.kids(b).await;
+                let parts = join_all(tops.iter().map(|top| async move {
+                    let (title, kids) = join(self.name(top), self.kids(top)).await;
+                    let of = join_all(kids.iter().map(|k| join(self.name(k), self.state(k)))).await;
+                    kids.into_iter().zip(of).filter(|(_, (n, s))| !n.is_empty() && s & state::SENSITIVE != 0).map(|(k, (n, _))| (format!("{title} > {n}"), k)).collect::<Vec<_>>()
+                }))
+                .await;
+                all.extend(parts.into_iter().flatten());
+            }
+            all
+        })
+    }
+
+    // ---------- doing ----------
+
+    /// Presses something without the mouse. `menu`: opens its right-click menu instead.
+    pub fn press(&self, n: &Node, menu: bool) -> bool {
+        zbus::block_on(async {
+            let all: Vec<(String, String, String)> = self.call(n, ACTION, "GetActions", &()).await.unwrap_or_default();
+            let names: Vec<String> = all.iter().map(|a| a.0.to_lowercase().replace([' ', '-', '_'], "")).collect();
+            let is_menu = |s: &String| s.contains("menu");
+            let i = if menu { names.iter().position(is_menu) } else { ["click", "press", "activate", "jump", "dodefault", "toggle", "open", "select", "check", "uncheck"].iter().find_map(|w| names.iter().position(|n| n == w)).or_else(|| names.iter().position(|n| !is_menu(n))) };
+            match i {
+                Some(i) => self.call::<_, bool>(n, ACTION, "DoAction", &(i as i32,)).await.unwrap_or(false),
+                None => false,
+            }
+        })
+    }
+    pub fn focus(&self, n: &Node) -> bool {
+        zbus::block_on(self.call(n, COMPONENT, "GrabFocus", &())).unwrap_or(false)
+    }
+    pub fn checked(&self, n: &Node) -> bool {
+        zbus::block_on(self.state(n)) & (state::CHECKED | state::PRESSED) != 0
+    }
+    pub fn slide(&self, n: &Node, percent: f64) -> bool {
+        zbus::block_on(async {
+            let Some((a, b, _)) = self.range(n).await else { return false };
+            let v = a + (b - a) * percent.clamp(0.0, 100.0) / 100.0;
+            self.call::<_, ()>(n, PROPERTIES, "Set", &(VALUE, "CurrentValue", Value::from(v))).await.is_some()
+        })
+    }
+    /// Puts a new text into a field.
+    pub fn fill(&self, n: &Node, t: &str) -> bool {
+        zbus::block_on(self.call(n, "org.a11y.atspi.EditableText", "SetTextContents", &(t,))).unwrap_or(false)
+    }
+    /// Looks for something with this name below `n`, also in closed menus.
+    pub fn below(&self, n: &Node, name: &str) -> Option<Node> {
+        zbus::block_on(async {
+            let mut next = vec![n.clone()];
+            for _ in 0..6 {
+                let kids: Vec<Node> = join_all(next.iter().map(|k| self.kids(k))).await.into_iter().flatten().take(300).collect();
+                let names = join_all(kids.iter().map(|k| self.name(k))).await;
+                if let Some(i) = names.iter().position(|x| x.trim().eq_ignore_ascii_case(name.trim())) {
+                    return Some(kids[i].clone());
+                }
+                next = kids;
+            }
+            None
+        })
+    }
+    /// Changes when the window shows something else.
+    pub fn sign(&self, window: &Node) -> (String, usize, usize) {
+        zbus::block_on(async {
+            let (name, kids) = join(self.name(window), self.kids(window)).await;
+            let more = join_all(kids.iter().map(|k| self.kids(k))).await.iter().map(Vec::len).sum();
+            (name, kids.len(), more)
+        })
+    }
+}

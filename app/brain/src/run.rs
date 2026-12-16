@@ -5,6 +5,22 @@ use crate::net::Stopper;
 use crate::words::*;
 use std::time::Instant;
 
+/// A place on the screen in points from the top left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+impl Rect {
+    pub fn touches(&self, o: &Rect) -> bool {
+        self.x < o.x + o.w && o.x < self.x + self.w && self.y < o.y + o.h && o.y < self.y + self.h
+    }
+    pub fn middle(&self) -> (f64, f64) {
+        (self.x + self.w / 2.0, self.y + self.h / 2.0)
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub enum Spot {
     Row(Row),

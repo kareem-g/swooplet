@@ -1,0 +1,107 @@
+//! Linux: the work is done in the crate `swooplet-linux`; this connects it to the popup.
+use gtk::prelude::*;
+use swooplet_brain::ears::base64;
+use swooplet_brain::run::{Act, Rect, Spot};
+use swooplet_brain::words::{Platform, Screen};
+use swooplet_linux::Linux;
+use tauri::{AppHandle, Manager, WebviewWindow};
+
+pub fn float(w: &WebviewWindow) {
+    if let Ok(g) = w.gtk_window() {
+        g.set_focus_on_map(false);
+        g.set_type_hint(gtk::gdk::WindowTypeHint::Utility);
+        g.stick();
+    }
+}
+/// Shows a window. `key`: what is typed goes to it.
+pub fn show(w: &WebviewWindow, key: bool) {
+    let x = w.clone();
+    let _ = w.run_on_main_thread(move || {
+        let Ok(g) = x.gtk_window() else { return };
+        g.set_focus_on_map(key);
+        g.set_accept_focus(key);
+        let _ = x.show();
+        if key {
+            g.present_with_time(gtk::gdk::ffi::GDK_CURRENT_TIME as u32);
+            let _ = x.set_focus();
+        }
+    });
+}
+pub fn permissions() -> (bool, bool) {
+    (true, true)
+}
+pub fn ask_permission(_: &str) {}
+
+pub struct Native {
+    app: AppHandle,
+    linux: Linux,
+}
+impl Native {
+    pub fn new(app: AppHandle) -> Self {
+        let folder = app.path().app_config_dir().unwrap_or_default();
+        let (a, hidden) = (app.clone(), std::cell::Cell::new(false));
+        // Wayland gives the keyboard back to the other app only when the popup is not there
+        let aside = Box::new(move |away: bool| {
+            let Some(w) = a.get_webview_window("pill") else { return };
+            if away && w.is_visible().unwrap_or(false) {
+                let _ = w.hide();
+                hidden.set(true);
+                std::thread::sleep(std::time::Duration::from_millis(160));
+            } else if !away && hidden.replace(false) {
+                show(&w, false);
+            }
+        });
+        Native { linux: Linux::new(folder, aside), app }
+    }
+    pub fn platform(&self) -> Platform {
+        Platform::Linux
+    }
+    pub fn note(&self) {
+        self.linux.note();
+    }
+    pub fn rect(&self, id: u64) -> Option<Rect> {
+        self.linux.rect(id)
+    }
+    pub fn mouse(&self) -> (f64, f64) {
+        self.linux.mouse()
+    }
+    pub fn screen(&self) -> Option<Screen> {
+        self.linux.screen()
+    }
+    /// Where Swooplet's own windows are.
+    fn own(&self) -> Vec<Rect> {
+        ["pill", "card"].iter().filter_map(|n| self.app.get_webview_window(n)).filter(|w| w.is_visible().unwrap_or(false)).filter_map(|w| w.outer_position().ok().zip(w.outer_size().ok())).map(|(p, s)| Rect { x: p.x as f64, y: p.y as f64, w: s.width as f64, h: s.height as f64 }).collect()
+    }
+    pub fn shot(&self, part: Option<[f64; 4]>, w: u32, h: u32) -> Result<String, String> {
+        self.linux.shot(part, w, h, &self.own())
+    }
+    /// What is behind a place on the screen, for the glass. Only X11 can tell it without asking the person.
+    pub fn behind(&self, r: Rect) -> Option<String> {
+        if self.linux.wayland {
+            return None;
+        }
+        let p = self.linux.picture(Some([r.x, r.y, r.w, r.h]), &self.own()).ok()?;
+        Some(format!("data:image/jpeg;base64,{}", base64(&p.jpeg().ok()?)))
+    }
+    pub fn act(&self, a: &Act) -> Result<(), String> {
+        // a click on a place that the popup covers has to reach what is under it
+        if let (Act::Click(_, s), false) = (a, self.linux.wayland) {
+            let at = match s {
+                Spot::At(x, y) => Some((*x, *y)),
+                Spot::Row(r) => self.rect(r.id).map(|r| r.middle()),
+            };
+            if at.is_some_and(|(x, y)| self.own().iter().any(|o| o.touches(&Rect { x, y, w: 1.0, h: 1.0 }))) {
+                let w = self.app.get_webview_window("pill");
+                w.iter().for_each(|w| drop(w.hide()));
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                let r = self.linux.act(a);
+                w.iter().for_each(|w| show(w, false));
+                return r;
+            }
+        }
+        self.linux.act(a)
+    }
+    pub fn settle(&self) {
+        self.linux.settle()
+    }
+}

@@ -1,5 +1,5 @@
 [workspace]
-members = ["brain", "desktop"]
+members = ["brain", "desktop", "linux"]
 resolver = "3"
 
 [workspace.package]

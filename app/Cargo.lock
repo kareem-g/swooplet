@@ -2044,6 +2044,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "jpeg-encoder"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b454d911ac55068f53495488d8ccd0646eaa540c033a28ee15b07838afafb01f"
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3770,6 +3776,7 @@ dependencies = [
  "core-foundation 0.10.1",
  "core-graphics",
  "cpal",
+ "gtk",
  "keyring",
  "objc2",
  "objc2-app-kit",
@@ -3780,6 +3787,7 @@ dependencies = [
  "serde",
  "serde_json",
  "swooplet-brain",
+ "swooplet-linux",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
@@ -3793,6 +3801,19 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "ureq",
+]
+
+[[package]]
+name = "swooplet-linux"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "jpeg-encoder",
+ "png",
+ "serde",
+ "swooplet-brain",
+ "x11rb",
+ "zbus 5.19.0",
 ]
 
 [[package]]

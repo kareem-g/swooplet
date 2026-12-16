@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use swooplet_brain::ears::{Heard, Speech, base64, wav};
 use swooplet_brain::mind::{Ask, Mind, VENDORS};
 use swooplet_brain::net::Stopper;
-use swooplet_brain::run::{Brain, Kind, Options, Outcome, Said, Tell};
+use swooplet_brain::run::{Brain, Kind, Options, Outcome, Rect, Said, Tell};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, RunEvent, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
@@ -33,6 +33,8 @@ enum Job {
     /// the model, or the reason why there is none
     Mind(Result<Mind, String>),
     Clear,
+    /// the popup is about to open: remember the app in front and what is behind the glass, then open
+    Open(bool),
 }
 struct App {
     jobs: Sender<Job>,
@@ -97,11 +99,20 @@ fn talk_now(app: &AppHandle, on: bool) {
 }
 fn open(app: &AppHandle, talk: bool) {
     let Some(w) = window(app, "pill") else { return };
+    let s = app.state::<App>();
     if let Some((x, y, wide, high)) = room(app) {
         let _ = w.set_position(LogicalPosition::new(x + (wide - PILL.0) / 2.0 - EDGE, y + high - PILL.1 - 24.0 - EDGE));
     }
-    host::show(&w, true);
+    if cfg!(target_os = "linux") && !is_open(app) {
+        // the app in front has to be known before the popup takes its place
+        let _ = s.jobs.send(Job::Open(talk));
+        return;
+    }
+    show(app, &w, talk);
+}
+fn show(app: &AppHandle, w: &WebviewWindow, talk: bool) {
     let s = app.state::<App>();
+    host::show(w, true);
     if s.mind.lock().unwrap().is_err() {
         let _ = s.engine.send(()); // try again: the person may have changed something
     }
@@ -376,6 +387,18 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                 brain.mind = m.ok();
             }
             Ok(Job::Clear) => brain.clear(),
+            Ok(Job::Open(talk)) => {
+                let Some(w) = window(&app, "pill") else { continue };
+                brain.host.note();
+                let behind = room(&app).and_then(|(x, y, wide, high)| {
+                    let k = w.scale_factor().unwrap_or(1.0);
+                    brain.host.behind(Rect { x: (x + (wide - PILL.0) / 2.0 - EDGE) * k, y: (y + high - PILL.1 - 24.0 - EDGE) * k, w: (PILL.0 + 2.0 * EDGE) * k, h: (PILL.1 + 2.0 * EDGE) * k })
+                });
+                if let Some(b) = behind {
+                    let _ = app.emit_to("pill", "behind", b);
+                }
+                show(&app, &w, talk);
+            }
             Err(RecvTimeoutError::Timeout) => {
                 // only the own model reads ahead: a provider would cost money for nothing
                 if is_open(&app) && matches!(brain.mind, Some(Mind::Local(_))) {
@@ -477,6 +500,17 @@ fn build(app: &AppHandle) -> tauri::Result<()> {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        // only X11 windows can choose their place at the bottom of the screen; Wayland desktops run them too
+        if std::env::var_os("DISPLAY").is_some() && std::env::var_os("GDK_BACKEND").is_none() {
+            std::env::set_var("GDK_BACKEND", "x11");
+        }
+        // windows stay empty with NVIDIA's own driver otherwise
+        if std::path::Path::new("/proc/driver/nvidia").exists() && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+    }
     let (jobs, jobs_rx) = channel();
     let (mic, mic_rx) = channel();
     let (change, change_rx) = channel();
@@ -490,7 +524,8 @@ fn main() {
                 let _ = app.state::<App>().jobs.send(Job::Type(t.clone()));
                 return;
             }
-            open(app, false)
+            // opened again, for example by a shortcut of the desktop: works like a tap on the key
+            if is_open(app) { close(app) } else { open(app, app.state::<App>().set().listen) }
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _, e| key(app, e.state == ShortcutState::Pressed)).build())
         .plugin(tauri_plugin_dialog::init())
@@ -522,6 +557,12 @@ fn main() {
             std::thread::spawn(move || work(a, jobs_rx));
             std::thread::spawn(move || mic::run(mic, mic_rx, |n| hear(&b, n)));
             std::thread::spawn(move || keep_engine(c, engine, change_rx));
+            #[cfg(target_os = "linux")]
+            if swooplet_linux::wayland() {
+                // on Wayland only the desktop itself may listen for keys
+                let (d, keys) = (h.clone(), set.key.clone());
+                std::thread::spawn(move || swooplet_linux::portal::shortcut(&keys, |down| key(&d, down)).map_err(|e| eprintln!("shortcut: {e}")));
+            }
             if taken || cfg!(debug_assertions) && std::env::var_os("SWOOPLET_OPEN").is_some() {
                 open(&h, false); // another program uses the key: show that Swooplet is here
             }

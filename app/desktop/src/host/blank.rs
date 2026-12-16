@@ -1,6 +1,5 @@
 //! Systems whose native part is not written yet: the popup works, but it cannot see or control anything.
-use super::Rect;
-use swooplet_brain::run::Act;
+use swooplet_brain::run::{Act, Rect};
 use swooplet_brain::words::{Platform, Screen};
 use tauri::{AppHandle, WebviewWindow};
 

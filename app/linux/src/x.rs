@@ -1,0 +1,292 @@
+//! X11: mouse, keyboard, windows and pictures of the screen. Needs no permission.
+use crate::keys;
+use crate::picture::Picture;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::Duration;
+use swooplet_brain::run::Rect;
+use x11rb::connection::Connection;
+use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::xkb::{self, ConnectionExt as _};
+use x11rb::protocol::xproto::{self, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, ImageFormat, ModMask, Window};
+use x11rb::protocol::xtest::ConnectionExt as _;
+use x11rb::rust_connection::RustConnection;
+
+x11rb::atom_manager! {
+    Atoms: AtomsCookie {
+        _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST_STACKING, _NET_WM_PID, _NET_WM_STATE, _NET_WM_STATE_MAXIMIZED_VERT, _NET_WM_STATE_MAXIMIZED_HORZ, _NET_CLOSE_WINDOW,
+        _NET_MOVERESIZE_WINDOW, _NET_WORKAREA, _NET_FRAME_EXTENTS, _GTK_FRAME_EXTENTS, WM_CHANGE_STATE,
+    }
+}
+#[derive(Default)]
+struct Keys {
+    /// key number and whether shift is needed
+    known: HashMap<u32, (u8, bool)>,
+    /// keys of the keyboard that do nothing: they can stand for any letter
+    free: Vec<u8>,
+    borrowed: Vec<u8>,
+    per: u8,
+}
+pub struct X {
+    c: RustConnection,
+    root: Window,
+    a: Atoms,
+    keys: RefCell<Keys>,
+    xkb: bool,
+}
+type R<T> = Result<T, Box<dyn std::error::Error>>;
+fn say<T>(r: R<T>) -> Result<T, String> {
+    r.map_err(|e| format!("The screen does not answer: {e}"))
+}
+const MESSAGE: EventMask = EventMask::SUBSTRUCTURE_NOTIFY;
+
+impl X {
+    pub fn new() -> Result<X, String> {
+        say((|| {
+            let (c, n) = RustConnection::connect(None)?;
+            let root = c.setup().roots[n].root;
+            let a = Atoms::new(&c)?.reply()?;
+            c.xtest_get_version(2, 2)?.reply()?;
+            let xkb = c.xkb_use_extension(1, 0)?.reply().is_ok_and(|r| r.supported);
+            let x = X { c, root, a, keys: RefCell::default(), xkb };
+            x.learn_keys()?;
+            Ok(x)
+        })())
+    }
+    fn numbers(&self, w: Window, what: u32) -> Vec<u32> {
+        let r = self.c.get_property(false, w, what, AtomEnum::ANY, 0, 4096).ok().and_then(|r| r.reply().ok());
+        r.and_then(|r| r.value32().map(|v| v.collect())).unwrap_or_default()
+    }
+    fn tell(&self, w: Window, what: u32, data: [u32; 5]) -> R<()> {
+        self.c.send_event(false, self.root, MESSAGE | EventMask::SUBSTRUCTURE_REDIRECT, ClientMessageEvent::new(32, w, what, data))?;
+        self.c.flush()?;
+        Ok(())
+    }
+
+    // ---------- windows ----------
+
+    /// The main screen.
+    pub fn area(&self) -> Rect {
+        let r: R<Rect> = (|| {
+            let m = self.c.randr_get_monitors(self.root, true)?.reply()?.monitors;
+            let m = m.iter().find(|m| m.primary).or(m.first()).ok_or("no screen")?;
+            Ok(Rect { x: m.x.into(), y: m.y.into(), w: m.width.into(), h: m.height.into() })
+        })();
+        r.unwrap_or_else(|_| {
+            let s = &self.c.setup().roots[0];
+            Rect { x: 0.0, y: 0.0, w: s.width_in_pixels.into(), h: s.height_in_pixels.into() }
+        })
+    }
+    /// The window in front, if it belongs to another program.
+    pub fn front(&self) -> Option<Window> {
+        let w = *self.numbers(self.root, self.a._NET_ACTIVE_WINDOW).first().filter(|w| **w != 0)?;
+        (!self.mine(w)).then_some(w)
+    }
+    fn mine(&self, w: Window) -> bool {
+        self.numbers(w, self.a._NET_WM_PID).first() == Some(&std::process::id())
+    }
+    /// Where the visible window begins, without its shadow.
+    pub fn rect(&self, w: Window) -> Option<Rect> {
+        let g = self.c.get_geometry(w).ok()?.reply().ok()?;
+        let at = self.c.translate_coordinates(w, self.root, 0, 0).ok()?.reply().ok()?;
+        let s = self.numbers(w, self.a._GTK_FRAME_EXTENTS);
+        let s: Vec<f64> = if s.len() == 4 { s.into_iter().map(f64::from).collect() } else { vec![0.0; 4] };
+        Some(Rect { x: at.dst_x as f64 + s[0], y: at.dst_y as f64 + s[2], w: g.width as f64 - s[0] - s[1], h: g.height as f64 - s[2] - s[3] })
+    }
+    /// Brings a window to the front and waits until it is there.
+    pub fn activate(&self, w: Window) {
+        if self.tell(w, self.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]).is_err() {
+            return;
+        }
+        for _ in 0..40 {
+            if self.numbers(self.root, self.a._NET_ACTIVE_WINDOW).first() == Some(&w) {
+                return std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    /// The topmost window whose program calls itself like this.
+    pub fn window_of(&self, is: impl Fn(&str) -> bool) -> Option<Window> {
+        self.numbers(self.root, self.a._NET_CLIENT_LIST_STACKING).into_iter().rev().find(|&w| {
+            let class = self.c.get_property(false, w, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).ok().and_then(|r| r.reply().ok()).map(|r| r.value).unwrap_or_default();
+            class.split(|b| *b == 0).any(|n| is(&String::from_utf8_lossy(n)))
+        })
+    }
+    pub fn arrange(&self, w: Window, what: &str) -> Result<(), String> {
+        let a = &self.a;
+        let full = |on: u32| self.tell(w, a._NET_WM_STATE, [on, a._NET_WM_STATE_MAXIMIZED_VERT, a._NET_WM_STATE_MAXIMIZED_HORZ, 2, 0]);
+        say((|| match what {
+            "close" => self.tell(w, a._NET_CLOSE_WINDOW, [0, 2, 0, 0, 0]),
+            "minimize" => self.tell(w, a.WM_CHANGE_STATE, [3, 0, 0, 0, 0]),
+            "full" => full(1),
+            _ => {
+                full(0)?;
+                std::thread::sleep(Duration::from_millis(60));
+                let (s, f) = (self.numbers(w, a._GTK_FRAME_EXTENTS), self.numbers(w, a._NET_FRAME_EXTENTS));
+                let of = |v: &[u32], i: usize| v.get(i).copied().unwrap_or(0) as i32;
+                let m = self.area();
+                // the free part without panels, on the main screen
+                let work = self.numbers(self.root, a._NET_WORKAREA);
+                let free = if work.len() >= 4 { Rect { x: work[0].into(), y: work[1].into(), w: work[2].into(), h: work[3].into() } } else { m };
+                let (x0, y0, x1, y1) = (free.x.max(m.x), free.y.max(m.y), (free.x + free.w).min(m.x + m.w), (free.y + free.h).min(m.y + m.h));
+                let half = ((x1 - x0) / 2.0) as i32;
+                let x = x0 as i32 + if what == "right" { half } else { 0 };
+                let wide = half - of(&f, 0) - of(&f, 1) + of(&s, 0) + of(&s, 1);
+                let high = (y1 - y0) as i32 - of(&f, 2) - of(&f, 3) + of(&s, 2) + of(&s, 3);
+                self.tell(w, a._NET_MOVERESIZE_WINDOW, [1 | 0xf << 8 | 2 << 12, (x - of(&s, 0)) as u32, (y0 as i32 - of(&s, 2)) as u32, wide as u32, high as u32])
+            }
+        })())
+    }
+
+    // ---------- mouse ----------
+
+    fn fake(&self, kind: u8, detail: u8, x: i16, y: i16) -> R<()> {
+        self.c.xtest_fake_input(kind, detail, 0, self.root, x, y, 0)?;
+        self.c.flush()?;
+        Ok(())
+    }
+    pub fn pointer(&self) -> Option<(f64, f64)> {
+        let p = self.c.query_pointer(self.root).ok()?.reply().ok()?;
+        Some((p.root_x.into(), p.root_y.into()))
+    }
+    pub fn go(&self, x: f64, y: f64) -> Result<(), String> {
+        say(self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x.round() as i16, y.round() as i16))?;
+        std::thread::sleep(Duration::from_millis(12));
+        Ok(())
+    }
+    /// 1 left, 3 right; 4 to 7 turn the wheel up, down, left, right
+    pub fn button(&self, b: u8, down: bool) -> Result<(), String> {
+        say(self.fake(if down { xproto::BUTTON_PRESS_EVENT } else { xproto::BUTTON_RELEASE_EVENT }, b, 0, 0))?;
+        std::thread::sleep(Duration::from_millis(if b > 3 { 4 } else { 12 }));
+        Ok(())
+    }
+
+    // ---------- keyboard ----------
+
+    fn learn_keys(&self) -> R<()> {
+        let s = self.c.setup();
+        let m = self.c.get_keyboard_mapping(s.min_keycode, s.max_keycode - s.min_keycode + 1)?.reply()?;
+        let mut k = Keys { per: m.keysyms_per_keycode, ..Default::default() };
+        for (i, row) in m.keysyms.chunks(m.keysyms_per_keycode as usize).enumerate() {
+            let code = s.min_keycode + i as u8;
+            if row.iter().all(|&y| y == 0) {
+                k.free.push(code);
+                continue;
+            }
+            for (shift, &y) in row.iter().take(2).enumerate() {
+                if y != 0 {
+                    k.known.entry(y).or_insert((code, shift == 1));
+                }
+            }
+        }
+        *self.keys.borrow_mut() = k;
+        Ok(())
+    }
+    /// The key for a letter. Letters that the keyboard does not have borrow a key that does nothing.
+    fn code(&self, y: u32) -> R<(u8, bool)> {
+        let mut k = self.keys.borrow_mut();
+        if let Some(&c) = k.known.get(&y) {
+            return Ok(c);
+        }
+        let code = match k.free.pop() {
+            Some(c) => c,
+            None if !k.borrowed.is_empty() => k.borrowed.remove(0),
+            None => return Err("this keyboard has no free key".into()),
+        };
+        k.known.retain(|_, v| v.0 != code);
+        self.c.change_keyboard_mapping(1, code, k.per, &vec![y; k.per as usize])?;
+        self.c.sync_now()?;
+        std::thread::sleep(Duration::from_millis(25)); // programs have to learn about it first
+        k.borrowed.push(code);
+        k.known.insert(y, (code, false));
+        Ok((code, false))
+    }
+    /// Gives borrowed keys back.
+    fn give_back(&self) -> R<()> {
+        let mut k = self.keys.borrow_mut();
+        if k.borrowed.is_empty() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(60)); // slow programs still look the letters up
+        for code in std::mem::take(&mut k.borrowed) {
+            self.c.change_keyboard_mapping(1, code, k.per, &vec![0; k.per as usize])?;
+            k.known.retain(|_, v| v.0 != code);
+            k.free.push(code);
+        }
+        self.c.sync_now()?;
+        Ok(())
+    }
+    fn key(&self, code: u8, down: bool) -> R<()> {
+        self.fake(if down { xproto::KEY_PRESS_EVENT } else { xproto::KEY_RELEASE_EVENT }, code, 0, 0)
+    }
+    fn tap(&self, hold: &[u32], y: u32) -> R<()> {
+        let (code, shift) = self.code(y)?;
+        let mut held = vec![];
+        for &h in hold.iter().chain(shift.then_some(&keys::SHIFT)) {
+            let c = self.code(h)?.0;
+            if !held.contains(&c) {
+                self.key(c, true)?;
+                held.push(c);
+            }
+        }
+        self.key(code, true)?;
+        std::thread::sleep(Duration::from_millis(1));
+        self.key(code, false)?;
+        for c in held.into_iter().rev() {
+            self.key(c, false)?;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        Ok(())
+    }
+    /// Runs with the first keyboard layout, because the other ones have other letters on the same keys.
+    fn first_layout(&self, f: impl FnOnce() -> R<()>) -> R<()> {
+        let core = u16::from(xkb::ID::USE_CORE_KBD);
+        let lock = |g: u8| -> R<()> {
+            self.c.xkb_latch_lock_state(core, ModMask::default(), ModMask::default(), true, g.into(), ModMask::default(), false, 0)?;
+            self.c.sync_now()
+        };
+        let old = if self.xkb { self.c.xkb_get_state(core)?.reply().map(|s| u8::from(s.locked_group)).unwrap_or(0) } else { 0 };
+        if old != 0 {
+            lock(0)?;
+        }
+        let r = f();
+        if old != 0 {
+            lock(old)?;
+        }
+        r
+    }
+    pub fn press(&self, hold: &[u32], y: u32) -> Result<(), String> {
+        say(self.first_layout(|| self.tap(hold, y)).and_then(|_| self.give_back()))
+    }
+    pub fn write(&self, t: &str, soft: bool) -> Result<(), String> {
+        let _ = self.learn_keys(); // the person may have changed the layout
+        say(self
+            .first_layout(|| {
+                for c in t.chars() {
+                    self.tap(if c == '\n' && soft { &[keys::SHIFT] } else { &[] }, keys::of_char(c))?;
+                }
+                Ok(())
+            })
+            .and_then(|_| self.give_back()))
+    }
+
+    // ---------- pictures ----------
+
+    pub fn picture(&self, r: &Rect) -> Result<Picture, String> {
+        let (w, h) = (r.w as usize, r.h as usize);
+        let i = say((|| Ok(self.c.get_image(ImageFormat::Z_PIXMAP, self.root, r.x as i16, r.y as i16, w as u16, h as u16, !0)?.reply()?))())?;
+        if i.data.len() < w * h * 4 {
+            return Err("This screen uses colours I don't know".into());
+        }
+        Ok(Picture { w, h, rgb: i.data[..w * h * 4].chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect() })
+    }
+}
+trait Sync {
+    fn sync_now(&self) -> R<()>;
+}
+impl Sync for RustConnection {
+    fn sync_now(&self) -> R<()> {
+        self.get_input_focus()?.reply()?; // the answer comes after everything before it
+        Ok(())
+    }
+}

@@ -1,6 +1,5 @@
 //! Mac: reads apps through Accessibility, takes pictures with ScreenCaptureKit, and presses, types and scrolls.
 //! Buttons are pressed through Accessibility first, so the person's mouse stays where it is.
-use super::Rect;
 use accessibility_sys::*;
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, CFTypeRef, TCFType};
@@ -22,7 +21,7 @@ use std::process::Command;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 use swooplet_brain::ears::base64;
-use swooplet_brain::run::{Act, Spot};
+use swooplet_brain::run::{Act, Rect, Spot};
 use swooplet_brain::words::{How, Item, Platform, Row, Screen};
 use tauri::{AppHandle, Manager, WebviewWindow};
 

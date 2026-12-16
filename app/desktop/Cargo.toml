@@ -35,4 +35,6 @@ core-graphics = { version = "0.25", features = ["highsierra"] }
 keyring = { version = "3", features = ["windows-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+swooplet-linux = { path = "../linux" }
+gtk = "0.19"
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }

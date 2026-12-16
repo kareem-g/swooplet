@@ -1,0 +1,35 @@
+//! Tries the Linux part on the app in front: `try list`, `try click Save`, `try set "Search" hello`, `try type hello`, `try key ctrl+a`, `try open Calculator`, `try window left`, `try scroll down`, `try shot picture.jpg`
+use swooplet_brain::run::{Act, Spot};
+use swooplet_brain::words::{How, make_list, named};
+use swooplet_linux::Linux;
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let a: Vec<&str> = a.iter().map(String::as_str).collect();
+    let l = Linux::new(std::env::temp_dir(), Box::new(|_| {}));
+    let t = std::time::Instant::now();
+    let s = l.screen().expect("no accessibility");
+    let list = make_list(&s);
+    eprintln!("read {} in {:.0} ms", s.app, t.elapsed().as_secs_f64() * 1000.0);
+    let row = |n: &str| list.rows[named(n, &list.rows).unwrap_or_else(|| panic!("no {n} in\n{}", list.text)) - 1].clone();
+    let act = match a[..] {
+        ["shot", file] => {
+            let p = l.picture(None, &[]).unwrap();
+            return std::fs::write(file, p.jpeg().unwrap()).unwrap();
+        }
+        ["where", n] => return println!("{:?}", l.rect(row(n).id)),
+        ["click", n] if row(n).role == "menu" => Act::Menu(row(n).name),
+        ["click", n] => Act::Click(How::Click, Spot::Row(row(n))),
+        ["mouse", n] => Act::Click(How::Click, Spot::At(l.rect(row(n).id).unwrap().middle().0, l.rect(row(n).id).unwrap().middle().1)),
+        ["set", n, v] => Act::Set(row(n), v.into()),
+        ["type", t] => Act::Type(t.into(), false),
+        ["key", k] => Act::Key(k.into(), 1),
+        ["open", n] => Act::Open(n.into()),
+        ["window", w] => Act::Window(w.into()),
+        ["scroll", w] => Act::Scroll(w.into(), 5),
+        _ => return println!("app {}\n{}", s.app, list.text),
+    };
+    let t = std::time::Instant::now();
+    l.act(&act).unwrap();
+    eprintln!("did it in {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+}

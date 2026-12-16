@@ -3,33 +3,20 @@
 mod mac;
 #[cfg(target_os = "macos")]
 use mac as native;
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as native;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod blank;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use blank as native;
 
 pub use native::{ask_permission, float, permissions, show};
 use serde_json::json;
-use swooplet_brain::run::{Act, Host, Mark, Spot};
+use swooplet_brain::run::{Act, Host, Mark, Rect, Spot};
 use swooplet_brain::words::{Platform, Screen};
 use tauri::{AppHandle, Emitter, Manager};
-
-/// A place on the screen in points from the top left.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Rect {
-    pub x: f64,
-    pub y: f64,
-    pub w: f64,
-    pub h: f64,
-}
-impl Rect {
-    pub fn touches(&self, o: &Rect) -> bool {
-        self.x < o.x + o.w && o.x < self.x + self.w && self.y < o.y + o.h && o.y < self.y + self.h
-    }
-    pub fn middle(&self) -> (f64, f64) {
-        (self.x + self.w / 2.0, self.y + self.h / 2.0)
-    }
-}
 
 pub struct Computer {
     app: AppHandle,
@@ -38,6 +25,18 @@ pub struct Computer {
 impl Computer {
     pub fn new(app: AppHandle) -> Self {
         Computer { native: native::Native::new(app.clone()), app }
+    }
+    /// Remembers the app in front, just before the popup opens.
+    pub fn note(&self) {
+        #[cfg(target_os = "linux")]
+        self.native.note();
+    }
+    /// What is behind a place on the screen, for the glass that Swooplet draws itself.
+    pub fn behind(&self, r: Rect) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        return self.native.behind(r);
+        #[cfg(not(target_os = "linux"))]
+        return Some(r).and(None);
     }
     fn paper(&self) -> Option<tauri::WebviewWindow> {
         let w = self.app.get_webview_window("draw")?;
@@ -61,6 +60,8 @@ impl Host for Computer {
         self.native.act(a)
     }
     fn draw(&self, marks: &[Mark]) {
+        // pages count in points, X11 and Windows in dots
+        let k = if cfg!(target_os = "macos") { 1.0 } else { self.app.primary_monitor().ok().flatten().map_or(1.0, |m| m.scale_factor()) };
         let list: Vec<_> = marks
             .iter()
             .filter_map(|m| {
@@ -68,7 +69,7 @@ impl Host for Computer {
                     Spot::At(x, y) => Rect { x: *x, y: *y, w: 0.0, h: 0.0 },
                     Spot::Row(r) => self.native.rect(r.id)?,
                 };
-                Some(json!({"x": r.x, "y": r.y, "w": r.w, "h": r.h, "label": m.label, "shape": m.shape.name(), "color": m.color}))
+                Some(json!({"x": r.x / k, "y": r.y / k, "w": r.w / k, "h": r.h / k, "label": m.label, "shape": m.shape.name(), "color": m.color}))
             })
             .collect();
         let Some(w) = self.paper() else { return };

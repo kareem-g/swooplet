@@ -29,7 +29,7 @@ jobs:
           restore-keys: linux-
       - name: Engine
         run: |
-          curl -fsSL -o engine.tgz "https://github.com/ggml-org/llama.cpp/releases/download/$ENGINE/llama-$ENGINE-bin-ubuntu-vulkan-x64.tar.gz"
+          curl -fsSL --retry 8 --retry-all-errors --retry-delay 10 -o engine.tgz "https://github.com/ggml-org/llama.cpp/releases/download/$ENGINE/llama-$ENGINE-bin-ubuntu-vulkan-x64.tar.gz"
           echo "cf3808175fe69d93f2b5283a9585638603cb61a7b4e6bb7e03fc2f8994ebddd5  engine.tgz" | sha256sum -c
           mkdir -p all app/desktop/engine && tar xzf engine.tgz -C all
           from=$(dirname "$(find all -name llama-server -type f)")
@@ -40,10 +40,20 @@ jobs:
         working-directory: app
         run: |
           rustup toolchain install stable --profile minimal && rustup default stable
-          cargo test --workspace
+          cargo test --release -p swooplet-brain -p swooplet-linux
+          cargo build --release -p swooplet-linux --examples
       - name: Package
         working-directory: app/desktop
         run: npx --yes @tauri-apps/cli@2 build --bundles deb
+      - name: Try it on a desktop
+        run: |
+          sudo apt-get install -yq --no-install-recommends xvfb xauth dbus-x11 xfwm4 at-spi2-core libatk-adaptor mousepad gnome-calculator xdotool x11-xserver-utils libglib2.0-bin adwaita-icon-theme fonts-noto-core gsettings-desktop-schemas dconf-gsettings-backend
+          sudo apt-get install -yq ./app/target/release/bundle/deb/*.deb
+          dpkg -L swooplet | head -40
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" app/linux/test.sh "$PWD/out" /usr/bin/swooplet
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: pictures, path: out, if-no-files-found: ignore }
       - name: Release
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |

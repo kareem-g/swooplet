@@ -10,6 +10,6 @@ swooplet-brain = { path = "../brain" }
 serde = "1"
 zbus = "5"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
-x11rb = { version = "0.13", features = ["xtest", "randr", "xkb"] }
+x11rb = { version = "0.13", features = ["xtest", "randr", "xkb", "xinput", "composite"] }
 png = "0.18"
 jpeg-encoder = "0.6"

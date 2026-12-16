@@ -9,7 +9,7 @@ pub mod x;
 use ax::{Ax, Node};
 use picture::Picture;
 use portal::Portal;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use swooplet_brain::ears::base64;
@@ -24,8 +24,31 @@ struct Menus {
     at: Instant,
     all: Vec<(String, Node)>,
 }
+/// Working beside the person, who goes on using the computer.
+#[derive(Default)]
+struct Beside {
+    on: bool,
+    /// a task is running
+    busy: bool,
+    /// the window that Swooplet works in is the last one; the ones before it opened it
+    chain: Vec<u32>,
+    pid: Option<u32>,
+    /// windows that were there before; a new one of the same program is a dialog
+    known: Vec<u32>,
+    /// what the person works in
+    person: Option<u32>,
+    /// new windows that were put behind the person's window once
+    put_back: Vec<u32>,
+    /// the window in front when the last task ended: until that changes, the next task goes on in the same place
+    rest: Option<u32>,
+}
 pub struct Linux {
     pub wayland: bool,
+    beside: RefCell<Beside>,
+    /// the field that was chosen last
+    field: RefCell<Option<Node>>,
+    /// the popup gave the keyboard back
+    given: Cell<bool>,
     ax: Result<Ax, String>,
     x: Option<X>,
     portal: RefCell<Option<Portal>>,
@@ -46,13 +69,91 @@ impl Linux {
     /// `folder`: where Swooplet keeps its things.
     pub fn new(folder: PathBuf, aside: Aside) -> Self {
         let wayland = wayland();
-        Linux { wayland, ax: Ax::new(), x: if wayland { None } else { X::new().ok() }, portal: RefCell::default(), memory: folder.join("desktop-permission"), aside, front: RefCell::default(), window: RefCell::default(), places: RefCell::default(), menus: RefCell::default(), all: apps::installed() }
+        if !wayland {
+            x::tidy_up();
+        }
+        Linux { wayland, beside: RefCell::default(), field: RefCell::default(), given: Cell::new(false), ax: Ax::new(), x: if wayland { None } else { X::new().ok() }, portal: RefCell::default(), memory: folder.join("desktop-permission"), aside, front: RefCell::default(), window: RefCell::default(), places: RefCell::default(), menus: RefCell::default(), all: apps::installed() }
     }
     fn ahead(&self, ax: &Ax) -> Option<(Node, Node)> {
         ax.front(self.x.as_ref().and_then(|x| x.pid(x.front()?)))
     }
+    /// A task begins. `beside`: stay in this window and leave the person's mouse and keyboard alone.
+    pub fn begin(&self, beside: bool) {
+        self.beside.borrow_mut().on = beside;
+        self.note();
+        let (w, x) = (*self.window.borrow(), self.x.as_ref());
+        let mut b = self.beside.borrow_mut();
+        if !beside {
+            *b = Beside::default();
+            return;
+        }
+        b.busy = true;
+        if b.chain.last().copied() != w {
+            b.chain = w.into_iter().collect();
+        }
+        b.pid = w.and_then(|w| x?.pid(w));
+        b.known = x.map(X::windows).unwrap_or_default();
+        b.person = x.and_then(X::front).or(b.person).or(w);
+        b.put_back.clear();
+        self.given.set(false);
+        *self.field.borrow_mut() = None;
+    }
+    pub fn end(&self) {
+        let mut b = self.beside.borrow_mut();
+        if std::mem::take(&mut b.busy) {
+            b.rest = self.x.as_ref().and_then(X::front).or(b.person);
+        }
+    }
+    fn is_beside(&self) -> bool {
+        let b = self.beside.borrow();
+        b.on && b.busy
+    }
+    /// Does the task stay where it was, whatever is in front now?
+    fn stays(&self) -> bool {
+        let b = self.beside.borrow();
+        b.on && (b.busy || (b.rest.is_some() && !b.chain.is_empty() && self.x.as_ref().is_none_or(|x| x.front().is_none_or(|f| Some(f) == b.rest))))
+    }
+    /// Finds the window of the running task again, or the dialog that it opened.
+    fn same(&self) -> Option<(Node, Node)> {
+        let ax = self.ax.as_ref().ok()?;
+        let Some(x) = &self.x else { return self.front.borrow().clone().filter(|f| !ax.gone(&f.1)) };
+        let w = {
+            let (open, mut b) = (x.windows(), self.beside.borrow_mut());
+            b.chain.retain(|w| open.contains(w));
+            let new: Vec<u32> = open.into_iter().filter(|w| b.busy && b.pid.is_some() && !b.known.contains(w) && !b.chain.contains(w) && x.pid(*w) == b.pid).collect();
+            b.chain.extend(new);
+            b.chain.last().copied()
+        };
+        self.give_front_back(false);
+        *self.window.borrow_mut() = w;
+        let f = w.and_then(|w| ax.window(x.pid(w)?, &x.title(w)));
+        *self.front.borrow_mut() = f.clone();
+        f
+    }
+    /// The person keeps the window they work in. `ours`: what just came to the front did so because of Swooplet.
+    fn give_front_back(&self, ours: bool) {
+        let Some((x, now)) = self.x.as_ref().and_then(|x| Some((x, x.front()?))) else { return };
+        let mut b = self.beside.borrow_mut();
+        if !b.busy || b.person == Some(now) {
+            return;
+        }
+        let new = !b.known.contains(&now) && !b.put_back.contains(&now);
+        if !b.chain.contains(&now) || !(ours || new) {
+            b.person = Some(now); // the person went there
+            return;
+        }
+        if new {
+            b.put_back.push(now);
+        }
+        if let Some(p) = b.person {
+            x.activate(p);
+        }
+    }
     /// Remembers which app is in front. Call it before Swooplet opens its popup.
     pub fn note(&self) -> Option<(Node, Node)> {
+        if self.stays() {
+            return self.same();
+        }
         if let Some(w) = self.x.as_ref().and_then(X::front) {
             *self.window.borrow_mut() = Some(w);
         }
@@ -137,8 +238,11 @@ impl Linux {
                 p?
             }
         };
-        if self.x.is_some() {
+        if let Some(x) = &self.x {
             own.iter().for_each(|o| p.cover(o.x as i64, o.y as i64, o.w as i64, o.h as i64));
+            if let Some(w) = self.window.borrow().filter(|_| self.is_beside()) {
+                x.on_top(&mut p, w);
+            }
         }
         Ok(match part {
             Some([x, y, w, h]) => p.cut(x.max(0.0) as usize, y.max(0.0) as usize, w as usize, h as usize),
@@ -153,6 +257,16 @@ impl Linux {
 
     /// Runs with the app in front again instead of Swooplet's popup.
     fn there(&self, f: impl FnOnce(Hands) -> Result<(), String>) -> Result<(), String> {
+        if self.is_beside() {
+            let x = self.x.as_ref().ok_or("Wayland has only one mouse and keyboard, and this step needs them. Switch off \"Work in the background\"")?;
+            let w = self.window.borrow().ok_or("The window I worked in is closed")?;
+            x.work_beside(Some(w))?;
+            let r = f(Hands::X(x, self.corner()));
+            let _ = x.work_beside(None);
+            std::thread::sleep(Duration::from_millis(15));
+            self.give_front_back(true);
+            return r;
+        }
         if let Some(x) = &self.x {
             if let Some(w) = self.window.borrow().filter(|_| x.front().is_none()) {
                 x.activate(w);
@@ -177,11 +291,60 @@ impl Linux {
             Spot::Row(r) => self.rect(r.id).map(|r| r.middle()).ok_or("I can't tell where that is".into()),
         }
     }
+    /// Nothing in front of the window at this place? Beside the person, a click must never land in their window.
+    fn free(&self, (x, y): (f64, f64)) -> Result<(), String> {
+        let (at, w) = (self.corner(), *self.window.borrow());
+        match (&self.x, w) {
+            (Some(s), Some(w)) if self.is_beside() && s.covered(w, x + at.0, y + at.1) => Err("Your window is in front of that place. Move it aside, or switch off \"Work in the background\"".into()),
+            _ => Ok(()),
+        }
+    }
+    /// Opens a program behind the person's window and goes on in it.
+    fn open_beside(&self, x: &X, app: &apps::App) -> Result<(), String> {
+        let here = |w: u32| {
+            let mut b = self.beside.borrow_mut();
+            (b.chain, b.pid) = (vec![w], x.pid(w));
+            b.known = x.windows();
+        };
+        if let Some(w) = x.window_of(|n| app.is(n)) {
+            here(w);
+            return Ok(());
+        }
+        let before = x.windows();
+        app.start()?;
+        let until = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(60));
+            let Some(w) = x.windows().into_iter().rev().find(|w| !before.contains(w)) else { continue };
+            here(w);
+            for _ in 0..12 {
+                self.give_front_back(true); // the desktop puts new windows in front
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            return Ok(());
+        }
+        Err(format!("{} does not open", app.name))
+    }
     pub fn act(&self, a: &Act) -> Result<(), String> {
+        if !self.is_beside() {
+            return self.do_it(a);
+        }
+        // the person typed into the popup: they get the keyboard back before anything is done
+        if let Some((x, p)) = self.x.as_ref().zip(self.beside.borrow().person).filter(|(x, _)| !self.given.replace(true) && x.front().is_none()) {
+            x.activate(p);
+        }
+        let r = self.do_it(a);
+        self.give_front_back(true);
+        r
+    }
+    fn do_it(&self, a: &Act) -> Result<(), String> {
         let ax = self.ax.as_ref().map_err(Clone::clone)?;
         match a {
             Act::Open(name) => {
                 let app = self.all.iter().find(|a| a.name == *name).ok_or(format!("{name} is not installed"))?;
+                if let Some(x) = self.x.as_ref().filter(|_| self.is_beside()) {
+                    return self.open_beside(x, app);
+                }
                 if let Some((x, w)) = self.x.as_ref().and_then(|x| Some((x, x.window_of(|n| app.is(n))?))) {
                     x.activate(w);
                     return Ok(());
@@ -204,6 +367,7 @@ impl Linux {
                         _ => false,
                     };
                     if quiet {
+                        *self.field.borrow_mut() = Some(n).filter(|_| r.role.ends_with("field"));
                         return Ok(());
                     }
                     if ax.gone(&n) {
@@ -211,21 +375,39 @@ impl Linux {
                     }
                 }
                 let p = self.place(spot)?;
+                self.free(p)?;
                 self.there(|h| h.click(*how, p))
             }
             Act::Drag(from, to) => {
                 let (a, b) = (self.place(from)?, self.place(to)?);
+                self.free(a).and_then(|_| self.free(b))?;
                 self.there(|h| h.drag(a, b))
             }
             Act::Scroll(way, 0) => self.there(|h| h.press(if way == "top" { "ctrl+home" } else { "ctrl+end" })),
             Act::Scroll(way, by) => {
                 let middle = self.x.as_ref().zip(*self.window.borrow()).and_then(|(x, w)| x.rect(w)).map(|r| r.middle()).map(|(x, y)| (x - self.corner().0, y - self.corner().1));
+                if middle.is_some_and(|m| self.free(m).is_err()) {
+                    // the person's window is in front: the keyboard scrolls too
+                    let k = match way.as_str() { "up" => "pageup", "down" => "pagedown", "left" => "left", _ => "right" };
+                    return self.there(|h| (0..by.div_ceil(5)).try_for_each(|_| h.press(k)));
+                }
                 self.there(|h| h.scroll(way, *by, middle))
+            }
+            Act::Type(t, _) if self.x.is_none() && self.is_beside() => {
+                let only = || self.places.borrow().iter().map(|p| p.0.clone()).find(|n| ax.can_write(n));
+                let n = self.field.borrow().clone().or_else(only).ok_or("Which field? Say \"click\" and its name first")?;
+                if ax.insert(&n, t) { Ok(()) } else { Err("This field can't be filled in the background on Wayland".into()) }
             }
             Act::Type(t, soft) => self.there(|h| h.write(t, *soft)),
             Act::Key(k, n) => self.there(|h| (0..*n).try_for_each(|_| h.press(k))),
             Act::Set(r, v) => self.set(ax, r, v),
             Act::Window(what) => match (&self.x, *self.window.borrow()) {
+                (Some(x), Some(w)) if what == "next" && self.is_beside() => {
+                    let other = x.windows().into_iter().rev().find(|o| *o != w).ok_or("There is no other window")?;
+                    let mut b = self.beside.borrow_mut();
+                    (b.chain, b.pid) = (vec![other], x.pid(other));
+                    Ok(())
+                }
                 _ if what == "next" => self.there(|h| h.press("alt+tab")),
                 (Some(x), Some(w)) => x.arrange(w, what),
                 _ => self.there(|h| h.press(match what.as_str() { "left" => "win+left", "right" => "win+right", "full" => "win+up", "minimize" => "win+h", _ => "alt+f4" })),
@@ -283,7 +465,7 @@ impl Linux {
     /// Waits until the window in front stays the same for a moment.
     pub fn settle(&self) {
         let Ok(ax) = &self.ax else { return };
-        let sign = || self.ahead(ax).map(|(_, w)| (ax.sign(&w), w));
+        let sign = || if self.is_beside() { self.same() } else { self.ahead(ax) }.map(|(_, w)| (ax.sign(&w), w));
         let until = Instant::now() + Duration::from_millis(3000);
         std::thread::sleep(Duration::from_millis(180));
         let mut old = sign();
@@ -320,6 +502,7 @@ impl Hands<'_> {
     }
     fn click(self, how: How, p: (f64, f64)) -> Result<(), String> {
         let back = if let Hands::X(h, _) = self { h.pointer() } else { None };
+        let beside = matches!(self, Hands::X(h, _) if h.is_beside());
         self.go(p)?;
         for _ in 0..if how == How::Double { 2 } else { 1 } {
             self.button(how == How::Right, true)?;
@@ -328,7 +511,7 @@ impl Hands<'_> {
         // the person's pointer goes back to where it was, unless a menu is open under it
         if let (Hands::X(h, _), Some((x, y)), false) = (self, back, how == How::Right) {
             std::thread::sleep(Duration::from_millis(40));
-            h.go(x, y)?;
+            if beside { h.park()? } else { h.go(x, y)? }
         }
         Ok(())
     }
@@ -354,6 +537,9 @@ impl Hands<'_> {
                 for _ in 0..by {
                     h.button(b, true)?;
                     h.button(b, false)?;
+                }
+                if h.is_beside() {
+                    return h.park();
                 }
                 back.map_or(Ok(()), |(x, y)| h.go(x, y))
             }

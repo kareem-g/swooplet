@@ -19,6 +19,8 @@ pub struct Settings {
     pub careful: bool,
     /// only show what would happen
     pub practice: bool,
+    /// work beside the person: their mouse, keyboard and window in front are left alone
+    pub background: bool,
     pub sounds: bool,
     /// listen as soon as the popup opens
     pub listen: bool,
@@ -37,6 +39,7 @@ impl Default for Settings {
             url: v.url.into(),
             careful: true,
             practice: false,
+            background: false,
             sounds: true,
             listen: true,
             key: if cfg!(target_os = "macos") { "Alt+Space" } else { "Ctrl+Alt+Space" }.into(),

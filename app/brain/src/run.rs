@@ -54,6 +54,9 @@ pub trait Host {
     /// A picture (JPEG or PNG in base64) of the whole screen or of a part (x, y, width, height), made `w` x `h`.
     fn shot(&self, part: Option<[f64; 4]>, w: u32, h: u32) -> Result<String, String>;
     fn act(&self, a: &Act) -> Result<(), String>;
+    /// A task begins and ends. In between, a host that works beside the person stays in the same window.
+    fn begin(&self) {}
+    fn end(&self) {}
     /// Draws on top of the screen; an empty list clears it.
     fn draw(&self, marks: &[Mark]);
     /// Lets the person draw with the mouse.
@@ -179,7 +182,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
         if std::mem::take(&mut self.pointing) {
             self.host.draw(&self.drawn);
         }
+        self.host.begin();
         let r = self.one(said, 0, job);
+        self.host.end();
         self.stopper.end();
         match r {
             _ if !self.stopper.alive(job) => Outcome::Stopped,

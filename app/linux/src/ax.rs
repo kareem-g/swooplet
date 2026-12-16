@@ -157,6 +157,27 @@ impl Ax {
             all.into_iter().next().map(|f| (f.1, f.2))
         })
     }
+    /// The app of this process and its window with this title, also when it is not in front.
+    pub fn window(&self, owner: u32, title: &str) -> Option<(Node, Node)> {
+        let root = Node { bus: "org.a11y.atspi.Registry".into(), path: "/org/a11y/atspi/accessible/root".into() };
+        zbus::block_on(async {
+            let apps = self.kids(&root).await;
+            let pids = join_all(apps.iter().map(|a| self.pid(&a.bus))).await;
+            let app = apps.into_iter().zip(pids).find(|(_, p)| *p == owner)?.0;
+            let windows = self.kids(&app).await;
+            let names = join_all(windows.iter().map(|w| self.name(w))).await;
+            let i = names.iter().position(|n| n == title).or_else(|| (windows.len() == 1).then_some(0))?;
+            Some((app, windows[i].clone()))
+        })
+    }
+    /// Adds text where the cursor of a field is, without the keyboard.
+    pub fn insert(&self, n: &Node, t: &str) -> bool {
+        zbus::block_on(async {
+            let at: i32 = self.get(n, "org.a11y.atspi.Text", "CaretOffset").await.unwrap_or(0);
+            let of = "org.a11y.atspi.EditableText";
+            self.call::<_, bool>(n, of, "InsertText", &(at.max(0), t, t.chars().count() as i32)).await.unwrap_or(false)
+        })
+    }
     pub fn gone(&self, n: &Node) -> bool {
         zbus::block_on(async {
             let s = self.state(n).await;
@@ -333,6 +354,9 @@ impl Ax {
     }
     pub fn focus(&self, n: &Node) -> bool {
         zbus::block_on(self.call(n, COMPONENT, "GrabFocus", &())).unwrap_or(false)
+    }
+    pub fn can_write(&self, n: &Node) -> bool {
+        zbus::block_on(self.state(n)) & state::EDITABLE != 0
     }
     pub fn checked(&self, n: &Node) -> bool {
         zbus::block_on(self.state(n)) & (state::CHECKED | state::PRESSED) != 0

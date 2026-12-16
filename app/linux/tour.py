@@ -2,7 +2,7 @@
 """Uses Swooplet like a person does, on a real (invisible) desktop: types and says commands, then looks into the apps to see
 whether it really happened. `tour.py OUT` tests; `tour.py OUT film` also makes OUT/film.mp4.
 Run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" /usr/bin/python3 app/linux/tour.py OUT [film]"""
-import json, os, re, subprocess as sp, sys, tempfile, time
+import json, os, re, subprocess as sp, sys, tempfile, threading, time
 import gi
 gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi
@@ -81,7 +81,9 @@ def cell(x, y):
     run("xdotool", "key", "ctrl+Home", *["Right"] * x, *["Down"] * y, "ctrl+c"); time.sleep(1); return run("xclip", "-o", "-selection", "clipboard")
 
 # ---------- Swooplet ----------
-log = open(f"{out}/app.log", "w"); swooplet = start("swooplet", log=log)
+SET = os.path.expanduser("~/.config/app.swooplet.desktop/settings.json")
+def settings(**k): os.makedirs(os.path.dirname(SET), exist_ok=True); json.dump(k, open(SET, "w"))
+log = open(f"{out}/app.log", "w"); settings(); swooplet = start("swooplet", log=log)
 def said(): return [l for l in open(f"{out}/app.log", errors="replace").read().splitlines() if not l.startswith("ALSA")]
 def popup(): return next((w for w in run("xdotool", "search", "--onlyvisible", "--name", "^Swooplet$").split()), None)
 def show():
@@ -170,17 +172,52 @@ def long():
     nothing()
     ask("In your own words", "open the calculator and work out 12 plus 30", lambda r: "42" in calc(), **L)
 
+MINE = """
+import tkinter as t
+w=t.Tk();w.title("My work");w.geometry("560x420+690+340");x=t.Text(w,font=("DejaVu Sans",15),wrap="word");x.pack(fill="both",expand=True);x.focus_set()
+def keep(): open(%r,"w").write(x.get("1.0","end-1c"));w.after(100,keep)
+keep();w.mainloop()""" % f"{tmp}/mine"
+STORY = "I keep writing my own text here while Swooplet does its job in the other window. My mouse stays where I put it, and every letter has to arrive. "
+def beside(title, text, check, before=lambda: None, most=420):
+    """Like `ask`, but the person goes on typing and moves their own mouse at the same time."""
+    run("pkill", "-f", "mine.py"); before(); open(f"{tmp}/mine.py", "w").write(MINE); start("/usr/bin/python3", f"{tmp}/mine.py"); until(lambda: run("xdotool", "search", "--name", "^My work$")); time.sleep(1)
+    me = run("xdotool", "search", "--name", "^My work$").split()[-1]; typed = []; lost = []; stop = []
+    def person():
+        until(lambda: len([l for l in said()[n:] if l.startswith(("think", "done"))]), 60, 0.05)      # as soon as the command is given
+        run("xdotool", "mousemove", "900", "600"); run("xdotool", "windowactivate", "--sync", me)
+        while not stop:
+            for c in STORY:
+                if stop: break
+                if run("xdotool", "getactivewindow") != me: lost.append(c)
+                run("xdotool", "type", "--delay", "0", c); typed.append(c); time.sleep(0.06)
+    n = len(said()); t = threading.Thread(target=person); t.start()
+    def right(r):
+        stop.append(1); t.join(); time.sleep(0.5); mine = open(f"{tmp}/mine").read(); r["mine"] = [len(mine), len(typed)]; r["mouse"] = run("xdotool", "getmouselocation", "--shell").split()[:2]
+        r["front"] = run("xdotool", "getactivewindow", "getwindowname"); r["not_in_front"] = len(lost); r["work"] = bool(until(lambda: check(r), 4))
+        return r["work"] and mine == "".join(typed) and r["mouse"] == ["X=900", "Y=600"] and r["front"] == "My work"
+    once = []
+    ask(title, text, lambda r: once[0] if once else once.append(right(r)) or once[0], kind="beside", most=most)
+    r = R[-1]; print("      the person's letters:", r.get("mine"), "mouse:", r.get("mouse"), "in front:", r.get("front"), "letters typed while another window was in front:", r.get("not_in_front"), "the task itself:", r.get("work"), flush=True)
+def together():
+    global swooplet
+    swooplet.terminate(); time.sleep(3); settings(background=True); swooplet = start("swooplet", log=log); n = len(said()); until(lambda: any(l.startswith("model: ready") for l in said()[n:]), 240, 1)
+    beside("While you keep working", "make me a grocery list with milk, eggs and bread", lambda r: all(w in doc().lower() for w in ("milk", "egg", "bread")), lambda: (notes(""), run("xdotool", "search", "--class", "mousepad", "windowmove", "20", "40")))
+    beside("While you keep working", "open the calculator, then press 7, then press times, then press 8, then press equals", lambda r: "56" in calc(), nothing)
+    beside("While you keep working", "go to the end of the document, then press enter, then type Buy batteries, then save the file", lambda r: saved().split() == "First line Buy batteries".split(), lambda: notes("First line"))
+    run("pkill", "-f", "mine.py"); print("second pointers:", run("xinput", "list", "--short").count("master pointer") - 1)
+
 ready = until(lambda: any(l.startswith("model: ready") for l in said()), 240, 1); print("model ready" if ready else "THE MODEL DID NOT START", [l for l in said() if l.startswith("model")], f"{now():.0f} s", flush=True)
 assert swooplet.poll() is None, "\n".join(said()[-30:])
 if film:
     raw = f"{tmp}/raw.mkv"; begin = time.time()
     film_p = sp.Popen(["ffmpeg", "-loglevel", "error", "-y", "-thread_queue_size", "512", "-f", "x11grab", "-framerate", "12", "-video_size", "1280x800", "-i", os.environ["DISPLAY"], "-thread_queue_size", "512", "-f", "pulse", "-i", "speaker.monitor", "-c:v", "libx264", "-preset", "ultrafast", "-qp", "20", "-c:a", "aac", raw], stdin=sp.PIPE); time.sleep(1.5)
-if only != "long": everyday()
-if only != "everyday": long()
+if only in ("", "everyday"): everyday()
+if only in ("", "long"): long()
+if only in ("", "together"): together()
 use = run("ps", "-eo", "rss=,comm="); print("memory in MB:", {l.split()[1]: int(l.split()[0]) // 1024 for l in use.splitlines() if re.search("swooplet|llama|WebKit", l)})
-for k in ("one", "long"):
+for k in ("one", "long", "beside"):
     a = [r for r in R if r["kind"] == k]
-    if a: print(f"{'everyday' if k == 'one' else 'long tasks'}: {sum(r['ok'] for r in a)} of {len(a)} right, middle time {sorted(r['took'] for r in a)[len(a) // 2]} s")
+    if a: print(f"{dict(one='everyday', long='long tasks', beside='beside the person')[k]}: {sum(r['ok'] for r in a)} of {len(a)} right, middle time {sorted(r['took'] for r in a)[len(a) // 2]} s")
 if film: film_p.communicate(b"q", timeout=60)
 swooplet.terminate(); time.sleep(3); nothing(); print("left over:", run("pgrep", "-l", "llama-server") or "nothing")
 
@@ -200,12 +237,12 @@ if film:
     good = lambda k: f"{sum(r['ok'] for r in R if r['kind'] == k)} of {sum(r['kind'] == k for r in R)}"
     card("Swooplet - test with the trial model\n\nEverything here runs offline on a small GitHub computer\nwithout a graphics chip, so the model is slow.\nWaiting is sped up. The real time is always shown.", 6)
     for i, r in enumerate(R):
-        if r["kind"] == "long" and (i == 0 or R[i - 1]["kind"] == "one"): card("Long tasks\n\nSeveral steps from one sentence", 3)
+        if r["kind"] != "one" and (i == 0 or R[i - 1]["kind"] != r["kind"]): card("Long tasks\n\nSeveral steps from one sentence" if r["kind"] == "long" else "Work in the background\n\nThe person keeps typing in their own window\nwhile Swooplet works in another one", 4)
         how = "says" if r["how"] == "say" else "types"; top = f"{i + 1}/{len(R)}  {r['title']}"; q = r["words"] if len(r["words"]) < 100 else r["words"][:97] + "..."
         wait = r["t2"] - r["t1"]; aim = 3.0 if r["kind"] == "one" else 12.0; fast = round(max(1.0, wait / aim), 1)
         clip(r["t0"] - off, r["t1"] - off, 1, top, f"The person {how}: {q}")
         clip(r["t1"] - off, r["t2"] - off, fast, top, f"{q}" if fast == 1 else f"Working, shown {fast:g} times faster")
         clip(r["t2"] - off, r["t3"] - off, 1, top, f"{'Worked' if r['ok'] else 'Went wrong'}. It took {r['took']:g} s here", "0x7ee2a8" if r["ok"] else "0xff9b8f")
-    card(f"Everyday commands: {good('one')} worked\nLong tasks: {good('long')} worked\n\nTrial model. The final one is still training.", 5)
+    card(f"Everyday commands: {good('one')} worked\nLong tasks: {good('long')} worked\nIn the background: {good('beside')} worked\n\nTrial model. The final one is still training.", 5)
     open(f"{tmp}/all.txt", "w").write("".join(f"file '{p}'\n" for p in parts))
     sp.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", f"{tmp}/all.txt", "-c", "copy", "-movflags", "+faststart", f"{out}/film.mp4"], check=True); print("film:", os.path.getsize(f"{out}/film.mp4") // 1000000, "MB")

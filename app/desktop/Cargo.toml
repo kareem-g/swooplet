@@ -29,7 +29,7 @@ block2 = "0.6"
 keyring = { version = "3", features = ["apple-native"] }
 accessibility-sys = "0.2"
 core-foundation = "0.10"
-core-graphics = { version = "0.25", features = ["highsierra"] }
+core-graphics = { version = "0.25", features = ["highsierra", "elcapitan"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }

@@ -38,5 +38,7 @@ impl Native {
     pub fn act(&self, _: &Act) -> Result<(), String> {
         Err("Swooplet cannot control this system yet".into())
     }
+    pub fn begin(&self, _: bool) {}
+    pub fn end(&self) {}
     pub fn settle(&self) {}
 }

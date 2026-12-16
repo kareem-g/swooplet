@@ -15,7 +15,7 @@ use objc2::runtime::AnyObject;
 use objc2::{AnyThread, ClassType, MainThreadOnly, define_class};
 use objc2_app_kit::{NSApplicationActivationPolicy, NSBitmapImageFileType, NSBitmapImageRep, NSPanel, NSRunningApplication, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace};
 use objc2_foundation::{NSArray, NSDictionary, NSNumber};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::mpsc::channel;
@@ -340,6 +340,26 @@ fn installed() -> Vec<String> {
 
 // ---------- keyboard and mouse ----------
 
+thread_local! {
+    /// Working beside the person: the app that gets the keys and clicks, and its window. Their own mouse and keyboard stay free.
+    static TO: Cell<Option<(i32, i64)>> = const { Cell::new(None) };
+}
+fn post(e: &CGEvent) {
+    match TO.get() {
+        Some((pid, _)) => e.post_to_pid(pid),
+        None => e.post(CGEventTapLocation::HID),
+    }
+}
+/// The number of the topmost normal window of an app, which clicks sent to it need.
+fn window_number(pid: i32) -> i64 {
+    use core_foundation::dictionary::CFDictionary;
+    use core_graphics::window::*;
+    let Some(all) = copy_window_info(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID) else { return 0 };
+    let all: CFArray<CFDictionary<CFString, CFType>> = unsafe { CFArray::wrap_under_get_rule(all.as_concrete_TypeRef()) };
+    let of = |d: &CFDictionary<CFString, CFType>, k| d.find(unsafe { CFString::wrap_under_get_rule(k) }).and_then(|v| v.downcast::<CFNumber>()).and_then(|n| n.to_i64());
+    unsafe { all.iter().find(|d| of(d, kCGWindowOwnerPID) == Some(pid as i64) && of(d, kCGWindowLayer) == Some(0)).and_then(|d| of(&d, kCGWindowNumber)).unwrap_or(0) }
+}
+
 fn source() -> Result<CGEventSource, String> {
     CGEventSource::new(CGEventSourceStateID::HIDSystemState).map_err(|_| "The keyboard is not reachable".to_string())
 }
@@ -369,7 +389,7 @@ fn press(keys: &str) -> Result<(), String> {
     for down in [true, false] {
         let e = CGEvent::new_keyboard_event(source()?, code, down).map_err(|_| "The keyboard is not reachable")?;
         e.set_flags(flags);
-        e.post(CGEventTapLocation::HID);
+        post(&e);
         std::thread::sleep(Duration::from_millis(4));
     }
     Ok(())
@@ -386,7 +406,7 @@ fn type_text(t: &str, soft: bool) -> Result<(), String> {
                 let e = CGEvent::new_keyboard_event(source()?, 0, down).map_err(|_| "The keyboard is not reachable")?;
                 e.set_string(&s);
                 e.set_flags(CGEventFlags::empty());
-                e.post(CGEventTapLocation::HID);
+                post(&e);
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -397,7 +417,11 @@ fn mouse(kind: CGEventType, x: f64, y: f64, button: CGMouseButton, clicks: i64) 
     let e = CGEvent::new_mouse_event(source()?, kind, CGPoint::new(x, y), button).map_err(|_| "The mouse is not reachable")?;
     e.set_flags(CGEventFlags::empty());
     e.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, clicks);
-    e.post(CGEventTapLocation::HID);
+    if let Some((_, window)) = TO.get() {
+        e.set_integer_value_field(EventField::MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER, window);
+        e.set_integer_value_field(EventField::MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE_THIS_EVENT, window);
+    }
+    post(&e);
     std::thread::sleep(Duration::from_millis(12));
     Ok(())
 }
@@ -412,6 +436,9 @@ fn click(how: How, x: f64, y: f64) -> Result<(), String> {
     for n in 1..=if how == How::Double { 2 } else { 1 } {
         mouse(LeftMouseDown, x, y, CGMouseButton::Left, n)?;
         mouse(LeftMouseUp, x, y, CGMouseButton::Left, n)?;
+    }
+    if TO.get().is_some() {
+        return Ok(()); // the pointer never moved
     }
     // the person's pointer goes back to where it was
     std::thread::sleep(Duration::from_millis(30));
@@ -428,6 +455,12 @@ pub struct Native {
     places: RefCell<Vec<(El, Rect)>>,
     menus: RefCell<HashMap<i32, (Instant, Vec<(String, El)>)>>,
     all: Vec<String>,
+    beside: Cell<bool>,
+    busy: Cell<bool>,
+    /// the app that a task beside the person works in
+    stay: Cell<Option<i32>>,
+    /// the app in front when the last task ended: until that changes, the next one goes on in the same app
+    rest: Cell<Option<i32>>,
 }
 /// Which of the system permissions are given: accessibility and screen pictures.
 pub fn permissions() -> (bool, bool) {
@@ -455,7 +488,41 @@ unsafe extern "C" {
 
 impl Native {
     pub fn new(app: AppHandle) -> Self {
-        Native { app, places: RefCell::default(), menus: RefCell::default(), all: installed() }
+        Native { app, places: RefCell::default(), menus: RefCell::default(), all: installed(), beside: Cell::default(), busy: Cell::default(), stay: Cell::default(), rest: Cell::default() }
+    }
+    /// A task begins. `beside`: stay in this app and leave the person's mouse, keyboard and front app alone.
+    pub fn begin(&self, beside: bool) {
+        self.beside.set(beside);
+        self.stay.set(self.target().map(|a| a.processIdentifier()));
+        self.busy.set(beside);
+    }
+    pub fn end(&self) {
+        if self.busy.replace(false) {
+            self.rest.set(front().map(|a| a.processIdentifier()));
+        }
+    }
+    /// The app to work in: the one in front, or the one that a task beside the person stays in.
+    fn target(&self) -> Option<Retained<NSRunningApplication>> {
+        let now = front();
+        let same = self.beside.get() && (self.busy.get() || (self.rest.get().is_some() && self.rest.get() == now.as_ref().map(|a| a.processIdentifier())));
+        match self.stay.get().filter(|_| same) {
+            Some(p) => NSRunningApplication::runningApplicationWithProcessIdentifier(p).filter(|a| !a.isTerminated()),
+            None => now,
+        }
+    }
+    /// Opens an app behind the person's window and goes on in it.
+    fn open_beside(&self, name: &str) -> Result<(), String> {
+        let ok = Command::new("/usr/bin/open").args(["-g", "-a", name]).status().is_ok_and(|s| s.success());
+        let until = Instant::now() + Duration::from_secs(if ok { 15 } else { 0 });
+        while Instant::now() < until {
+            let all = NSWorkspace::sharedWorkspace().runningApplications();
+            if let Some(a) = all.iter().find(|a| a.localizedName().is_some_and(|n| n.to_string() == name) || a.bundleURL().and_then(|u| u.lastPathComponent()).is_some_and(|n| n.to_string() == format!("{name}.app"))) {
+                self.stay.set(Some(a.processIdentifier()));
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        Err(format!("{name} does not open"))
     }
     pub fn platform(&self) -> Platform {
         Platform::Mac
@@ -488,7 +555,7 @@ impl Native {
         }
         let mut s = Screen { apps, all_apps: self.all.clone(), size: (b.size.width, b.size.height), scale, ..Default::default() };
         self.places.borrow_mut().clear();
-        let Some(f) = front().filter(|_| permissions().0) else { return Some(s) };
+        let Some(f) = self.target().filter(|_| permissions().0) else { return Some(s) };
         s.app = f.localizedName().map(|n| n.to_string()).unwrap_or_default();
         let pid = f.processIdentifier();
         let e = El::app(pid);
@@ -556,13 +623,23 @@ impl Native {
             return Err("Swooplet may not control the computer yet. Allow Accessibility in its settings".into());
         }
         give_back_keyboard(&self.app);
+        if self.busy.get() {
+            let pid = self.stay.get().ok_or("The app I worked in is closed")?;
+            TO.set(Some((pid, window_number(pid))));
+        }
+        let r = self.do_it(a);
+        TO.set(None);
+        r
+    }
+    fn do_it(&self, a: &Act) -> Result<(), String> {
         match a {
+            Act::Open(name) if self.busy.get() => self.open_beside(name),
             Act::Open(name) => {
                 let ok = Command::new("/usr/bin/open").args(["-a", name]).status().is_ok_and(|s| s.success());
                 if ok { Ok(()) } else { Err(format!("{name} does not open")) }
             }
             Act::Menu(path) => {
-                let pid = front().ok_or("No app is open")?.processIdentifier();
+                let pid = self.target().ok_or("No app is open")?.processIdentifier();
                 let item = self.menus.borrow().get(&pid).and_then(|m| m.1.iter().find(|x| swooplet_brain::words::tidy(&x.0) == *path).map(|x| x.1.clone()));
                 let ok = item.ok_or("That menu is gone")?.do_it("AXPress");
                 self.menus.borrow_mut().remove(&pid); // its names and what is greyed out may change
@@ -613,7 +690,7 @@ impl Native {
         }
     }
     fn front_window(&self) -> Result<El, String> {
-        front().map(|f| El::app(f.processIdentifier())).and_then(|a| window_of(&a)).ok_or_else(|| "No window is open".to_string())
+        self.target().map(|f| El::app(f.processIdentifier())).and_then(|a| window_of(&a)).ok_or_else(|| "No window is open".to_string())
     }
     fn scroll(&self, way: &str, by: u32) -> Result<(), String> {
         let w = self.front_window()?;
@@ -641,13 +718,19 @@ impl Native {
         let r = best.map(|b| b.1).or_else(|| w.rect()).ok_or("Nothing to scroll here")?;
         let (x, y) = r.middle();
         let back = pointer();
-        mouse(CGEventType::MouseMoved, x, y, CGMouseButton::Left, 0)?;
+        if TO.get().is_none() {
+            mouse(CGEventType::MouseMoved, x, y, CGMouseButton::Left, 0)?;
+        }
         let n = by as i32 * 3;
         let (dy, dx) = match way { "up" => (n, 0), "down" => (-n, 0), "left" => (0, n), _ => (0, -n) };
         for _ in 0..6 {
             let e = CGEvent::new_scroll_event(source()?, ScrollEventUnit::PIXEL, 2, dy * 4, dx * 4, 0).map_err(|_| "The mouse is not reachable")?;
-            e.post(CGEventTapLocation::HID);
+            e.set_location(CGPoint::new(x, y));
+            post(&e);
             std::thread::sleep(Duration::from_millis(9));
+        }
+        if TO.get().is_some() {
+            return Ok(());
         }
         mouse(CGEventType::MouseMoved, back.0, back.1, CGMouseButton::Left, 0)
     }
@@ -717,7 +800,7 @@ impl Native {
     /// Waits until the app in front and its window stay the same for a moment.
     pub fn settle(&self) {
         let sign = || {
-            let f = front()?;
+            let f = self.target()?;
             let w = window_of(&El::app(f.processIdentifier()))?;
             Some((f.processIdentifier(), w.text("AXTitle"), w.els("AXChildren").len()))
         };

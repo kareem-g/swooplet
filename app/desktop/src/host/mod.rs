@@ -59,6 +59,12 @@ impl Host for Computer {
     fn act(&self, a: &Act) -> Result<(), String> {
         self.native.act(a)
     }
+    fn begin(&self) {
+        self.native.begin(self.app.state::<crate::App>().set().background);
+    }
+    fn end(&self) {
+        self.native.end();
+    }
     fn draw(&self, marks: &[Mark]) {
         // pages count in points, X11 and Windows in dots
         let k = if cfg!(target_os = "macos") { 1.0 } else { self.app.primary_monitor().ok().flatten().map_or(1.0, |m| m.scale_factor()) };

@@ -617,6 +617,8 @@ fn main() {
         .run(move |_, e| {
             if let RunEvent::Exit = e {
                 last.stop();
+                #[cfg(target_os = "linux")]
+                swooplet_linux::x::tidy_up(); // Swooplet's own mouse pointer goes too
             }
         });
 }

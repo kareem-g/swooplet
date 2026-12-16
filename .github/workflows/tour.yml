@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       film: { type: boolean, default: false, description: Also make a film }
-      only: { type: choice, options: ["", everyday, long], default: "" }
+      only: { type: choice, options: ["", everyday, long, together], default: "" }
       release: { type: string, default: "", description: "The app's release, or nothing for the newest one" }
 concurrency: { group: tour, cancel-in-progress: true }
 permissions: { contents: read }
@@ -22,7 +22,7 @@ jobs:
           gh release download "$RELEASE" --repo "$GITHUB_REPOSITORY" --pattern "*.deb" --dir debs
           gh release download model-trial1 --repo "$GITHUB_REPOSITORY" --pattern "*.deb" --dir debs
           sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends ./debs/*.deb xvfb xauth dbus-x11 xfwm4 at-spi2-core libatk-adaptor mousepad gnome-calculator xdotool x11-utils x11-xserver-utils xclip feh imagemagick ffmpeg pulseaudio pulseaudio-utils libasound2-plugins python3-gi python3-tk gir1.2-atspi-2.0 libreoffice-calc libreoffice-gtk3 libglib2.0-bin adwaita-icon-theme fonts-noto-core fonts-dejavu-core gsettings-desktop-schemas dconf-gsettings-backend
+          sudo apt-get install -yq --no-install-recommends ./debs/*.deb xvfb xauth dbus-x11 xfwm4 at-spi2-core libatk-adaptor mousepad gnome-calculator xdotool xinput x11-utils x11-xserver-utils xclip feh imagemagick ffmpeg pulseaudio pulseaudio-utils libasound2-plugins python3-gi python3-tk gir1.2-atspi-2.0 libreoffice-calc libreoffice-gtk3 libglib2.0-bin adwaita-icon-theme fonts-noto-core fonts-dejavu-core gsettings-desktop-schemas dconf-gsettings-backend
           rm -r debs
           /usr/bin/python3 -m venv piper && piper/bin/pip -q install piper-tts && mkdir voices && piper/bin/python -m piper.download_voices --data-dir voices en_US-libritts_r-medium
           nproc; free -m

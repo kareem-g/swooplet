@@ -31,6 +31,7 @@
 - **Tap** the keys to open and close it, or **hold** them, talk, and let go.
 - **It listens while you speak.** Your words appear live, and the next words are guessed in grey.
 - **It asks first** before it deletes, sends, buys or publishes something. Answer with the buttons or just say "yes" or "no".
+- **It can work in the background** (switch it on in the settings). You keep your mouse, your keyboard and the window you are in, and Swooplet works beside you in another one.
 - **Sounds** tell you when it listens, is done, needs an answer or is sorry.
 - **Escape** stops it at any time.
 
@@ -63,6 +64,16 @@ OpenAI · Anthropic · Google Gemini · OpenRouter · Ollama · LM Studio · vLL
 Keys are kept in the safe place of your system (keychain), never in a file.
 
 **What leaves your computer:** with Swooplet's own model, nothing. With another provider, your words, the names of things on the screen and, when needed, a picture of the screen are sent to that provider. The sound of your voice never is.
+
+## Work in the background
+
+| System | How |
+|---|---|
+| Linux, X11 | Swooplet gets its own second mouse pointer and keyboard |
+| Mac | clicks and keys are sent straight to the app. Not tested yet |
+| Linux, Wayland | only what apps allow without a mouse, because Wayland has just one. Not tested yet |
+
+Good to know: it shares your clipboard, and it never clicks where your own window is in front. Then it tells you instead.
 
 ## What works today
 

@@ -1,12 +1,14 @@
 //! X11: mouse, keyboard, windows and pictures of the screen. Needs no permission.
 use crate::keys;
 use crate::picture::Picture;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::Duration;
 use swooplet_brain::run::Rect;
 use x11rb::connection::Connection;
+use x11rb::protocol::composite::ConnectionExt as _;
 use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::xinput::{self, ChangeMode, ConnectionExt as _, HierarchyChange, HierarchyChangeData, HierarchyChangeDataAddMaster, HierarchyChangeDataRemoveMaster};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, ImageFormat, ModMask, Window};
 use x11rb::protocol::xtest::ConnectionExt as _;
@@ -14,7 +16,7 @@ use x11rb::rust_connection::RustConnection;
 
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
-        _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST_STACKING, _NET_WM_PID, _NET_WM_STATE, _NET_WM_STATE_MAXIMIZED_VERT, _NET_WM_STATE_MAXIMIZED_HORZ, _NET_CLOSE_WINDOW,
+        _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST_STACKING, _NET_WM_PID, _NET_WM_NAME, _NET_WM_STATE, _NET_WM_STATE_MAXIMIZED_VERT, _NET_WM_STATE_MAXIMIZED_HORZ, _NET_CLOSE_WINDOW,
         _NET_MOVERESIZE_WINDOW, _NET_WORKAREA, _NET_FRAME_EXTENTS, _GTK_FRAME_EXTENTS, WM_CHANGE_STATE,
     }
 }
@@ -27,8 +29,35 @@ struct Keys {
     borrowed: Vec<u8>,
     per: u8,
 }
+/// Swooplet's own mouse pointer and keyboard, beside the person's.
+struct Second {
+    /// everything sent through this connection comes from the second pair
+    c: RustConnection,
+    keyboard: u16,
+}
+const SECOND: &str = "Swooplet";
+/// Takes second pointers away that an earlier Swooplet left behind. Also call it when the app ends.
+pub fn tidy_up() {
+    let _: R<()> = (|| {
+        let (c, _) = RustConnection::connect(None)?;
+        c.xinput_xi_query_version(2, 2)?.reply()?;
+        for (id, _) in seconds(&c)? {
+            let data = HierarchyChangeData::RemoveMaster(HierarchyChangeDataRemoveMaster { deviceid: id, return_mode: ChangeMode::FLOAT, return_pointer: 2, return_keyboard: 3 });
+            c.xinput_xi_change_hierarchy(&[HierarchyChange { len: 3, data }])?.check()?;
+        }
+        Ok(())
+    })();
+}
+/// Second pointers and the keyboards that belong to them.
+fn seconds(c: &RustConnection) -> R<Vec<(u16, u16)>> {
+    let all = c.xinput_xi_query_device(xinput::Device::ALL_MASTER)?.reply()?.infos;
+    Ok(all.into_iter().filter(|d| d.type_ == xinput::DeviceType::MASTER_POINTER && d.name.starts_with(SECOND.as_bytes())).map(|d| (d.deviceid, d.attachment)).collect())
+}
 pub struct X {
     c: RustConnection,
+    second: RefCell<Option<Second>>,
+    /// use the second pair now
+    beside: Cell<bool>,
     root: Window,
     a: Atoms,
     keys: RefCell<Keys>,
@@ -48,7 +77,7 @@ impl X {
             let a = Atoms::new(&c)?.reply()?;
             c.xtest_get_version(2, 2)?.reply()?;
             let xkb = c.xkb_use_extension(1, 0)?.reply().is_ok_and(|r| r.supported);
-            let x = X { c, root, a, keys: RefCell::default(), xkb };
+            let x = X { c, second: RefCell::default(), beside: Cell::new(false), root, a, keys: RefCell::default(), xkb };
             x.learn_keys()?;
             Ok(x)
         })())
@@ -81,6 +110,35 @@ impl X {
     pub fn front(&self) -> Option<Window> {
         let w = *self.numbers(self.root, self.a._NET_ACTIVE_WINDOW).first().filter(|w| **w != 0)?;
         (self.pid(w) != Some(std::process::id())).then_some(w)
+    }
+    /// All windows of other programs, the topmost one last.
+    pub fn windows(&self) -> Vec<Window> {
+        let me = Some(std::process::id());
+        self.numbers(self.root, self.a._NET_CLIENT_LIST_STACKING).into_iter().filter(|&w| self.pid(w) != me).collect()
+    }
+    pub fn title(&self, w: Window) -> String {
+        let r = self.c.get_property(false, w, self.a._NET_WM_NAME, AtomEnum::ANY, 0, 1024).ok().and_then(|r| r.reply().ok());
+        r.map(|r| String::from_utf8_lossy(&r.value).into_owned()).unwrap_or_default()
+    }
+    /// The frame that the window manager put around a window.
+    fn frame(&self, mut w: Window) -> Option<Window> {
+        for _ in 0..12 {
+            let up = self.c.query_tree(w).ok()?.reply().ok()?.parent;
+            if up == self.root || up == 0 {
+                return Some(w);
+            }
+            w = up;
+        }
+        None
+    }
+    /// Is another program's window in the way at this place?
+    pub fn covered(&self, w: Window, x: f64, y: f64) -> bool {
+        let Some(top) = self.c.translate_coordinates(self.root, self.root, x as i16, y as i16).ok().and_then(|r| r.reply().ok()).map(|r| r.child) else { return true };
+        if self.frame(w) == Some(top) {
+            return false;
+        }
+        // menus and other small things have no frame: they belong to the window that opened them
+        top == 0 || self.windows().into_iter().any(|o| o != w && self.frame(o) == Some(top) && self.pid(o) != self.pid(w))
     }
     /// The process that a window belongs to.
     pub fn pid(&self, w: Window) -> Option<u32> {
@@ -149,9 +207,45 @@ impl X {
     // ---------- mouse ----------
 
     fn fake(&self, kind: u8, detail: u8, x: i16, y: i16) -> R<()> {
-        self.c.xtest_fake_input(kind, detail, 0, self.root, x, y, 0)?;
-        self.c.flush()?;
+        let s = self.second.borrow();
+        let c = s.as_ref().filter(|_| self.beside.get()).map_or(&self.c, |s| &s.c);
+        c.xtest_fake_input(kind, detail, 0, self.root, x, y, 0)?;
+        c.flush()?;
         Ok(())
+    }
+    /// From now on the second mouse pointer and keyboard are used (`Some`: the window that gets the keys) or the person's own (`None`).
+    pub fn work_beside(&self, w: Option<Window>) -> Result<(), String> {
+        self.beside.set(false);
+        let Some(w) = w else { return Ok(()) };
+        let mut s = self.second.borrow_mut();
+        if s.is_none() {
+            let new = self.make_second().map_err(|e| format!("This desktop has no second mouse and keyboard ({e}). Switch off \"Work in the background\""))?;
+            *s = Some(new);
+        }
+        let k = s.as_ref().unwrap();
+        let ok: R<()> = (|| Ok(k.c.xinput_xi_set_focus(w, x11rb::CURRENT_TIME, k.keyboard)?.check()?))();
+        ok.map_err(|_| "The window I work in is minimised".to_string())?;
+        self.beside.set(true);
+        Ok(())
+    }
+    pub fn is_beside(&self) -> bool {
+        self.beside.get()
+    }
+    fn make_second(&self) -> R<Second> {
+        tidy_up();
+        let (c, _) = RustConnection::connect(None)?;
+        c.xinput_xi_query_version(2, 2)?.reply()?;
+        let data = HierarchyChangeData::AddMaster(HierarchyChangeDataAddMaster { send_core: true, enable: true, name: SECOND.into() });
+        c.xinput_xi_change_hierarchy(&[HierarchyChange { len: 2 + SECOND.len().div_ceil(4) as u16, data }])?.check()?;
+        let (pointer, keyboard) = *seconds(&c)?.first().ok_or("it was not made")?;
+        // XTEST and the keyboard calls of this connection now mean the second pair
+        c.xinput_xi_set_client_pointer(x11rb::NONE, pointer)?.check()?;
+        Ok(Second { c, keyboard })
+    }
+    /// Puts the second pointer into the corner, out of the way.
+    pub fn park(&self) -> Result<(), String> {
+        let s = &self.c.setup().roots[0];
+        self.go(s.width_in_pixels as f64 - 1.0, s.height_in_pixels as f64 - 1.0)
     }
     pub fn pointer(&self) -> Option<(f64, f64)> {
         let p = self.c.query_pointer(self.root).ok()?.reply().ok()?;
@@ -215,6 +309,9 @@ impl X {
         if k.borrowed.is_empty() {
             return Ok(());
         }
+        if let Some(s) = self.second.borrow().as_ref() {
+            s.c.sync_now()?;
+        }
         std::thread::sleep(Duration::from_millis(60)); // slow programs still look the letters up
         for code in std::mem::take(&mut k.borrowed) {
             self.c.change_keyboard_mapping(1, code, k.per, &vec![0; k.per as usize])?;
@@ -253,6 +350,9 @@ impl X {
             self.c.xkb_latch_lock_state(core, ModMask::default(), ModMask::default(), true, g.into(), ModMask::default(), false, 0)?;
             self.c.sync_now()
         };
+        if self.beside.get() {
+            return f(); // the second keyboard always has the first layout
+        }
         let old = if self.xkb { self.c.xkb_get_state(core)?.reply().map(|s| u8::from(s.locked_group)).unwrap_or(0) } else { 0 };
         if old != 0 {
             lock(0)?;
@@ -287,6 +387,31 @@ impl X {
             return Err("This screen uses colours I don't know".into());
         }
         Ok(Picture { w, h, rgb: i.data[..w * h * 4].chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect() })
+    }
+    /// Puts a window on top in a picture of the screen, also when other windows cover it. Needs a desktop with effects (a compositor).
+    pub fn on_top(&self, p: &mut Picture, w: Window) -> Option<()> {
+        let f = self.frame(w)?;
+        let (g, m) = (self.c.get_geometry(f).ok()?.reply().ok()?, self.area());
+        self.c.composite_query_version(0, 4).ok()?.reply().ok()?;
+        let id = self.c.generate_id().ok()?;
+        self.c.composite_name_window_pixmap(f, id).ok()?.check().ok()?;
+        let (gw, gh) = (g.width + 2 * g.border_width, g.height + 2 * g.border_width);
+        let i = self.c.get_image(ImageFormat::Z_PIXMAP, id, 0, 0, gw, gh, !0).ok().and_then(|r| r.reply().ok());
+        let _ = self.c.free_pixmap(id);
+        let i = i.filter(|i| i.data.len() >= gw as usize * gh as usize * 4)?;
+        let (x0, y0) = (g.x as i64 - m.x as i64, g.y as i64 - m.y as i64);
+        for (n, d) in i.data.chunks_exact(4).take(gw as usize * gh as usize).enumerate() {
+            let (x, y) = (x0 + (n % gw as usize) as i64, y0 + (n / gw as usize) as i64);
+            if x < 0 || y < 0 || x >= p.w as i64 || y >= p.h as i64 {
+                continue;
+            }
+            let at = (y as usize * p.w + x as usize) * 3;
+            let through = if i.depth == 32 { 255 - d[3] as u32 } else { 0 }; // shadows let some of the screen through
+            for (k, c) in [d[2], d[1], d[0]].into_iter().enumerate() {
+                p.rgb[at + k] = (c as u32 + p.rgb[at + k] as u32 * through / 255).min(255) as u8;
+            }
+        }
+        Some(())
     }
 }
 trait Sync {

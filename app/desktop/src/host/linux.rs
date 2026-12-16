@@ -103,6 +103,12 @@ impl Native {
         }
         self.linux.act(a)
     }
+    pub fn begin(&self, beside: bool) {
+        self.linux.begin(beside);
+    }
+    pub fn end(&self) {
+        self.linux.end();
+    }
     pub fn settle(&self) {
         self.linux.settle()
     }

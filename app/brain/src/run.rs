@@ -257,6 +257,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 return Ok(true);
             }
             Some(Reflex::Do(s)) => vec![s],
+            Some(Reflex::Empty) => vec![Step::Key("selectall".into(), 1), Step::Key("delete".into(), 1)],
             None => {
                 self.tell.status(Kind::Think, said.words());
                 let a = self.mind()?.act(&self.list.text, &said.ask(), &self.stopper)?;
@@ -764,6 +765,13 @@ mod tests {
             let (_, p, _) = go(said, vec![line], yes);
             assert_eq!(!p.did.borrow().is_empty(), done, "{said}: {line}");
         }
+    }
+    #[test]
+    fn deletes_everything_only_after_a_yes() {
+        let (_, p, seen) = go("delete everything", vec![], false);
+        assert_eq!((p.did.borrow().clone(), seen.len()), (vec![key("cmd+a")], 0));
+        let (_, p, _) = go("delete everything", vec![], true);
+        assert_eq!(*p.did.borrow(), [key("cmd+a"), key("delete")]);
     }
     #[test]
     fn sums_need_no_model() {

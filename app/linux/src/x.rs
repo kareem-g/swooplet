@@ -17,7 +17,7 @@ use x11rb::rust_connection::RustConnection;
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
         _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST_STACKING, _NET_WM_PID, _NET_WM_NAME, _NET_WM_STATE, _NET_WM_STATE_MAXIMIZED_VERT, _NET_WM_STATE_MAXIMIZED_HORZ, _NET_CLOSE_WINDOW,
-        _NET_MOVERESIZE_WINDOW, _NET_WORKAREA, _NET_FRAME_EXTENTS, _GTK_FRAME_EXTENTS, WM_CHANGE_STATE,
+        _NET_MOVERESIZE_WINDOW, _NET_WORKAREA, _NET_FRAME_EXTENTS, _GTK_FRAME_EXTENTS, WM_CHANGE_STATE, _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_DOCK, _NET_WM_WINDOW_TYPE_DESKTOP,
     }
 }
 #[derive(Default)]
@@ -111,10 +111,11 @@ impl X {
         let w = *self.numbers(self.root, self.a._NET_ACTIVE_WINDOW).first().filter(|w| **w != 0)?;
         (self.pid(w) != Some(std::process::id())).then_some(w)
     }
-    /// All windows of other programs, the topmost one last.
+    /// All windows of other programs, the topmost one last. Panels and the desktop are not windows to work in.
     pub fn windows(&self) -> Vec<Window> {
-        let me = Some(std::process::id());
-        self.numbers(self.root, self.a._NET_CLIENT_LIST_STACKING).into_iter().filter(|&w| self.pid(w) != me).collect()
+        let (me, a) = (Some(std::process::id()), &self.a);
+        let place = |w| self.numbers(w, a._NET_WM_WINDOW_TYPE).iter().any(|t| [a._NET_WM_WINDOW_TYPE_DOCK, a._NET_WM_WINDOW_TYPE_DESKTOP].contains(t));
+        self.numbers(self.root, a._NET_CLIENT_LIST_STACKING).into_iter().filter(|&w| self.pid(w) != me && !place(w)).collect()
     }
     pub fn title(&self, w: Window) -> String {
         let r = self.c.get_property(false, w, self.a._NET_WM_NAME, AtomEnum::ANY, 0, 1024).ok().and_then(|r| r.reply().ok());
@@ -152,17 +153,21 @@ impl X {
         let s: Vec<f64> = if s.len() == 4 { s.into_iter().map(f64::from).collect() } else { vec![0.0; 4] };
         Some(Rect { x: at.dst_x as f64 + s[0], y: at.dst_y as f64 + s[2], w: g.width as f64 - s[0] - s[1], h: g.height as f64 - s[2] - s[3] })
     }
-    /// Brings a window to the front and waits until it is there.
-    pub fn activate(&self, w: Window) {
-        if self.tell(w, self.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]).is_err() {
-            return;
-        }
-        for _ in 0..40 {
-            if self.numbers(self.root, self.a._NET_ACTIVE_WINDOW).first() == Some(&w) {
-                return std::thread::sleep(Duration::from_millis(20));
+    /// Brings a window to the front and waits until it is there. False: something else has the keyboard.
+    pub fn activate(&self, w: Window) -> bool {
+        for _ in 0..3 {
+            if self.tell(w, self.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]).is_err() {
+                return false;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            for _ in 0..30 {
+                if self.numbers(self.root, self.a._NET_ACTIVE_WINDOW).first() == Some(&w) {
+                    std::thread::sleep(Duration::from_millis(20));
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
+        false
     }
     /// The topmost window whose program calls itself like this.
     pub fn window_of(&self, is: impl Fn(&str) -> bool) -> Option<Window> {

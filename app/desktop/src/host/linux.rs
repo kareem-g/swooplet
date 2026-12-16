@@ -22,6 +22,9 @@ pub fn show(w: &WebviewWindow, key: bool) {
         g.set_accept_focus(key);
         let _ = x.show();
         if key {
+            // GTK forgets to tell the window manager about this while a window is hidden. Without it the popup gets the keyboard only by luck
+            g.set_accept_focus(false);
+            g.set_accept_focus(true);
             g.present_with_time(gtk::gdk::ffi::GDK_CURRENT_TIME as u32);
             let _ = x.set_focus();
             // the page inside has to have the keyboard too, also the very first time

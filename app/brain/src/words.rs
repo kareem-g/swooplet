@@ -432,6 +432,8 @@ pub fn named(name: &str, rows: &[Row]) -> Option<usize> {
 pub enum Reflex {
     Open(String),
     Do(Step),
+    /// select everything and delete it
+    Empty,
 }
 /// "take me to the very end", "go back to the top of the page"
 fn to_the_end(t: &str) -> &'static str {
@@ -478,6 +480,11 @@ pub fn reflex(said: &str, rows: &[Row], all_apps: &[String]) -> Option<Reflex> {
     };
     if !line.is_empty() {
         return Some(Reflex::Do(parse_line(line)));
+    }
+    if let Some(what) = ["delete ", "erase ", "clear ", "remove "].iter().find_map(|v| t.strip_prefix(v)) {
+        if ["everything", "all of it", "it all", "all the text", "all text", "the whole text", "everything in here"].contains(&what) {
+            return Some(Reflex::Empty);
+        }
     }
     for verb in ["open up ", "open ", "launch ", "start ", "switch to "] {
         let Some(name) = t.strip_prefix(verb) else { continue };
@@ -647,6 +654,7 @@ mod tests {
             assert_eq!(reflex(key, &keys, &[]), Some(Reflex::Do(Step::Click(How::Click, To::Row(n + 1)))), "{key}");
         }
         assert_eq!(named("File > New Note", &l.rows), Some(1));
+        assert!(r("Delete everything.") == Some(Reflex::Empty) && r("delete everything after the title").is_none());
     }
     #[test]
     fn closing() {

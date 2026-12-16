@@ -297,8 +297,12 @@ impl Linux {
             return r;
         }
         if let Some(x) = &self.x {
-            if let Some(w) = self.window.borrow().filter(|_| x.front().is_none()) {
-                x.activate(w);
+            // what is typed must never land in Swooplet's own popup
+            if x.front().is_none() {
+                let w = self.window.borrow().filter(|w| x.windows().contains(w)).or(x.windows().last().copied()).ok_or("There is no window to work in")?;
+                if !x.activate(w) && x.front().is_none() {
+                    return Err("The window did not come to the front. Click on it once and try again".into());
+                }
             }
             return f(Hands::X(x, self.corner()));
         }

@@ -88,7 +88,10 @@ def said(): return [l for l in open(f"{out}/app.log", errors="replace").read().s
 def popup(): return next((w for w in run("xdotool", "search", "--onlyvisible", "--name", "^Swooplet$").split()), None)
 def show():
     if not popup(): start("swooplet").wait(); until(popup, 8)
-    run("xdotool", "windowactivate", "--sync", popup() or 0, timeout=10); time.sleep(0.3)
+    p = popup() or 0
+    try: run("xdotool", "windowactivate", "--sync", p, timeout=8)
+    except sp.TimeoutExpired: print("      THE POPUP DOES NOT TAKE THE KEYBOARD:", run("xdotool", "getwindowfocus", "getwindowname"), run("xprop", "-id", p, "WM_HINTS").splitlines()[1:2], flush=True)
+    time.sleep(0.3)
 def speak(text, wait=True):
     f = f"{tmp}/say{abs(hash(text))}.wav"
     if not os.path.exists(f): sp.run([os.environ.get("PIPER", "piper"), "-m", voice, "--data-dir", os.environ.get("VOICES", "."), "-f", f, "--", text], capture_output=True)
@@ -107,7 +110,7 @@ def ask(title, text, check, how="type", then=None, most=170, kind="one"):
     if how == "say": speak(text)
     else: run("xdotool", "type", "--delay", "28", text); time.sleep(0.4); run("xdotool", "key", "Return")
     r["t1"] = now(); answer = lambda a: [m for m in map(ANSWER.match, said()[n:]) if m][a:]
-    until(lambda: answer(0), most, 0.1); got = answer(0)
+    until(lambda: len(said()) > n, 20, 0.1) and until(lambda: answer(0), most, 0.1); got = answer(0)          # nothing at all: the popup did not get it
     if then and got and got[0][1] == "ask":
         r["asked"] = got[0][2]; time.sleep(0.8); speak(then); until(lambda: answer(1), 60, 0.1); got = answer(1)
     r["t2"] = now(); r["took"] = round(r["t2"] - r["t1"], 1); r["said"] = [l for l in said()[n:] if not l.startswith(("idle", "listen"))][-6:]

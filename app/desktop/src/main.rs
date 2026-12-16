@@ -558,8 +558,8 @@ fn keep_engine(app: AppHandle, engine: engine::Engine, change: Receiver<()>) {
 }
 
 fn build(app: &AppHandle) -> tauri::Result<()> {
-    for (name, page, size) in [("pill", "pill.html", PILL), ("card", "card.html", (CARD.0, 120.0))] {
-        let mut b = WebviewWindowBuilder::new(app, name, WebviewUrl::App(page.into())).title("Swooplet").inner_size(size.0 + 2.0 * EDGE, size.1 + 2.0 * EDGE);
+    for (name, title, page, size) in [("pill", "Swooplet", "pill.html", PILL), ("card", "Swooplet answer", "card.html", (CARD.0, 120.0))] {
+        let mut b = WebviewWindowBuilder::new(app, name, WebviewUrl::App(page.into())).title(title).inner_size(size.0 + 2.0 * EDGE, size.1 + 2.0 * EDGE);
         b = b.decorations(false).transparent(true).always_on_top(true).skip_taskbar(true).visible_on_all_workspaces(true).resizable(false).visible(false).focused(false).accept_first_mouse(true).shadow(cfg!(target_os = "macos"));
         #[cfg(target_os = "macos")]
         {

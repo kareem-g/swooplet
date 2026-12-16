@@ -64,6 +64,9 @@ impl Native {
     pub fn rect(&self, id: u64) -> Option<Rect> {
         self.linux.rect(id)
     }
+    pub fn menu_rect(&self, path: &str) -> Option<Rect> {
+        self.linux.menu_rect(path)
+    }
     pub fn mouse(&self) -> (f64, f64) {
         self.linux.mouse()
     }

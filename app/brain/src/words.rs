@@ -377,6 +377,16 @@ pub fn risky(s: &str) -> bool {
     let s = plain_words(s);
     RISKY.iter().any(|r| s.contains(&format!(" {r} "))) || s == " post "
 }
+/// Would this name or these keys end a program, a window or the person's session?
+pub fn ends(s: &str) -> bool {
+    let s = s.to_lowercase();
+    ["cmd+q", "ctrl+q", "cmd+w", "ctrl+w", "alt+f4", "cmd+shift+w", "ctrl+shift+w", "ctrl+f4"].contains(&s.as_str()) || ["quit", "exit", "close", "log off", "shutdown"].iter().any(|e| s.strip_prefix(e).is_some_and(|r| !r.starts_with(char::is_alphanumeric)))
+}
+/// Did the person speak about ending something?
+pub fn wants_to_end(said: &str) -> bool {
+    let s = plain_words(said);
+    ["quit", "exit", "close", "leave", "shut", "get rid", "done with", "finished with", "get out", "kill", "log off", "end it", "end this", "end the program", "end the app"].iter().any(|w| s.contains(&format!(" {w} "))) || ["cmd q", "ctrl q", "cmd w", "ctrl w", "alt f4", "control w", "control q", "command w", "command q"].iter().any(|k| s.contains(k))
+}
 pub fn yes(s: &str) -> bool {
     let s = plain_words(s);
     [" yes ", " yeah ", " yep ", " yup ", " sure ", " ok ", " okay ", " do it ", " go ahead ", " confirm ", " please do "].iter().any(|y| s.starts_with(y))
@@ -388,13 +398,24 @@ pub fn no(s: &str) -> bool {
 
 // ---------- reflexes: commands that need no model at all ----------
 
-/// The number of the only thing with this name ("save button", "Save").
+/// What is written on a key, for the word people say: "seven" is 7 and "times" is \u{d7}.
+fn on_the_key(word: &str) -> &'static [&'static str] {
+    const KEYS: [(&str, &[&str]); 28] = [
+        ("zero", &["0"]), ("one", &["1"]), ("two", &["2"]), ("three", &["3"]), ("four", &["4"]), ("five", &["5"]), ("six", &["6"]), ("seven", &["7"]), ("eight", &["8"]), ("nine", &["9"]),
+        ("plus", &["+"]), ("add", &["+"]), ("minus", &["\u{2212}", "-", "\u{2013}"]), ("subtract", &["\u{2212}", "-", "\u{2013}"]), ("times", &["\u{d7}", "*", "x"]), ("multiply", &["\u{d7}", "*", "x"]), ("multiplied by", &["\u{d7}", "*", "x"]),
+        ("divide", &["\u{f7}", "/"]), ("divided by", &["\u{f7}", "/"]), ("equals", &["="]), ("equal", &["="]), ("equal sign", &["="]), ("percent", &["%"]), ("point", &["."]), ("dot", &["."]), ("decimal point", &["."]), ("plus sign", &["+"]), ("minus sign", &["\u{2212}", "-", "\u{2013}"]),
+    ];
+    KEYS.iter().find(|k| k.0 == word).map_or(&[], |k| k.1)
+}
+/// The number of the only thing with this name ("save button", "Save", "Edit > Select All", "seven").
 pub fn named(name: &str, rows: &[Row]) -> Option<usize> {
     let name = name.to_lowercase();
-    let short = [" button", " link", " tab", " icon", " field", " menu"].iter().find_map(|s| name.strip_suffix(s)).unwrap_or(&name);
+    let short = [" button", " key", " link", " tab", " icon", " field", " menu"].iter().find_map(|s| name.strip_suffix(s)).unwrap_or(&name);
+    let keys = on_the_key(short);
     let called = |r: &Row| {
-        let n = if r.role == "menu" { r.name.rsplit(" > ").next().unwrap_or("").trim_end_matches('.').to_lowercase() } else { r.name.to_lowercase() };
-        n == short || n == name
+        let whole = r.name.to_lowercase();
+        let n = if r.role == "menu" { whole.rsplit(" > ").next().unwrap_or("").trim_end_matches('.') } else { &whole };
+        n == short || n == name || whole == name || keys.contains(&n)
     };
     let mut hits = rows.iter().enumerate().filter(|(_, r)| called(r));
     match (hits.next(), hits.next()) {
@@ -408,6 +429,20 @@ pub enum Reflex {
     Open(String),
     Do(Step),
 }
+/// "take me to the very end", "go back to the top of the page"
+fn to_the_end(t: &str) -> &'static str {
+    const WAYS: [&str; 16] = ["go", "go back", "go up", "go down", "go all the way", "scroll", "scroll back", "scroll up", "scroll down", "scroll all the way", "jump", "jump back", "take me", "take me back", "bring me", "bring me back"];
+    let Some((_, place)) = t.split_once(" to the ").filter(|(how, _)| WAYS.contains(how)) else { return "" };
+    let (place, of) = place.split_once(" of ").unwrap_or((place, "the page"));
+    if !["page", "document", "file", "list", "text"].iter().any(|w| of.strip_prefix("the ").or(of.strip_prefix("this ")) == Some(w)) {
+        return "";
+    }
+    match place.strip_prefix("very ").unwrap_or(place) {
+        "top" | "start" | "beginning" => "scroll top",
+        "bottom" | "end" => "scroll bottom",
+        _ => "",
+    }
+}
 pub fn reflex(said: &str, rows: &[Row], all_apps: &[String]) -> Option<Reflex> {
     let t = said.to_lowercase().replace(", ", " ");
     let mut t = t.trim().trim_end_matches(['.', '!', ',']).trim();
@@ -418,26 +453,24 @@ pub fn reflex(said: &str, rows: &[Row], all_apps: &[String]) -> Option<Reflex> {
     let line = match t {
         "scroll down" => "scroll down 5",
         "scroll up" => "scroll up 5",
-        "scroll to the top" | "go to the top" => "scroll top",
-        "scroll to the bottom" | "go to the bottom" => "scroll bottom",
         "page down" => "key pagedown",
         "page up" => "key pageup",
         "press enter" | "hit enter" | "enter" => "key enter",
         "press escape" => "key escape",
         "press tab" => "key tab",
-        "copy" | "copy this" | "copy that" => "key copy",
-        "paste" | "paste it" => "key paste",
-        "undo" | "undo that" => "key undo",
+        "copy" | "copy it" | "copy this" | "copy that" => "key copy",
+        "paste" | "paste it" | "paste that" => "key paste",
+        "undo" | "undo it" | "undo this" | "undo that" => "key undo",
         "redo" => "key redo",
-        "cut" => "key cut",
-        "save" | "save this" => "key save",
-        "select all" => "key selectall",
+        "cut" | "cut it" | "cut this" | "cut that" => "key cut",
+        "save" | "save it" | "save this" | "save the file" => "key save",
+        "select all" | "select everything" | "select it all" => "key selectall",
         "new tab" | "open a new tab" => "key newtab",
         "close tab" | "close this tab" => "key closetab",
         "go back" => "key back",
         "go forward" => "key forward",
         "refresh" | "reload" => "key reload",
-        _ => "",
+        _ => to_the_end(t),
     };
     if !line.is_empty() {
         return Some(Reflex::Do(parse_line(line)));
@@ -460,6 +493,12 @@ pub fn reflex(said: &str, rows: &[Row], all_apps: &[String]) -> Option<Reflex> {
         let Some(name) = t.strip_prefix(verb) else { continue };
         let name = name.strip_prefix("on ").unwrap_or(name);
         let name = name.strip_prefix("the ").unwrap_or(name);
+        if let (How::Show, Some(title)) = (how, name.strip_suffix(" menu")) {
+            // the title of a whole menu: any of its items tells where it is
+            if let Some(i) = rows.iter().position(|r| r.role == "menu" && r.name.split(" > ").next().is_some_and(|t| t.to_lowercase() == title)) {
+                return Some(Reflex::Do(Step::Click(how, To::Row(i + 1))));
+            }
+        }
         if let Some(n) = named(name, rows) {
             return Some(Reflex::Do(Step::Click(how, To::Row(n))));
         }
@@ -592,7 +631,24 @@ mod tests {
         assert_eq!(r("click bold"), Some(Reflex::Do(Step::Click(How::Click, To::Row(2)))));
         assert_eq!(r("click new note"), None, "the menu and the button have the same name: the model decides");
         assert_eq!(r("click more"), None, "two links have this name");
+        assert_eq!(r("where is the format menu"), Some(Reflex::Do(Step::Click(How::Show, To::Row(2)))));
         assert_eq!(r("open spotify and play kind of blue"), None);
+        for end in ["take me to the very end", "go to the end of the document", "scroll down to the bottom", "Go to the bottom."] {
+            assert_eq!(r(end), Some(Reflex::Do(Step::Scroll("bottom".into(), 0))), "{end}");
+        }
+        assert_eq!(r("go back to the top of this page"), Some(Reflex::Do(Step::Scroll("top".into(), 0))));
+        assert!(r("go to the end of the week").is_none() && r("go to the top of the third paragraph").is_none());
+        let keys: Vec<Row> = ["7", "\u{d7}", "=", "\u{2212}"].iter().map(|n| Row { role: "button", name: n.to_string(), ..Default::default() }).collect();
+        for (n, key) in ["press the seven button", "press times", "press equals", "press minus"].iter().enumerate() {
+            assert_eq!(reflex(key, &keys, &[]), Some(Reflex::Do(Step::Click(How::Click, To::Row(n + 1)))), "{key}");
+        }
+        assert_eq!(named("File > New Note", &l.rows), Some(1));
+    }
+    #[test]
+    fn closing() {
+        assert!(ends("Quit") && ends("Close Tab") && ends("ctrl+q") && ends("close"));
+        assert!(!ends("Closed captions") && !ends("Save") && !ends("ctrl+s"));
+        assert!(wants_to_end("please close this") && wants_to_end("press ctrl+w") && !wants_to_end("take me to the very end"));
     }
     #[test]
     fn menus_that_are_meant() {

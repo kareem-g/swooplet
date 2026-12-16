@@ -32,6 +32,7 @@ pub fn glimpse(r: Rect) -> Option<String> {
 pub type Aside = Box<dyn Fn(bool)>;
 struct Menus {
     of: Node,
+    bars: Vec<Node>,
     at: Instant,
     all: Vec<(String, Node)>,
 }
@@ -208,9 +209,18 @@ impl Linux {
         let mut s = Screen { apps: open, all_apps: self.all.iter().map(|a| a.name.clone()).collect(), size: (area.w, area.h), scale: 1.0, ..Default::default() };
         self.places.borrow_mut().clear();
         let Some((app, window)) = self.note() else { return Some(s) };
-        let name = ax.names(&app);
+        let mut name = ax.names(&app);
+        if name.to_lowercase().starts_with("soffice") || name.eq_ignore_ascii_case("libreoffice") {
+            // one program for tables, texts and slides: only the window says which: "Budget.ods - LibreOffice Calc"
+            let title = ax.names(&window);
+            name = title.rsplit(['-', '\u{2013}', '\u{2014}']).next().map(|t| t.trim().to_string()).filter(|t| t.starts_with("LibreOffice")).unwrap_or("LibreOffice".into());
+        }
         s.app = self.all.iter().find(|a| a.is(&name)).map_or(name, |a| a.name.clone());
-        let (found, bars) = ax.read(&window, self.start(&app), Duration::from_millis(900));
+        if !s.apps.contains(&s.app) && s.all_apps.contains(&s.app) {
+            s.apps.insert(0, s.app.clone());
+        }
+        let ax::Read { found, bars, sheet } = ax.read(&window, self.start(&app), Duration::from_millis(900));
+        s.sheet = sheet;
         let mut places = self.places.borrow_mut();
         for f in found {
             places.push((f.node, f.rect.map(|r| Rect { x: r.x - area.x, y: r.y - area.y, ..r })));
@@ -218,7 +228,7 @@ impl Linux {
         }
         let mut menus = self.menus.borrow_mut();
         if menus.as_ref().is_none_or(|m| m.of != window || m.at.elapsed() > Duration::from_secs(20)) {
-            *menus = Some(Menus { of: window, at: Instant::now(), all: ax.menus(&bars) });
+            *menus = Some(Menus { of: window, at: Instant::now(), all: ax.menus(&bars), bars });
         }
         s.menus = menus.iter().flat_map(|m| m.all.iter().map(|x| x.0.clone())).collect();
         Some(s)
@@ -233,6 +243,14 @@ impl Linux {
         let app = self.front.borrow().as_ref().map(|f| f.0.clone())?;
         let a = x.area();
         self.ax.as_ref().ok()?.rect(&n, self.start(&app)).map(|r| Rect { x: r.x - a.x, y: r.y - a.y, ..r }).or(old)
+    }
+    /// Where a menu opens: the place of "File" for "File > New".
+    pub fn menu_rect(&self, path: &str) -> Option<Rect> {
+        let a = self.x.as_ref()?.area();
+        let app = self.front.borrow().as_ref().map(|f| f.0.clone())?;
+        let menus = self.menus.borrow();
+        let r = self.ax.as_ref().ok()?.title_rect(&menus.as_ref()?.bars, path.split(" > ").next()?, self.start(&app))?;
+        Some(Rect { x: r.x - a.x, y: r.y - a.y, ..r })
     }
     pub fn mouse(&self) -> (f64, f64) {
         let (x, y) = self.corner();

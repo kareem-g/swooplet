@@ -59,7 +59,7 @@ def right(kind): w = window(kind); return w and w["X"] > 560
 def saved(): return open(f"{tmp}/notes.txt").read()
 
 def end(*names):
-    for n in names: run("pkill", "-x", n)
+    for n in names: run("pkill", "-f", rf"^(\S*/)?{re.escape(n)}( |$)")          # -x knows only 15 letters of a name
     time.sleep(0.6)
 def notes(text):
     end("mousepad", "gnome-calculator", "soffice.bin"); open(f"{tmp}/notes.txt", "w").write(text); start("mousepad", f"{tmp}/notes.txt"); until(lambda: app("mousepad") and part("mousepad", ("text",))); time.sleep(1.2)
@@ -138,7 +138,7 @@ def everyday():
     ask("Scroll", "scroll down a bit", lambda r: down() > at)
     ask("Scroll", "take me to the very end", lambda r: caret() > 2000 or down() > 4000)
     ask("Scroll", "go back to the top", lambda r: caret() < 10 or down() < 5)
-    ask("Show where something is", "where is the file menu", lambda r: did(r))
+    ask("Show where something is", "where is the file menu", lambda r: did(r, "file menu"))
     ask("Draw", "draw a red arrow at the middle of the screen", lambda r: did(r, "arrow"))
     ask("Draw", "circle the top left corner in blue", lambda r: did(r, "circle"))
     ask("Write on the screen", "write Look here on the screen", lambda r: did(r))

@@ -333,6 +333,14 @@ impl<H: Host, T: Tell> Brain<H, T> {
         self.did.push(LEFT.into());
         false
     }
+    /// The model may close something only when the person spoke about it. Otherwise Swooplet asks.
+    fn sure_to_end(&mut self, what: &str, name: &str, said: &Said) -> bool {
+        if self.options.practice || !ends(what) || wants_to_end(said.words()) || self.tell.confirm(name) {
+            return true;
+        }
+        self.did.push(LEFT.into());
+        false
+    }
     fn row(&self, n: usize) -> Result<Row, Stop> {
         n.checked_sub(1).and_then(|i| self.list.rows.get(i)).cloned().ok_or_else(|| Stop("I lost sight of that. Say it again?".into()))
     }
@@ -342,8 +350,16 @@ impl<H: Host, T: Tell> Brain<H, T> {
             Step::Click(how, To::Row(n)) => {
                 let r = self.row(*n)?;
                 if *how == How::Show {
-                    self.did.push(format!("Here is {}", r.name));
-                    let name = r.name.clone();
+                    if r.role == "app" {
+                        return self.see(said, deep, job); // a program has no place in the window: look at the picture
+                    }
+                    // "where is the file menu" is about the title, "where is select all" about what is inside
+                    let name = match r.name.split_once(" > ").filter(|_| r.role == "menu") {
+                        Some((top, _)) if said.words().to_lowercase().contains(&format!("{} menu", top.to_lowercase())) => format!("{top} menu"),
+                        Some((top, item)) => format!("{item}, in the menu {top}"),
+                        None => r.name.clone(),
+                    };
+                    self.did.push(format!("Here is {name}"));
                     self.point(Spot::Row(r), &name);
                     return Ok(true);
                 }
@@ -355,7 +371,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                     return self.see(said, deep, job); // several things have this name: look at the picture
                 }
                 let last = if r.role == "menu" { r.name.rsplit(" > ").next().unwrap_or("") } else { &r.name };
-                if !self.sure(last) {
+                if !self.sure(last) || !self.sure_to_end(last, last, said) {
                     return Ok(false);
                 }
                 self.act(if r.role == "menu" { Act::Menu(r.name) } else { Act::Click(*how, Spot::Row(r)) })?;
@@ -370,6 +386,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
             Step::Key(k, n) => {
                 let k = shortcut(k, self.host.platform());
                 if (k.ends_with("enter") || k.ends_with("delete") || k.ends_with("backspace")) && !self.sure(said.words()) {
+                    return Ok(false);
+                }
+                if !self.sure_to_end(&k, &format!("Press {k}"), said) {
                     return Ok(false);
                 }
                 self.act(Act::Key(k, *n))?;
@@ -387,7 +406,12 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 };
                 self.act(Act::Set(r, v))?;
             }
-            Step::Window(w) => self.act(Act::Window(w.clone()))?,
+            Step::Window(w) => {
+                if !self.sure_to_end(w, "Close the window", said) {
+                    return Ok(false);
+                }
+                self.act(Act::Window(w.clone()))?;
+            }
             Step::Cell(c) => {
                 let keys = cell_keys(&self.screen.app, self.host.platform());
                 for a in [Act::Key(keys.into(), 1), Act::Type(c.clone(), false), Act::Key("enter".into(), 1)] {
@@ -729,6 +753,14 @@ mod tests {
     fn without_the_model() {
         let (o, p, seen) = go("open notes", vec![], false);
         assert_eq!((o, p.did.borrow()[0].clone(), seen.len()), (Outcome::Done, Act::Open("Notes".into()), 0));
+    }
+    /// "take me to the end" once made the trial model choose File > Quit
+    #[test]
+    fn closes_nothing_by_surprise() {
+        for (said, line, yes, done) in [("finish the page for me", "window close", false, false), ("finish the page for me", "window close", true, true), ("finish the page for me", "key ctrl+q", false, false), ("close this window now", "window close", false, true)] {
+            let (_, p, _) = go(said, vec![line], yes);
+            assert_eq!(!p.did.borrow().is_empty(), done, "{said}: {line}");
+        }
     }
     #[test]
     fn sums_need_no_model() {

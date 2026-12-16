@@ -68,11 +68,12 @@ impl Engine {
         }
         let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
         let key = secret();
-        // a small helper holds a line to this app: when the app ends in any way, even a crash, the model ends too
+        // a small helper holds a line to this app: when the app ends in any way, even a crash, the model ends too.
+        // It does not listen in the middle of a picture, so after a second it is ended without asking
         #[cfg(unix)]
         let mut c = {
             let mut c = Command::new("/bin/sh");
-            c.args(["-c", "exec 3<&0; \"$@\" </dev/null 3<&- & p=$!; (read _ <&3; kill $p) & k=$!; exec 3<&-; wait $p; kill $k", "swooplet-model"]).arg(&f.server);
+            c.args(["-c", "exec 3<&0; \"$@\" </dev/null 3<&- & p=$!; (read _ <&3; kill $p; sleep 1; kill -9 $p) 2>/dev/null & k=$!; exec 3<&-; wait $p; kill $k", "swooplet-model"]).arg(&f.server);
             if let Some(d) = f.server.parent().filter(|_| cfg!(target_os = "linux")) {
                 c.env("LD_LIBRARY_PATH", d);
             }
@@ -135,7 +136,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("swooplet-engine-{}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
         let (server, note) = (d.join("server"), d.join("pid"));
-        fs::write(&server, format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n", note.display())).unwrap();
+        fs::write(&server, format!("#!/bin/sh\necho $$ > '{}'\ntrap '' TERM\nwhile :; do sleep 0.2; done\n", note.display())).unwrap();
         Command::new("chmod").arg("755").arg(&server).status().unwrap();
         let e = Engine::default();
         let other = e.clone();
@@ -147,7 +148,7 @@ mod tests {
         let pid = pid.expect("it did not start (is enough memory free?)").trim().to_string();
         assert!(running(&pid) && e.healthy() == Ok(true));
         e.stop();
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(400));
         assert!(!running(&pid), "the model is still running");
         assert!(t.join().unwrap().is_some());
         fs::remove_dir_all(d).unwrap();

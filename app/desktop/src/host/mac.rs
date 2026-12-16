@@ -532,6 +532,12 @@ impl Native {
         let (e, r) = p.get((id as usize).checked_sub(1)?)?;
         e.rect().or(Some(*r)) // it may have moved since
     }
+    /// Where a menu opens: the place of "File" for "File > New".
+    pub fn menu_rect(&self, path: &str) -> Option<Rect> {
+        let title = path.split(" > ").next()?;
+        let bar = El::app(self.target()?.processIdentifier()).el("AXMenuBar")?;
+        bar.els("AXChildren").into_iter().skip(1).find(|t| t.text("AXTitle") == title)?.rect()
+    }
     pub fn mouse(&self) -> (f64, f64) {
         pointer()
     }

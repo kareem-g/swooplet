@@ -34,15 +34,25 @@ ok "moves the window" '[ "$(wide)" -le 660 ]'
 $try window full; sleep 1; shot 5-full; size
 ok "fills the screen" '[ "$(wide)" -ge 1270 ]'
 $try window left; sleep 1
-$try open "Calculator"; sleep 5; pkill -x gnome-calculator; sleep 1; gnome-calculator > "$out/calculator.log" 2>&1 & sleep 5; $try list 2>&1 | tee "$out/calculator.txt" | head -50; shot 6-calculator
+$try open "Calculator"; sleep 5; pkill -f gnome-calculator; sleep 1; gnome-calculator > "$out/calculator.log" 2>&1 & sleep 5; $try list 2>&1 | tee "$out/calculator.txt" | head -50; shot 6-calculator
 ok "opens a program" 'grep -qi "^app Calculator" "$out/calculator.txt"'
-for k in 7 8 9; do $try click $k; done; sleep 1; shot 7-pressed; must "programs survive being pressed" 'pgrep -x gnome-calculator'; tail -5 "$out/calculator.log"; $try where 8
+for k in 7 8 9; do $try click $k; done; sleep 1; shot 7-pressed; must "programs survive being pressed" 'pgrep -fx gnome-calculator'; tail -5 "$out/calculator.log"; $try where 8
 $try mouse 5; sleep 1; shot 8-mouse
+if which soffice >/dev/null; then
+  # a spreadsheet: its name, what is selected, its size and its headings, and going to a cell
+  d=$(mktemp -d); printf 'Item,Price,Quantity\nmilk,2,3\nbread,4,1\n' > "$d/Budget.csv"; soffice --headless --convert-to ods --outdir "$d" "$d/Budget.csv" >/dev/null 2>&1
+  soffice --norestore --nologo "$d/Budget.ods" >/dev/null 2>&1 & for i in $(seq 40); do sleep 1; xdotool search --onlyvisible --class libreoffice >/dev/null 2>&1 && break; done; sleep 5
+  $try list 2>&1 | tee "$out/sheet.txt" | head -70; shot 9-sheet
+  ok "understands a spreadsheet" 'grep -q "^sheet Budget | selected A1 | data A1:C3 | A Item, B Price, C Quantity" "$out/sheet.txt"'
+  $try cell B5; $try type 25; $try key enter; sleep 1; shot 9-cell; xdotool key ctrl+Home Right Down Down Down Down ctrl+c; sleep 1
+  ok "writes into the right cell" '[ "$(xclip -o -selection clipboard)" = 25 ]'
+  pkill -f soffice; sleep 1
+fi
 if [ -x "${2:-}" ]; then
   RUST_BACKTRACE=1 "$2" > "$out/app.log" 2>&1 & app=$!; sleep 8
   must "the app starts" 'kill -0 $app && ! grep -q panicked "$out/app.log"'
   "$2" >/dev/null 2>&1; sleep 3; shot 9-popup
-  pkill -x gnome-calculator; xdotool type "open calculator"; sleep 1; shot 10-typed; xdotool key Return; sleep 2; shot 11-done; sleep 2
+  pkill -f gnome-calculator; sleep 1; xdotool type "open calculator"; sleep 1; shot 10-typed; xdotool key Return; sleep 2; shot 11-done; sleep 2
   must "the popup opens a program" '[ -n "$(xdotool search --onlyvisible --class xclock)$(xdotool search --onlyvisible --class gnome-calculator)" ]'
   xdotool search --name "Swooplet" getwindowname %@ 2>/dev/null | sort | uniq -c
   "$2" >/dev/null 2>&1; sleep 2; xdotool type "draw a red circle around file"; xdotool key Return; sleep 3; shot 12-circle

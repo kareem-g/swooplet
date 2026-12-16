@@ -57,6 +57,7 @@ mod role {
     pub const SLIDER: u32 = 51;
     pub const SPIN_BUTTON: u32 = 52;
     pub const TABLE_CELL: u32 = 56;
+    pub const TABLE: u32 = 55;
     pub const TERMINAL: u32 = 60;
     pub const TEXT: u32 = 61;
     pub const TOGGLE_BUTTON: u32 = 62;
@@ -87,6 +88,35 @@ struct Walk {
     places: u32,
     at: (f64, f64),
     bars: Mutex<Vec<Node>>,
+    /// an open spreadsheet, and the cell or range that is selected in it
+    sheet: Mutex<Option<Node>>,
+    selected: Mutex<String>,
+}
+/// Does this look like "B5" or "A1:C10"?
+fn is_place(s: &str) -> bool {
+    let one = |c: &str| {
+        let n = c.trim_start_matches(|x: char| x.is_ascii_uppercase());
+        (1..=3).contains(&(c.len() - n.len())) && !n.is_empty() && n.len() < 8 && n.bytes().all(|b| b.is_ascii_digit())
+    };
+    s.split(':').count() <= 2 && s.split(':').all(one)
+}
+/// 0 is A, 26 is AA
+fn column(mut i: usize) -> String {
+    let mut s = String::new();
+    loop {
+        s.insert(0, (b'A' + (i % 26) as u8) as char);
+        if i < 26 {
+            return s;
+        }
+        i = i / 26 - 1;
+    }
+}
+/// What was found in a window.
+pub struct Read {
+    pub found: Vec<Found>,
+    pub bars: Vec<Node>,
+    /// "sheet Budget | selected F2 | data A1:D12 | A Item, B Price"
+    pub sheet: Option<String>,
 }
 
 impl Ax {
@@ -204,16 +234,56 @@ impl Ax {
     pub fn rect(&self, n: &Node, at: Option<(f64, f64)>) -> Option<Rect> {
         zbus::block_on(self.extents(n, at.map_or(0, |_| 1), at.unwrap_or_default()))
     }
+    /// The place of a menu's title, such as "File".
+    pub fn title_rect(&self, bars: &[Node], title: &str, at: Option<(f64, f64)>) -> Option<Rect> {
+        zbus::block_on(async {
+            for b in bars {
+                for top in self.kids(b).await {
+                    if self.name(&top).await == title {
+                        return self.extents(&top, at.map_or(0, |_| 1), at.unwrap_or_default()).await;
+                    }
+                }
+            }
+            None
+        })
+    }
     async fn extents(&self, n: &Node, places: u32, at: (f64, f64)) -> Option<Rect> {
         let ((x, y, w, h),): ((i32, i32, i32, i32),) = self.call(n, COMPONENT, "GetExtents", &(places,)).await?;
         (w > 0 && h > 0 && x > -30000 && y > -30000).then_some(Rect { x: x as f64 + at.0, y: y as f64 + at.1, w: w as f64, h: h as f64 })
     }
 
-    /// Everything in a window from top to bottom, in the same words as in training, and its menu bars.
-    pub fn read(&self, window: &Node, at: Option<(f64, f64)>, time: Duration) -> (Vec<Found>, Vec<Node>) {
-        let w = Walk { until: Instant::now() + time, left: AtomicI32::new(1600), places: at.map_or(0, |_| 1), at: at.unwrap_or_default(), bars: Mutex::default() };
+    /// Everything in a window from top to bottom, in the same words as in training, its menu bars and its table.
+    pub fn read(&self, window: &Node, at: Option<(f64, f64)>, time: Duration) -> Read {
+        let w = Walk { until: Instant::now() + time, left: AtomicI32::new(1600), places: at.map_or(0, |_| 1), at: at.unwrap_or_default(), bars: Mutex::default(), sheet: Mutex::default(), selected: Mutex::default() };
         let found = zbus::block_on(self.walk(window.clone(), &w, 0));
-        (found, w.bars.into_inner().unwrap())
+        let sheet = w.sheet.into_inner().unwrap().map(|t| zbus::block_on(self.sheet(&t, &w.selected.into_inner().unwrap())));
+        Read { found, bars: w.bars.into_inner().unwrap(), sheet }
+    }
+    async fn cell(&self, table: &Node, row: usize, column: usize) -> String {
+        let of = "org.a11y.atspi.Table";
+        let Some((bus, path)) = self.call::<_, (String, OwnedObjectPath)>(table, of, "GetAccessibleAt", &(row as i32, column as i32)).await else { return String::new() };
+        self.text(&Node { bus, path: path.as_str().into() }, 24).await.replace(['\n', '|', ','], " ").trim().to_string()
+    }
+    /// A spreadsheet in one line: its name, what is selected, how far it goes and the names of its columns.
+    async fn sheet(&self, t: &Node, selected: &str) -> String {
+        let name = self.name(t).await;
+        let mut line = format!("sheet {}", name.strip_prefix("Sheet ").unwrap_or(&name));
+        if !selected.is_empty() {
+            line += &format!(" | selected {selected}");
+        }
+        let heads: Vec<String> = join_all((0..26).map(|c| self.cell(t, 0, c))).await.into_iter().take_while(|h| !h.is_empty()).collect();
+        if heads.is_empty() {
+            return line;
+        }
+        let (mut last, mut from, mut many) = (0, 1, 24);
+        while from < 1500 {
+            let full = join_all((from..from + many).map(|r| async move { join_all((0..2).map(|c| self.cell(t, r, c))).await.iter().any(|x| !x.is_empty()) })).await;
+            let Some(i) = full.iter().rposition(|f| *f) else { break };
+            last = from + i;
+            (from, many) = (from + many, many * 2);
+        }
+        let names: Vec<String> = heads.iter().enumerate().map(|(i, h)| format!("{} {h}", column(i))).collect();
+        line + &format!(" | data A1:{}{} | {}", column(heads.len() - 1), last + 1, names.join(", "))
     }
     fn walk<'a>(&'a self, n: Node, w: &'a Walk, deep: u32) -> BoxFuture<'a, Vec<Found>> {
         Box::pin(async move {
@@ -227,6 +297,10 @@ impl Ax {
                 return vec![];
             }
             let shown = now & state::SHOWING != 0;
+            if kind == role::TABLE && shown && self.get::<i32>(&n, ACCESSIBLE, "ChildCount").await.unwrap_or(0) > 100_000 {
+                *w.sheet.lock().unwrap() = Some(n); // its cells have their own names, such as B5
+                return vec![];
+            }
             // a tab holds its page, also when the row of tabs itself is hidden
             if (deep > 0 && !shown && kind != role::PAGE_TAB) || matches!(kind, role::SCROLL_BAR | role::SEPARATOR) {
                 return vec![];
@@ -263,7 +337,16 @@ impl Ax {
                 "item" | "button" | "menu item" if name.trim().is_empty() => name = inside.iter().find(|f| f.role == "text").or(inside.first()).map(|f| f.name.clone()).unwrap_or_default(),
                 "text" if name.trim().is_empty() => name = self.text(&n, 80).await,
                 "checkbox" => value = if now & (state::CHECKED | state::PRESSED) != 0 { "on" } else { "off" }.into(),
-                "dropdown" => value = self.text(&n, 40).await,
+                "dropdown" => {
+                    value = self.text(&n, 40).await;
+                    if value.is_empty() {
+                        // in some programs the words belong to a field inside
+                        value = join_all(self.kids(&n).await.iter().map(|k| self.text(k, 40))).await.into_iter().find(|t| !t.is_empty()).unwrap_or_default();
+                    }
+                    if is_place(&value) {
+                        *w.selected.lock().unwrap() = value.clone();
+                    }
+                }
                 "slider" => {
                     if let Some((a, b, v)) = self.range(&n).await {
                         value = format!("{:.0}", if b > a { (v - a) / (b - a) * 100.0 } else { v });
@@ -396,5 +479,16 @@ impl Ax {
             let more = join_all(kids.iter().map(|k| self.kids(k))).await.iter().map(Vec::len).sum();
             (name, kids.len(), more)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cells() {
+        assert!(["A1", "B12", "AA300", "A1:C10"].iter().all(|c| is_place(c)));
+        assert!(["", "10 pt", "Sans", "A", "12", "A1:", "B2C", "H1N1"].iter().all(|c| !is_place(c)));
+        assert_eq!([0, 25, 26, 27, 702].map(column), ["A", "Z", "AA", "AB", "AAA"]);
     }
 }

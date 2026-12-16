@@ -80,6 +80,7 @@ impl Host for Computer {
             .filter_map(|m| {
                 let r = match &m.spot {
                     Spot::At(x, y) => Rect { x: *x, y: *y, w: 0.0, h: 0.0 },
+                    Spot::Row(r) if r.role == "menu" => self.native.menu_rect(&r.name)?,
                     Spot::Row(r) => self.native.rect(r.id)?,
                 };
                 Some(json!({"x": r.x / k, "y": r.y / k, "w": r.w / k, "h": r.h / k, "label": m.label, "shape": m.shape.name(), "color": m.color}))

@@ -26,6 +26,9 @@ impl Native {
     pub fn rect(&self, _: u64) -> Option<Rect> {
         None
     }
+    pub fn menu_rect(&self, _: &str) -> Option<Rect> {
+        None
+    }
     pub fn mouse(&self) -> (f64, f64) {
         (0.0, 0.0)
     }

@@ -80,7 +80,7 @@ svg.i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-widt
 html.pen body { cursor: crosshair; background: rgb(0 0 0 / 0.02); touch-action: none; }
 .tag, .words { position: fixed; max-width: 60vw; color: #fff; }
 .tag { padding: 5px 12px; border-radius: 99px; background: var(--c); font-weight: 600; font-size: 14px; box-shadow: 0 2px 12px rgb(0 0 0 / 0.35); }
-.words { color: var(--c); font-size: 30px; font-weight: 700; line-height: 1.2; letter-spacing: -0.015em; text-align: center; white-space: pre-wrap; paint-order: stroke fill; -webkit-text-stroke: 5px rgb(0 0 0 / 0.55); }
+.words { color: var(--c); font-size: 30px; font-weight: 700; line-height: 1.2; letter-spacing: -0.015em; text-align: center; white-space: pre-wrap; paint-order: stroke fill; -webkit-text-stroke: 4px #fff; filter: drop-shadow(0 1px 3px rgb(0 0 0 / 0.5)); }
 .new.tag, .new.words { animation: show 0.25s 0.3s both; }
 @keyframes show { from { opacity: 0; } }
 

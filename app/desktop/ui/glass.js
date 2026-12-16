@@ -56,7 +56,12 @@ void main() {
     if (!has) return; const k = devicePixelRatio || 1, w = innerWidth, h = innerHeight; canvas.width = w * k; canvas.height = h * k; gl.viewport(0, 0, w * k, h * k);
     gl.uniform2f(uni.size, w, h); gl.uniform1f(uni.radius, Math.min(radius, (h - 2 * margin) / 2)); gl.uniform1f(uni.margin, margin); gl.uniform1f(uni.dpr, k); gl.uniform1f(uni.dark, dark); gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
+  /** Until a picture comes (Wayland never gives one): frosted glass over soft light. */
+  function calm() {
+    const c = document.createElement("canvas"); c.width = 96; c.height = 32; const x = c.getContext("2d"), night = matchMedia("(prefers-color-scheme: dark)").matches, g = x.createLinearGradient(0, 0, 96, 32);
+    (night ? ["#39435c", "#22262f", "#3f3a55"] : ["#cfe0f7", "#f4f6fa", "#e3dcf3"]).forEach((k, i) => g.addColorStop(i / 2, k)); x.fillStyle = g; x.fillRect(0, 0, 96, 32); behind(c);
+  }
   /** Turns the page into liquid glass. Afterwards Rust (or the demo page) sends pictures. */
-  function use(opts) { const c = document.createElement("canvas"); c.id = "glass"; c.setAttribute("aria-hidden", "true"); document.body.prepend(c); const ok = start(c, opts); document.documentElement.classList.add(ok ? "liquid" : "flat"); if (!ok) c.remove(); return ok; }
+  function use(opts) { const c = document.createElement("canvas"); c.id = "glass"; c.setAttribute("aria-hidden", "true"); document.body.prepend(c); const ok = start(c, opts); document.documentElement.classList.add(ok ? "liquid" : "flat"); if (ok) calm(); else c.remove(); return ok; }
   return { use, behind };
 })();

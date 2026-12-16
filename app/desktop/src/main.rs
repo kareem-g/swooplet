@@ -70,6 +70,8 @@ impl App {
 }
 
 fn say(app: &AppHandle, state: &str, text: &str) {
+    #[cfg(debug_assertions)]
+    eprintln!("{state}: {text}");
     let _ = app.emit_to("pill", "pill", json!({"state": state, "text": text}));
 }
 fn window(app: &AppHandle, name: &str) -> Option<WebviewWindow> {
@@ -343,6 +345,8 @@ impl Tell for Popup {
         let _ = self.0.emit_to("card", "answer", text);
     }
     fn done(&self, did: &[String], seconds: f64) {
+        #[cfg(debug_assertions)]
+        eprintln!("done: {} ({seconds:.3} s)", did.join(", "));
         let _ = self.0.emit_to("pill", "pill", json!({"state": "done", "text": did.join(", "), "seconds": seconds}));
         self.0.state::<App>().cue(Cue::Done);
     }
@@ -494,6 +498,8 @@ fn build(app: &AppHandle) -> tauri::Result<()> {
         host::float(&b.build()?);
     }
     let d = WebviewWindowBuilder::new(app, "draw", WebviewUrl::App("draw.html".into())).title("Swooplet drawing").decorations(false).transparent(true).always_on_top(true).skip_taskbar(true).visible_on_all_workspaces(true).visible(false).focused(false).shadow(false).build()?;
+    #[cfg(target_os = "linux")]
+    gtk::prelude::WidgetExt::realize(&d.gtk_window()?); // a window that was never shown can't let clicks through yet
     d.set_ignore_cursor_events(true)?;
     host::float(&d);
     Ok(())
@@ -562,6 +568,9 @@ fn main() {
                 // on Wayland only the desktop itself may listen for keys
                 let (d, keys) = (h.clone(), set.key.clone());
                 std::thread::spawn(move || swooplet_linux::portal::shortcut(&keys, |down| key(&d, down)).map_err(|e| eprintln!("shortcut: {e}")));
+            }
+            if host::permissions() != (true, true) {
+                open_settings(&h); // the first start: show what Swooplet needs
             }
             if taken || cfg!(debug_assertions) && std::env::var_os("SWOOPLET_OPEN").is_some() {
                 open(&h, false); // another program uses the key: show that Swooplet is here

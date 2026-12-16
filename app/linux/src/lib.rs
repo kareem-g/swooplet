@@ -48,6 +48,9 @@ impl Linux {
         let wayland = wayland();
         Linux { wayland, ax: Ax::new(), x: if wayland { None } else { X::new().ok() }, portal: RefCell::default(), memory: folder.join("desktop-permission"), aside, front: RefCell::default(), window: RefCell::default(), places: RefCell::default(), menus: RefCell::default(), all: apps::installed() }
     }
+    fn ahead(&self, ax: &Ax) -> Option<(Node, Node)> {
+        ax.front(self.x.as_ref().and_then(|x| x.pid(x.front()?)))
+    }
     /// Remembers which app is in front. Call it before Swooplet opens its popup.
     pub fn note(&self) -> Option<(Node, Node)> {
         if let Some(w) = self.x.as_ref().and_then(X::front) {
@@ -55,7 +58,7 @@ impl Linux {
         }
         let ax = self.ax.as_ref().ok()?;
         let mut old = self.front.borrow_mut();
-        match ax.front() {
+        match self.ahead(ax) {
             Some(f) => *old = Some(f),
             None if old.as_ref().is_some_and(|f| ax.gone(&f.1)) => *old = None,
             None => {}
@@ -275,7 +278,7 @@ impl Linux {
     /// Waits until the window in front stays the same for a moment.
     pub fn settle(&self) {
         let Ok(ax) = &self.ax else { return };
-        let sign = || ax.front().map(|(_, w)| (ax.sign(&w), w));
+        let sign = || self.ahead(ax).map(|(_, w)| (ax.sign(&w), w));
         let until = Instant::now() + Duration::from_millis(3000);
         std::thread::sleep(Duration::from_millis(180));
         let mut old = sign();

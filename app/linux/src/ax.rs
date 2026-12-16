@@ -7,6 +7,9 @@ use swooplet_brain::run::Rect;
 use zbus::Connection;
 use zbus::zvariant::{DynamicDeserialize, DynamicType, OwnedObjectPath, OwnedValue, Value};
 
+/// They put frames around other apps' windows and call those active too.
+const NOT_APPS: [&str; 11] = ["gnome-shell", "mutter-x11-frames", "mutter", "xfwm4", "marco", "metacity", "muffin", "cinnamon", "kwin_x11", "kwin_wayland", "openbox"];
+
 /// One thing in an app: the app's address and the path of the thing in it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Node {
@@ -133,23 +136,25 @@ impl Ax {
         let m = self.c.call_method(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", Some("org.freedesktop.DBus"), "GetConnectionUnixProcessID", &(bus,)).await;
         m.ok().and_then(|m| m.body().deserialize().ok()).unwrap_or(0)
     }
-    /// The app in front and its window; Swooplet itself does not count.
-    pub fn front(&self) -> Option<(Node, Node)> {
+    /// The app in front and its window; Swooplet itself does not count. `owner`: the process of the window in front, if known.
+    pub fn front(&self, owner: Option<u32>) -> Option<(Node, Node)> {
         let root = Node { bus: "org.a11y.atspi.Registry".into(), path: "/org/a11y/atspi/accessible/root".into() };
         let me = std::process::id();
         zbus::block_on(async {
             let apps = self.kids(&root).await;
             let all = join_all(apps.into_iter().map(|a| async move {
                 let (pid, name) = join(self.pid(&a.bus), self.name(&a)).await;
-                if pid == me || name == "gnome-shell" || name == "mutter-x11-frames" {
+                if pid == me || NOT_APPS.contains(&name.as_str()) {
                     return None;
                 }
                 let windows = self.kids(&a).await;
                 let states = join_all(windows.iter().map(|w| self.state(w))).await;
-                windows.into_iter().zip(states).find(|(_, s)| s & state::ACTIVE != 0).map(|(w, _)| (a, w))
+                windows.into_iter().zip(states).find(|(_, s)| s & state::ACTIVE != 0).map(|(w, _)| (pid, a, w))
             }))
             .await;
-            all.into_iter().flatten().next()
+            let mut all: Vec<_> = all.into_iter().flatten().collect();
+            all.sort_by_key(|f| Some(f.0) != owner);
+            all.into_iter().next().map(|f| (f.1, f.2))
         })
     }
     pub fn gone(&self, n: &Node) -> bool {

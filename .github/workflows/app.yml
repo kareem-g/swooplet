@@ -20,7 +20,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev libdbus-1-dev libssl-dev patchelf
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -42,14 +42,23 @@ jobs:
           rustup toolchain install stable --profile minimal && rustup default stable
           cargo test --release -p swooplet-brain -p swooplet-linux
           cargo build --release -p swooplet-linux --examples
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: |
+            ~/.cargo/registry
+            app/target
+          key: linux-${{ hashFiles('app/Cargo.lock') }}-${{ github.run_id }}
       - name: Package
         working-directory: app/desktop
         run: npx --yes @tauri-apps/cli@2 build --bundles deb
       - name: Try it on a desktop
+        env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          sudo apt-get install -yq --no-install-recommends xvfb xauth dbus-x11 xfwm4 at-spi2-core libatk-adaptor mousepad gnome-calculator xdotool x11-xserver-utils libglib2.0-bin adwaita-icon-theme fonts-noto-core gsettings-desktop-schemas dconf-gsettings-backend
+          sudo apt-get install -yq --no-install-recommends xvfb xauth dbus-x11 xfwm4 at-spi2-core libatk-adaptor mousepad gnome-calculator xdotool x11-utils x11-xserver-utils libglib2.0-bin adwaita-icon-theme fonts-noto-core gsettings-desktop-schemas dconf-gsettings-backend
           sudo apt-get install -yq ./app/target/release/bundle/deb/*.deb
           dpkg -L swooplet | head -40
+          gh release download model-trial1 --repo "$GITHUB_REPOSITORY" --pattern "*.deb" --dir model && sudo apt-get install -yq ./model/*.deb && rm -r model
           dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" app/linux/test.sh "$PWD/out" /usr/bin/swooplet
       - uses: actions/upload-artifact@v4
         if: always()

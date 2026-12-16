@@ -25,8 +25,13 @@ pub struct Files {
 /// Engine, model, and eyes and ears: the chosen files, or else the ones in the app's own folder.
 pub fn look(folder: &Path, beside: &Path, s: &Settings) -> [Result<PathBuf, String>; 3] {
     let chosen = |p: &str| (!p.is_empty()).then(|| Some(PathBuf::from(p)).filter(|p| p.is_file()).ok_or(format!("{p} is gone")));
-    let mut ggufs: Vec<PathBuf> = fs::read_dir(folder).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "gguf")).collect()).unwrap_or_default();
-    ggufs.sort_by_key(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(u64::MAX)); // the smallest fits most computers
+    let in_folder = |d: &Path| -> Vec<PathBuf> {
+        let mut all: Vec<PathBuf> = fs::read_dir(d).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "gguf")).collect()).unwrap_or_default();
+        all.sort_by_key(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(u64::MAX)); // the smallest fits most computers
+        all
+    };
+    // the person's own folder first, then what came with the app or with the model's own package
+    let ggufs = [folder, &beside.join("models"), Path::new("/usr/share/swooplet/models")].into_iter().map(in_folder).find(|g| !g.is_empty()).unwrap_or_default();
     let is_senses = |p: &&PathBuf| p.file_name().is_some_and(|n| n.to_string_lossy().contains("mmproj"));
     let exe = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
     let server = || [beside.join("engine").join(exe), folder.join("engine").join(exe)].into_iter().find(|p| p.is_file()).ok_or("The engine is missing".to_string());
@@ -63,10 +68,21 @@ impl Engine {
         }
         let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
         let key = secret();
+        // a small helper holds a line to this app: when the app ends in any way, even a crash, the model ends too
+        #[cfg(unix)]
+        let mut c = {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", "exec 3<&0; \"$@\" </dev/null 3<&- & p=$!; (read _ <&3; kill $p) & k=$!; exec 3<&-; wait $p; kill $k", "swooplet-model"]).arg(&f.server);
+            if let Some(d) = f.server.parent().filter(|_| cfg!(target_os = "linux")) {
+                c.env("LD_LIBRARY_PATH", d);
+            }
+            c
+        };
+        #[cfg(windows)]
         let mut c = Command::new(&f.server);
         c.arg("-m").arg(&f.model).arg("--mmproj").arg(&f.senses);
         c.args("-c 4096 -np 1 -ngl 99 -b 1024 -ub 1024 --cache-ram 0 --image-max-tokens 600 --no-webui --host 127.0.0.1 --port".split(' ')).arg(port.to_string());
-        c.env("LLAMA_API_KEY", &key).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        c.env("LLAMA_API_KEY", &key).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // no black window
         self.stop();
@@ -96,8 +112,44 @@ impl Engine {
     }
     pub fn stop(&self) {
         if let Some(mut c) = self.0.lock().unwrap().take() {
+            drop(c.stdin.take()); // lets go of the line
+            let t = Instant::now();
+            while cfg!(unix) && t.elapsed() < Duration::from_secs(3) && matches!(c.try_wait(), Ok(None)) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             let _ = c.kill();
             let _ = c.wait();
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    fn running(pid: &str) -> bool {
+        Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    }
+    /// The model has to end with the app, also when the app crashes.
+    #[test]
+    fn model_ends_with_the_app() {
+        let d = std::env::temp_dir().join(format!("swooplet-engine-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let (server, note) = (d.join("server"), d.join("pid"));
+        fs::write(&server, format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n", note.display())).unwrap();
+        Command::new("chmod").arg("755").arg(&server).status().unwrap();
+        let e = Engine::default();
+        let other = e.clone();
+        let t = std::thread::spawn(move || other.start(&Files { server, model: "m".into(), senses: "s".into() }).err());
+        let pid = (0..200).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            fs::read_to_string(&note).ok().filter(|p| !p.trim().is_empty())
+        });
+        let pid = pid.expect("it did not start (is enough memory free?)").trim().to_string();
+        assert!(running(&pid) && e.healthy() == Ok(true));
+        e.stop();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!running(&pid), "the model is still running");
+        assert!(t.join().unwrap().is_some());
+        fs::remove_dir_all(d).unwrap();
     }
 }

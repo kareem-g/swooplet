@@ -300,8 +300,10 @@ fn first_text(e: &El, names: &CFArray<CFString>, deep: u32) -> Option<String> {
     None
 }
 
+/// The app in front; while Swooplet's settings are open, the app before it.
 fn front() -> Option<Retained<NSRunningApplication>> {
-    NSWorkspace::sharedWorkspace().frontmostApplication()
+    let w = NSWorkspace::sharedWorkspace();
+    w.frontmostApplication().filter(|a| a.processIdentifier() != std::process::id() as i32).or_else(|| w.menuBarOwningApplication())
 }
 fn window_of(app: &El) -> Option<El> {
     app.el("AXFocusedWindow").or_else(|| app.el("AXMainWindow")).or_else(|| app.els("AXWindows").into_iter().next())
@@ -474,9 +476,6 @@ impl Native {
         all[&pid].1.iter().map(|m| m.0.clone()).collect()
     }
     pub fn screen(&self) -> Option<Screen> {
-        if !permissions().0 {
-            return None;
-        }
         let d = CGDisplay::main();
         let b = d.bounds();
         let scale = d.display_mode().map(|m| m.pixel_width() as f64 / m.width().max(1) as f64).unwrap_or(1.0);
@@ -489,7 +488,7 @@ impl Native {
         }
         let mut s = Screen { apps, all_apps: self.all.clone(), size: (b.size.width, b.size.height), scale, ..Default::default() };
         self.places.borrow_mut().clear();
-        let Some(f) = front() else { return Some(s) };
+        let Some(f) = front().filter(|_| permissions().0) else { return Some(s) };
         s.app = f.localizedName().map(|n| n.to_string()).unwrap_or_default();
         let pid = f.processIdentifier();
         let e = El::app(pid);
@@ -553,7 +552,7 @@ impl Native {
         }
     }
     pub fn act(&self, a: &Act) -> Result<(), String> {
-        if !permissions().0 {
+        if !permissions().0 && !matches!(a, Act::Open(_)) {
             return Err("Swooplet may not control the computer yet. Allow Accessibility in its settings".into());
         }
         give_back_keyboard(&self.app);

@@ -80,10 +80,11 @@ impl X {
     /// The window in front, if it belongs to another program.
     pub fn front(&self) -> Option<Window> {
         let w = *self.numbers(self.root, self.a._NET_ACTIVE_WINDOW).first().filter(|w| **w != 0)?;
-        (!self.mine(w)).then_some(w)
+        (self.pid(w) != Some(std::process::id())).then_some(w)
     }
-    fn mine(&self, w: Window) -> bool {
-        self.numbers(w, self.a._NET_WM_PID).first() == Some(&std::process::id())
+    /// The process that a window belongs to.
+    pub fn pid(&self, w: Window) -> Option<u32> {
+        self.numbers(w, self.a._NET_WM_PID).first().copied()
     }
     /// Where the visible window begins, without its shadow.
     pub fn rect(&self, w: Window) -> Option<Rect> {

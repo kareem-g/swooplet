@@ -1,0 +1,88 @@
+/* The look of Swooplet. On the Mac the window itself is Apple's Liquid Glass, so these pages stay see-through.
+   Windows and Linux: html.liquid, where glass.js draws the glass. html.flat is only for computers without graphics support. */
+:root {
+  color-scheme: light dark;
+  --ink: light-dark(#0d0d0d, #fff);
+  --soft: light-dark(rgb(13 13 13 / 0.56), rgb(255 255 255 / 0.66));
+  --fill: light-dark(rgb(0 0 0 / 0.07), rgb(255 255 255 / 0.15));
+  --fill-strong: light-dark(rgb(0 0 0 / 0.13), rgb(255 255 255 / 0.25));
+  --solid: light-dark(#0d0d0d, #fff);
+  --on-solid: light-dark(#fff, #0d0d0d);
+  --accent: light-dark(#0a6cff, #6cb2ff);
+  --warn: light-dark(#b93a08, #ffb27a);
+  --edge: 0px;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; height: 100%; background: transparent; overflow: hidden; cursor: default; user-select: none; -webkit-user-select: none;
+  color: var(--ink); font: 450 15px/1.35 -apple-system, "Segoe UI Variable Text", "Segoe UI", "Adwaita Sans", Cantarell, system-ui, sans-serif; letter-spacing: -0.005em; -webkit-font-smoothing: antialiased;
+}
+html.liquid { --edge: 18px; }
+html.liquid body { padding: var(--edge); }
+#glass { position: fixed; inset: 0; width: 100%; height: 100%; z-index: -1; }
+html.flat body { border-radius: 26px; background: light-dark(rgb(246 247 250 / 0.95), rgb(34 36 41 / 0.95)); box-shadow: inset 0 0 0 1px light-dark(rgb(0 0 0 / 0.1), rgb(255 255 255 / 0.16)); }
+button { all: unset; box-sizing: border-box; display: grid; place-items: center; cursor: default; border-radius: 99px; }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+svg.i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+[hidden] { display: none !important; }
+
+/* ---------- the pill ---------- */
+#pill { height: 100%; display: flex; align-items: center; gap: 11px; padding: 0 8px 0 16px; }
+#mark { flex: none; display: grid; transition: color 0.2s; }
+#mark svg { width: 22px; height: 22px; }
+[data-state="listen"] #mark, [data-state="hear"] #mark { color: var(--accent); }
+.busy #mark .tail { stroke-dasharray: 5 14; animation: dive 0.9s linear infinite; }
+@keyframes dive { from { stroke-dashoffset: 19; } to { stroke-dashoffset: 0; } }
+
+#line { flex: 1; min-width: 0; position: relative; height: 24px; }
+#line > * { position: absolute; inset: 0; width: 100%; height: 24px; line-height: 24px; white-space: nowrap; overflow: hidden; }
+#text { border: 0; outline: 0; padding: 0; background: none; color: inherit; font: inherit; letter-spacing: inherit; user-select: text; -webkit-user-select: text; caret-color: var(--accent); }
+#text::placeholder { color: var(--soft); opacity: 1; }
+/* long sentences keep their end in view, as the words come */
+#said { display: flex; justify-content: flex-start; pointer-events: none; }
+#said.long { justify-content: flex-end; mask-image: linear-gradient(90deg, transparent, #000 28px); -webkit-mask-image: linear-gradient(90deg, transparent, #000 28px); }
+#said span { flex: none; white-space: pre; }
+#said .guess { color: var(--soft); filter: blur(0.6px); }
+/* a light passes over the words while it works */
+.busy #said span { background: linear-gradient(100deg, var(--soft) 35%, var(--ink) 50%, var(--soft) 65%) 0 0 / 250% 100%; background-clip: text; -webkit-background-clip: text; color: transparent; animation: shine 1.3s linear infinite; }
+@keyframes shine { from { background-position: 100% 0; } to { background-position: -25% 0; } }
+[data-state="sorry"] #said, [data-state="ask"] #said { color: var(--warn); }
+
+#time { flex: none; color: var(--soft); font-size: 13px; font-variant-numeric: tabular-nums; }
+/* one round button: talk, send or stop */
+#go { width: 36px; height: 36px; flex: none; background: var(--solid); color: var(--on-solid); transition: transform 0.12s, background 0.2s; }
+#go:hover { transform: scale(1.05); }
+#go:active { transform: scale(0.94); }
+#go > * { grid-area: 1 / 1; opacity: 0; transform: scale(0.6); transition: opacity 0.15s, transform 0.15s; }
+[data-go="talk"] .g-talk, [data-go="send"] .g-send, [data-go="stop"] .g-stop, [data-go="live"] .g-live { opacity: 1 !important; transform: none !important; }
+[data-go="live"] #go { background: var(--accent); color: light-dark(#fff, #06264d); }
+.g-live { display: flex; align-items: center; gap: 2.5px; height: 18px; }
+.g-live i { width: 2.5px; height: 18px; border-radius: 3px; background: currentColor; transform: scaleY(var(--h, 0.2)); transition: transform 90ms linear; }
+.g-stop { width: 12px; height: 12px; border-radius: 3.5px; background: currentColor; }
+#choice { display: flex; gap: 6px; flex: none; }
+#choice button { height: 36px; padding: 0 16px; background: var(--fill); font-size: 14px; font-weight: 550; }
+#choice button:hover { background: var(--fill-strong); }
+#choice #yes { background: var(--solid); color: var(--on-solid); }
+
+/* ---------- the answer card ---------- */
+#card { padding: 14px 18px 16px; max-height: 100%; overflow: auto; user-select: text; -webkit-user-select: text; }
+#card h1 { margin: 0 0 5px; display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; color: var(--soft); }
+#card h1 svg { width: 16px; height: 16px; }
+#card p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* ---------- circles and arrows on the screen ---------- */
+#draw { position: fixed; inset: 0; width: 100%; height: 100%; }
+#draw path, #draw rect { fill: none; stroke: var(--c); stroke-width: 5; stroke-linecap: round; stroke-linejoin: round; filter: drop-shadow(0 1px 4px rgb(0 0 0 / 0.4)); }
+#draw .ring { stroke-width: 4; fill: color-mix(in srgb, var(--c) 10%, transparent); }
+#draw .ink { stroke-width: 4.5; }
+#draw .new .line { stroke-dasharray: 1; stroke-dashoffset: 1; animation: ink 0.4s var(--late, 0s) cubic-bezier(0.3, 0.7, 0.3, 1) forwards; }
+@keyframes ink { to { stroke-dashoffset: 0; } }
+html.pen body { cursor: crosshair; background: rgb(0 0 0 / 0.02); touch-action: none; }
+.tag, .words { position: fixed; max-width: 60vw; color: #fff; }
+.tag { padding: 5px 12px; border-radius: 99px; background: var(--c); font-weight: 600; font-size: 14px; box-shadow: 0 2px 12px rgb(0 0 0 / 0.35); }
+.words { color: var(--c); font-size: 30px; font-weight: 700; line-height: 1.2; letter-spacing: -0.015em; text-align: center; white-space: pre-wrap; paint-order: stroke fill; -webkit-text-stroke: 5px rgb(0 0 0 / 0.55); }
+.new.tag, .new.words { animation: show 0.25s 0.3s both; }
+@keyframes show { from { opacity: 0; } }
+
+@media (prefers-reduced-motion: reduce) { *, *::before { animation-duration: 0.01s !important; animation-delay: 0s !important; animation-iteration-count: 1 !important; transition: none !important; } }
+@media (prefers-contrast: more) { :root { --soft: var(--ink); } }

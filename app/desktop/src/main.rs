@@ -1,0 +1,537 @@
+//! Swooplet: a small glass popup that does what you type or say.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod engine;
+mod host;
+mod mic;
+mod settings;
+mod sound;
+
+use serde_json::{Value, json};
+use settings::Settings;
+use sound::Cue;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use swooplet_brain::ears::{Heard, Speech, base64, wav};
+use swooplet_brain::mind::{Ask, Mind, VENDORS};
+use swooplet_brain::net::Stopper;
+use swooplet_brain::run::{Brain, Kind, Options, Outcome, Said, Tell};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, RunEvent, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+const PILL: (f64, f64) = (480.0, 52.0);
+/// Windows and Linux: room around the glass for its shadow, which is drawn by the page.
+const EDGE: f64 = if cfg!(target_os = "macos") { 0.0 } else { 18.0 };
+
+enum Job {
+    Type(String),
+    Hear(Speech),
+    /// the model, or the reason why there is none
+    Mind(Result<Mind, String>),
+    Clear,
+}
+struct App {
+    jobs: Sender<Job>,
+    mic: Sender<mic::Order>,
+    engine: Sender<()>,
+    stopper: Stopper,
+    /// waits for a yes or no
+    asked: Mutex<Option<Sender<bool>>>,
+    talking: AtomicBool,
+    /// somebody is in the middle of a sentence
+    speaking: AtomicBool,
+    /// when the talk key went down, and whether the popup was already open
+    pressed: Mutex<Option<(Instant, bool)>>,
+    settings: Mutex<Settings>,
+    file: PathBuf,
+    mind: Mutex<Result<Mind, String>>,
+}
+impl App {
+    fn set(&self) -> Settings {
+        self.settings.lock().unwrap().clone()
+    }
+    fn answer(&self, yes: bool) -> bool {
+        self.asked.lock().unwrap().take().is_some_and(|a| a.send(yes).is_ok())
+    }
+    /// Plays a sound that the microphone does not listen to.
+    fn cue(&self, c: Cue) {
+        // never over the person's own words
+        if self.set().sounds && !(self.speaking.load(SeqCst) && matches!(c, Cue::Done | Cue::Listen)) {
+            let _ = self.mic.send(mic::Order::Deaf(if c == Cue::Listen { Duration::from_millis(200) } else { c.length() }));
+            sound::play(c);
+        }
+    }
+}
+
+fn say(app: &AppHandle, state: &str, text: &str) {
+    let _ = app.emit_to("pill", "pill", json!({"state": state, "text": text}));
+}
+fn window(app: &AppHandle, name: &str) -> Option<WebviewWindow> {
+    app.get_webview_window(name)
+}
+fn is_open(app: &AppHandle) -> bool {
+    window(app, "pill").is_some_and(|w| w.is_visible().unwrap_or(false))
+}
+
+// ---------- opening and closing ----------
+
+/// The free part of the screen that has the mouse: x, y, width, height in points.
+fn room(app: &AppHandle) -> Option<(f64, f64, f64, f64)> {
+    let m = app.cursor_position().ok().and_then(|p| app.monitor_from_point(p.x, p.y).ok().flatten()).or_else(|| app.primary_monitor().ok().flatten())?;
+    let (k, a) = (m.scale_factor(), m.work_area());
+    Some((a.position.x as f64 / k, a.position.y as f64 / k, a.size.width as f64 / k, a.size.height as f64 / k))
+}
+fn talk_now(app: &AppHandle, on: bool) {
+    let s = app.state::<App>();
+    let was = s.talking.swap(on, SeqCst);
+    if on && !was {
+        s.cue(Cue::Listen);
+    }
+    s.speaking.store(false, SeqCst);
+    let _ = s.mic.send(if on { mic::Order::On } else { mic::Order::Off });
+    say(app, if on { "listen" } else { "idle" }, "");
+}
+fn open(app: &AppHandle, talk: bool) {
+    let Some(w) = window(app, "pill") else { return };
+    if let Some((x, y, wide, high)) = room(app) {
+        let _ = w.set_position(LogicalPosition::new(x + (wide - PILL.0) / 2.0 - EDGE, y + high - PILL.1 - 24.0 - EDGE));
+    }
+    host::show(&w, true);
+    let s = app.state::<App>();
+    if s.mind.lock().unwrap().is_err() {
+        let _ = s.engine.send(()); // try again: the person may have changed something
+    }
+    talk_now(app, talk);
+}
+fn close(app: &AppHandle) {
+    let s = app.state::<App>();
+    s.stopper.stop();
+    s.answer(false);
+    talk_now(app, false);
+    for name in ["pill", "card"] {
+        if let Some(w) = window(app, name) {
+            let _ = w.hide();
+        }
+    }
+}
+/// Tap the key: open or close. Hold it: talk, and let go when done.
+fn key(app: &AppHandle, down: bool) {
+    let s = app.state::<App>();
+    if down {
+        let was_open = is_open(app);
+        let mut p = s.pressed.lock().unwrap();
+        if p.is_some() {
+            return; // the key repeats while it is held
+        }
+        *p = Some((Instant::now(), was_open));
+        drop(p);
+        // a tap with "listen when it opens" off still has to record from the start, in case it becomes a hold
+        if was_open { talk_now(app, true) } else { open(app, true) }
+    } else {
+        let Some((t, was_open)) = s.pressed.lock().unwrap().take() else { return };
+        if t.elapsed() > Duration::from_millis(400) {
+            let _ = s.mic.send(mic::Order::Finish);
+            s.talking.store(false, SeqCst);
+        } else if was_open {
+            close(app);
+        } else if !s.set().listen {
+            talk_now(app, false);
+        }
+    }
+}
+fn open_settings(app: &AppHandle) {
+    if let Some(w) = window(app, "settings") {
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    let mut b = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into())).title("Swooplet settings").inner_size(600.0, 700.0).min_inner_size(520.0, 420.0);
+    #[cfg(target_os = "macos")]
+    {
+        use tauri::window::{Effect, EffectsBuilder};
+        b = b.transparent(true).title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true).effects(EffectsBuilder::new().effect(Effect::UnderWindowBackground).build());
+    }
+    b = b.center();
+    if let Ok(w) = b.build() {
+        let _ = w.set_focus();
+    }
+}
+
+// ---------- what the popup can ask for ----------
+
+/// Tells the page whether it has to draw its own glass.
+#[tauri::command]
+fn ready() -> bool {
+    !cfg!(target_os = "macos")
+}
+#[tauri::command]
+fn submit(app: AppHandle, s: State<App>, text: String) {
+    talk_now(&app, false);
+    say(&app, "think", &text);
+    let _ = s.jobs.send(Job::Type(text));
+}
+#[tauri::command]
+fn talk(app: AppHandle, on: bool) {
+    talk_now(&app, on);
+}
+#[tauri::command]
+fn stop(app: AppHandle, s: State<App>) {
+    s.stopper.stop();
+    s.answer(false);
+    rest(app);
+}
+#[tauri::command]
+fn reply(s: State<App>, yes: bool) {
+    s.answer(yes);
+}
+#[tauri::command]
+fn hide(app: AppHandle) {
+    close(&app);
+}
+/// A result was shown long enough.
+#[tauri::command]
+fn rest(app: AppHandle) {
+    let on = app.state::<App>().talking.load(SeqCst);
+    say(&app, if on { "listen" } else { "idle" }, "");
+}
+#[tauri::command]
+fn card_size(app: AppHandle, height: f64) {
+    let (Some(c), Some(p)) = (window(&app, "card"), window(&app, "pill")) else { return };
+    let k = p.scale_factor().unwrap_or(1.0);
+    let Ok(at) = p.outer_position().map(|p| p.to_logical::<f64>(k)) else { return };
+    let height = height.clamp(40.0, 400.0);
+    let _ = c.set_size(LogicalSize::new(PILL.0 + 2.0 * EDGE, height + 2.0 * EDGE));
+    let _ = c.set_position(LogicalPosition::new(at.x, at.y - height - 10.0));
+    if !c.is_visible().unwrap_or(false) && is_open(&app) {
+        host::show(&c, false);
+    }
+}
+/// The person put the pen away.
+#[tauri::command]
+fn pen_done(app: AppHandle, drawn: bool) {
+    if let Some(w) = window(&app, "draw") {
+        let _ = w.set_ignore_cursor_events(true);
+        if !drawn {
+            let _ = w.hide();
+        }
+    }
+}
+
+// ---------- settings ----------
+
+#[tauri::command]
+fn settings_window(app: AppHandle) {
+    open_settings(&app);
+}
+fn folders(app: &AppHandle) -> (PathBuf, PathBuf) {
+    (app.path().app_data_dir().unwrap_or_default().join("models"), app.path().resource_dir().unwrap_or_default())
+}
+#[tauri::command(async)]
+fn settings(app: AppHandle, s: State<App>) -> Value {
+    let set = s.set();
+    let (folder, beside) = folders(&app);
+    let (sees, shoots) = host::permissions();
+    let names: Vec<String> = engine::look(&folder, &beside, &set).into_iter().map(|p| p.map(|p| p.display().to_string()).unwrap_or_else(|e| e)).collect();
+    let status = match &*s.mind.lock().unwrap() {
+        Ok(Mind::Local(_)) => "Ready. Runs on this computer".to_string(),
+        Ok(Mind::Provider(_)) => format!("Ready. Uses {}", VENDORS.iter().find(|v| v.id == set.vendor).map_or("", |v| v.name)),
+        Err(e) => e.clone(),
+    };
+    json!({
+        "vendors": VENDORS.iter().map(|v| json!({"id": v.id, "name": v.name, "url": v.url, "model": v.model, "needs_key": v.needs_key})).collect::<Vec<_>>(),
+        "files": {"engine": names[0], "model": names[1], "senses": names[2]},
+        "has_key": set.provider && !settings::load_key(&set.vendor).is_empty(),
+        "accessibility": sees, "screen": shoots, "mac": cfg!(target_os = "macos"), "status": status, "settings": set,
+    })
+}
+#[tauri::command(async)]
+fn set_settings(app: AppHandle, s: State<App>, settings: Settings) -> Result<(), String> {
+    let old = s.set();
+    if settings == old {
+        return Ok(());
+    }
+    if settings.key != old.key {
+        let keys = app.global_shortcut();
+        keys.register(settings.key.as_str()).map_err(|_| "Another program uses this shortcut, or it is not possible".to_string())?;
+        let _ = keys.unregister(old.key.as_str());
+    }
+    settings.save(&s.file)?;
+    let mind = |s: &Settings| (s.provider, s.model.clone(), s.senses.clone(), s.engine.clone(), s.vendor.clone(), s.vendor_model.clone(), s.url.clone());
+    let other = mind(&settings) != mind(&old);
+    *s.settings.lock().unwrap() = settings;
+    if other {
+        *s.mind.lock().unwrap() = Err("The model is starting".into());
+        let _ = s.engine.send(());
+    }
+    Ok(())
+}
+#[tauri::command(async)]
+fn save_key(s: State<App>, vendor: String, key: String) -> Result<(), String> {
+    settings::save_key(&vendor, &key)?;
+    let _ = s.engine.send(());
+    Ok(())
+}
+#[tauri::command(async)]
+fn pick(app: AppHandle, what: String) -> Option<String> {
+    let mut d = app.dialog().file().set_title(match what.as_str() { "model" => "Choose the model", "senses" => "Choose the file for eyes and ears (mmproj)", _ => "Choose llama-server" });
+    if what != "engine" {
+        d = d.add_filter("Model", &["gguf"]);
+    }
+    if let Some(w) = window(&app, "settings") {
+        d = d.set_parent(&w);
+    }
+    d.blocking_pick_file().and_then(|f| f.into_path().ok()).map(|p| p.display().to_string())
+}
+#[tauri::command(async)]
+fn permission(which: String) {
+    host::ask_permission(&which);
+}
+/// Asks the model one easy question. Gives the seconds it took.
+#[tauri::command(async)]
+fn test(s: State<App>) -> Result<f64, String> {
+    let m = s.mind.lock().unwrap().clone();
+    m?.test()
+}
+
+// ---------- what the brain tells ----------
+
+struct Popup(AppHandle);
+impl Tell for Popup {
+    fn status(&self, kind: Kind, text: &str) {
+        let text = if text.is_empty() { match kind { Kind::Write => "Writing", _ => "One moment" } } else { text };
+        say(&self.0, match kind { Kind::Think => "think", Kind::Look => "look", Kind::Write => "write", Kind::Sorry => "sorry" }, text);
+        if kind == Kind::Sorry {
+            self.0.state::<App>().cue(Cue::Sorry);
+        }
+    }
+    /// The answer comes from the buttons, the keyboard or the voice. No answer means no.
+    fn confirm(&self, what: &str) -> bool {
+        let s = self.0.state::<App>();
+        let (tx, rx) = channel();
+        *s.asked.lock().unwrap() = Some(tx);
+        if !is_open(&self.0) {
+            let app = self.0.clone();
+            let _ = self.0.run_on_main_thread(move || open(&app, false));
+        }
+        for o in [mic::Order::On, mic::Order::Forget] {
+            let _ = s.mic.send(o);
+        }
+        s.cue(Cue::Ask);
+        say(&self.0, "ask", what);
+        let yes = rx.recv_timeout(Duration::from_secs(30)).unwrap_or(false);
+        s.asked.lock().unwrap().take();
+        let _ = s.mic.send(if s.talking.load(SeqCst) { mic::Order::Forget } else { mic::Order::Off });
+        s.cue(if yes { Cue::Yes } else { Cue::No });
+        yes
+    }
+    fn answer(&self, text: &str, _finished: bool) {
+        let _ = self.0.emit_to("card", "answer", text);
+    }
+    fn done(&self, did: &[String], seconds: f64) {
+        let _ = self.0.emit_to("pill", "pill", json!({"state": "done", "text": did.join(", "), "seconds": seconds}));
+        self.0.state::<App>().cue(Cue::Done);
+    }
+}
+
+// ---------- the threads ----------
+
+/// Does one thing at a time. In between, it reads new screens ahead while the popup is open.
+fn work(app: AppHandle, jobs: Receiver<Job>) {
+    let s = app.state::<App>();
+    let mut brain = Brain::new(host::Computer::new(app.clone()), Popup(app.clone()), None);
+    brain.stopper = s.stopper.clone();
+    let mut done = (0, 0); // the sentence and how much of it was done
+    loop {
+        let job = jobs.recv_timeout(Duration::from_millis(600));
+        let set = s.set();
+        brain.options = Options { careful: set.careful, practice: set.practice };
+        match job {
+            Ok(Job::Type(t)) => match brain.run(&Said::Text(t)) {
+                Outcome::Wait => Popup(app.clone()).status(Kind::Sorry, "I don't know what to do with that"),
+                Outcome::Stopped => rest(app.clone()),
+                Outcome::Done | Outcome::Failed => {}
+            },
+            Ok(Job::Hear(h)) => {
+                let Some(h) = h.after(done.0, done.1) else { continue };
+                if let Some(Mind::Provider(_)) = &brain.mind {
+                    Popup(app.clone()).status(Kind::Sorry, "With another provider I can't hear you yet. Please type it");
+                    let _ = s.mic.send(mic::Order::Used(h.turn, h.to()));
+                    done = (h.turn, h.to());
+                    continue;
+                }
+                match brain.run(&Said::Sound { wav: base64(&wav(&h.sound)), words: String::new() }) {
+                    Outcome::Done | Outcome::Failed => {
+                        done = (h.turn, h.to());
+                        let _ = s.mic.send(mic::Order::Used(done.0, done.1));
+                    }
+                    Outcome::Wait | Outcome::Stopped => rest(app.clone()),
+                }
+            }
+            Ok(Job::Mind(m)) => {
+                brain.missing = m.as_ref().err().cloned().unwrap_or_default();
+                brain.mind = m.ok();
+            }
+            Ok(Job::Clear) => brain.clear(),
+            Err(RecvTimeoutError::Timeout) => {
+                // only the own model reads ahead: a provider would cost money for nothing
+                if is_open(&app) && matches!(brain.mind, Some(Mind::Local(_))) {
+                    brain.look();
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+fn hear(app: &AppHandle, news: mic::News) {
+    let s = app.state::<App>();
+    match news {
+        mic::News::Level(v) => {
+            let _ = app.emit_to("pill", "level", v);
+        }
+        mic::News::Trouble(e) => {
+            s.talking.store(false, SeqCst);
+            say(app, "sorry", &e);
+            s.cue(Cue::Sorry);
+        }
+        mic::News::Heard(Heard::Start) => {
+            s.speaking.store(true, SeqCst);
+            s.stopper.more_is_coming();
+        }
+        mic::News::Heard(Heard::Pause(h)) => {
+            s.speaking.store(false, SeqCst);
+            if s.asked.lock().unwrap().is_none() {
+                let _ = s.jobs.send(Job::Hear(h));
+                return;
+            }
+            // a question is open, so this is a yes or a no
+            let (app, mind) = (app.clone(), s.mind.lock().unwrap().clone());
+            std::thread::spawn(move || {
+                let sound = base64(&wav(&h.sound));
+                if let Some(yes) = mind.ok().and_then(|m| m.yes_or_no(&Ask { words: "", sound: Some(&sound) }, &Stopper::default())) {
+                    app.state::<App>().answer(yes);
+                }
+            });
+        }
+    }
+}
+/// Starts the model, keeps an eye on it, and starts it again when the settings change.
+fn keep_engine(app: AppHandle, engine: engine::Engine, change: Receiver<()>) {
+    let s = app.state::<App>();
+    let tell = |m: Result<Mind, String>| {
+        *s.mind.lock().unwrap() = m.clone();
+        let _ = s.jobs.send(Job::Mind(m));
+        let _ = app.emit_to("settings", "changed", ());
+    };
+    loop {
+        while change.try_recv().is_ok() {}
+        let set = s.set();
+        tell(Err("The model is starting".into()));
+        let m = if set.provider {
+            engine.stop();
+            set.mind()
+        } else {
+            let (folder, beside) = folders(&app);
+            engine::find(&folder, &beside, &set).and_then(|f| engine.start(&f)).map(Mind::Local)
+        };
+        let mut own = matches!(m, Ok(Mind::Local(_)));
+        tell(m);
+        loop {
+            match change.recv_timeout(Duration::from_secs(3)) {
+                Ok(()) => break,
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) if own => {
+                    let why = match engine.healthy() {
+                        Ok(true) => continue,
+                        Ok(false) => "The model stopped. Open Swooplet again to start it".to_string(),
+                        Err(e) => e,
+                    };
+                    own = false;
+                    tell(Err(why));
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
+
+fn build(app: &AppHandle) -> tauri::Result<()> {
+    for (name, page, size) in [("pill", "pill.html", PILL), ("card", "card.html", (PILL.0, 120.0))] {
+        let mut b = WebviewWindowBuilder::new(app, name, WebviewUrl::App(page.into())).title("Swooplet").inner_size(size.0 + 2.0 * EDGE, size.1 + 2.0 * EDGE);
+        b = b.decorations(false).transparent(true).always_on_top(true).skip_taskbar(true).visible_on_all_workspaces(true).resizable(false).visible(false).focused(false).accept_first_mouse(true).shadow(cfg!(target_os = "macos"));
+        #[cfg(target_os = "macos")]
+        {
+            use tauri::window::{Effect, EffectState, EffectsBuilder};
+            // Apple's own Liquid Glass; older systems get the blurred glass of their time
+            b = b.effects(EffectsBuilder::new().effects([Effect::LiquidGlassRegular, Effect::HudWindow]).state(EffectState::Active).radius(26.0).build());
+        }
+        host::float(&b.build()?);
+    }
+    let d = WebviewWindowBuilder::new(app, "draw", WebviewUrl::App("draw.html".into())).title("Swooplet drawing").decorations(false).transparent(true).always_on_top(true).skip_taskbar(true).visible_on_all_workspaces(true).visible(false).focused(false).shadow(false).build()?;
+    d.set_ignore_cursor_events(true)?;
+    host::float(&d);
+    Ok(())
+}
+
+fn main() {
+    let (jobs, jobs_rx) = channel();
+    let (mic, mic_rx) = channel();
+    let (change, change_rx) = channel();
+    let engine = engine::Engine::default();
+    let last = engine.clone();
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _| {
+            // only for tests: `swooplet --do "open notes"`. Never in the finished app, because any program could use it
+            #[cfg(debug_assertions)]
+            if let Some(t) = _args.iter().position(|a| a == "--do").and_then(|i| _args.get(i + 1)) {
+                let _ = app.state::<App>().jobs.send(Job::Type(t.clone()));
+                return;
+            }
+            open(app, false)
+        }))
+        .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _, e| key(app, e.state == ShortcutState::Pressed)).build())
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![ready, submit, talk, stop, reply, hide, rest, card_size, pen_done, settings_window, settings, set_settings, save_key, pick, permission, test])
+        .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            let file = app.path().app_config_dir()?.join("settings.json");
+            let set = Settings::load(&file);
+            app.manage(App { jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, mind: Mutex::new(Err("The model is starting".into())) });
+            let h = app.handle().clone();
+            build(&h)?;
+            let item = |id: &str, name: &str, keys: Option<&str>| MenuItem::with_id(app, id, name, true, keys);
+            let line = PredefinedMenuItem::separator(app)?;
+            let menu = Menu::with_items(app, &[&item("open", "Open Swooplet", None)?, &item("clear", "Clear drawings", None)?, &line, &item("settings", "Settings\u{2026}", Some("CmdOrCtrl+,"))?, &line, &item("quit", "Quit", None)?])?;
+            let mut tray = tauri::tray::TrayIconBuilder::new().menu(&menu).tooltip("Swooplet").on_menu_event(|app, e| match e.id.as_ref() {
+                "open" => open(app, app.state::<App>().set().listen),
+                "clear" => drop(app.state::<App>().jobs.send(Job::Clear)),
+                "settings" => open_settings(app),
+                "quit" => app.exit(0),
+                _ => {}
+            });
+            if let Some(i) = app.default_window_icon() {
+                tray = tray.icon(i.clone());
+            }
+            tray.build(app)?;
+            let taken = app.global_shortcut().register(set.key.as_str()).is_err();
+            let (a, b, c) = (h.clone(), h.clone(), h.clone());
+            std::thread::spawn(move || work(a, jobs_rx));
+            std::thread::spawn(move || mic::run(mic, mic_rx, |n| hear(&b, n)));
+            std::thread::spawn(move || keep_engine(c, engine, change_rx));
+            if taken || cfg!(debug_assertions) && std::env::var_os("SWOOPLET_OPEN").is_some() {
+                open(&h, false); // another program uses the key: show that Swooplet is here
+            }
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("Swooplet could not start")
+        .run(move |_, e| {
+            if let RunEvent::Exit = e {
+                last.stop();
+            }
+        });
+}

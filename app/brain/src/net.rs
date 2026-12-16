@@ -1,0 +1,265 @@
+//! Talks to the model. It runs in llama-server on this computer, so nothing leaves the machine.
+//! A tiny HTTP client on purpose: closing the connection is how a running answer is stopped at once.
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Error, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const IDLE: u8 = 0;
+const THINKING: u8 = 1;
+const ACTING: u8 = 2;
+
+/// Stops what is running, from any thread.
+#[derive(Clone, Default)]
+pub struct Stopper(Arc<Inner>);
+#[derive(Default)]
+struct Inner {
+    job: AtomicU64,
+    phase: AtomicU8,
+    line: Mutex<Option<TcpStream>>,
+}
+impl Stopper {
+    fn hang_up(&self) {
+        if let Some(s) = self.0.line.lock().unwrap().take() {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+    /// Stops everything (escape key, stop button).
+    pub fn stop(&self) {
+        self.0.job.fetch_add(1, SeqCst);
+        self.hang_up();
+    }
+    /// The person went on talking: forget the answer, unless it is already being done.
+    pub fn more_is_coming(&self) -> bool {
+        if self.0.phase.compare_exchange(THINKING, IDLE, SeqCst, SeqCst).is_err() {
+            return false;
+        }
+        self.stop();
+        true
+    }
+    pub(crate) fn begin(&self) -> u64 {
+        self.0.phase.store(THINKING, SeqCst);
+        self.0.job.fetch_add(1, SeqCst) + 1
+    }
+    /// From here on the answer is carried out. False when it was stopped just before.
+    pub(crate) fn acting(&self, job: u64) -> bool {
+        self.0.phase.compare_exchange(THINKING, ACTING, SeqCst, SeqCst).is_ok() && self.alive(job)
+    }
+    pub(crate) fn end(&self) {
+        self.0.phase.store(IDLE, SeqCst);
+    }
+    pub(crate) fn job(&self) -> u64 {
+        self.0.job.load(SeqCst)
+    }
+    pub(crate) fn alive(&self, job: u64) -> bool {
+        self.job() == job
+    }
+}
+
+#[derive(Clone)]
+pub struct Model {
+    pub port: u16,
+    pub key: String,
+    /// stands for a picture or a sound in the prompt
+    pub mark: String,
+}
+
+/// The body of an answer, with or without "chunked" pieces.
+struct Body<R: BufRead> {
+    from: R,
+    chunked: bool,
+    left: Option<usize>,
+}
+impl<R: BufRead> Read for Body<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.chunked && self.left.unwrap_or(0) == 0 {
+            let mut l = String::new();
+            if self.left.is_some() {
+                self.from.read_line(&mut l)?;
+                l.clear();
+            }
+            self.from.read_line(&mut l)?;
+            let n = usize::from_str_radix(l.trim().split(';').next().unwrap_or(""), 16).map_err(|_| Error::other("the model stopped answering"))?;
+            if n == 0 {
+                self.chunked = false;
+                self.left = Some(0);
+                return Ok(0);
+            }
+            self.left = Some(n);
+        }
+        let most = self.left.unwrap_or(usize::MAX).min(out.len());
+        if most == 0 {
+            return Ok(0);
+        }
+        let n = self.from.read(&mut out[..most])?;
+        if let Some(l) = &mut self.left {
+            *l -= n;
+        }
+        Ok(n)
+    }
+}
+
+impl Model {
+    pub fn new(port: u16, key: &str) -> Self {
+        Model { port, key: key.into(), mark: "<__media__>".into() }
+    }
+    fn send(&self, method: &str, path: &str, body: &str, stop: Option<&Stopper>, wait: u64) -> Result<impl BufRead + use<>, String> {
+        let away = |e: Error| format!("The model is not answering ({e})");
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).map_err(away)?;
+        s.set_nodelay(true).ok();
+        s.set_read_timeout(Some(Duration::from_secs(wait))).ok();
+        if let Some(stop) = stop {
+            *stop.0.line.lock().unwrap() = s.try_clone().ok();
+        }
+        let head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", self.key, body.len());
+        s.write_all(head.as_bytes()).and_then(|_| s.write_all(body.as_bytes())).map_err(away)?;
+        let mut from = BufReader::new(s);
+        let (mut status, mut chunked, mut left) = (String::new(), false, None);
+        from.read_line(&mut status).map_err(away)?;
+        loop {
+            let mut l = String::new();
+            if from.read_line(&mut l).map_err(away)? == 0 || l.trim().is_empty() {
+                break;
+            }
+            let l = l.to_lowercase();
+            chunked |= l.starts_with("transfer-encoding:") && l.contains("chunked");
+            left = l.strip_prefix("content-length:").and_then(|n| n.trim().parse().ok()).or(left);
+        }
+        let mut body = BufReader::new(Body { from, chunked, left: if chunked { None } else { left } });
+        if status.split(' ').nth(1) != Some("200") {
+            let mut t = String::new();
+            let _ = body.read_to_string(&mut t);
+            return Err(format!("The model said no: {} {}", status.trim(), t.chars().take(200).collect::<String>()));
+        }
+        Ok(body)
+    }
+    /// True as soon as the model is loaded.
+    pub fn ready(&mut self) -> bool {
+        let Ok(mut r) = self.send("GET", "/props", "", None, 5) else { return false };
+        let mut t = String::new();
+        if r.read_to_string(&mut t).is_err() {
+            return false;
+        }
+        let v: Value = serde_json::from_str(&t).unwrap_or_default();
+        if let Some(m) = v["media_marker"].as_str() {
+            self.mark = m.into();
+        }
+        !v.is_null()
+    }
+    fn body(prompt: &str, media: &[String], n: i32, stream: bool) -> String {
+        let prompt = if media.is_empty() { json!(prompt) } else { json!({"prompt_string": prompt, "multimodal_data": media}) };
+        json!({"prompt": prompt, "temperature": 0, "n_predict": n, "cache_prompt": true, "stream": stream}).to_string()
+    }
+    pub fn ask(&self, prompt: &str, media: &[String], n: i32, stop: &Stopper) -> Result<String, String> {
+        let mut t = String::new();
+        self.send("POST", "/completion", &Self::body(prompt, media, n, false), Some(stop), 120)?.read_to_string(&mut t).map_err(|e| e.to_string())?;
+        let v: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
+        Ok(v["content"].as_str().unwrap_or("").trim().to_string())
+    }
+    /// Reads a new screen before anybody asks, so that the answer comes quickly later.
+    pub fn read(&self, prompt: &str, stop: &Stopper) -> Result<(), String> {
+        self.ask(prompt, &[], 0, stop).map(|_| ())
+    }
+    /// Calls `piece` as the words come; it returns false to stop.
+    pub fn stream(&self, prompt: &str, media: &[String], n: i32, stop: &Stopper, mut piece: impl FnMut(&str) -> bool) -> Result<(), String> {
+        let r = self.send("POST", "/completion", &Self::body(prompt, media, n, true), Some(stop), 120)?;
+        for l in r.lines() {
+            let l = l.map_err(|e| e.to_string())?;
+            let Some(d) = l.strip_prefix("data: ") else { continue };
+            let v: Value = serde_json::from_str(d).unwrap_or_default();
+            if let Some(t) = v["content"].as_str() {
+                if !t.is_empty() && !piece(t) {
+                    break;
+                }
+            }
+            if v["stop"].as_bool() == Some(true) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// A pretend model: answers each request with the next text; "SLOW" never finishes.
+    pub fn pretend(answers: Vec<&'static str>) -> (Model, Arc<Mutex<Vec<Value>>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            let mut answers = answers.into_iter();
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let (mut n, mut l) = (0, String::new());
+                while r.read_line(&mut l).unwrap() > 2 {
+                    n = l.to_lowercase().strip_prefix("content-length:").and_then(|n| n.trim().parse().ok()).unwrap_or(n);
+                    l.clear();
+                }
+                let mut b = vec![0; n];
+                r.read_exact(&mut b).unwrap();
+                let v: Value = serde_json::from_slice(&b).unwrap_or_default();
+                log.lock().unwrap().push(v.clone());
+                if v["n_predict"] == 0 {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n{\"content\":\"\"}");
+                    continue;
+                }
+                let a = answers.next().unwrap_or("wait");
+                if a == "SLOW" {
+                    std::thread::spawn(move || std::thread::sleep(Duration::from_secs(20)).then_drop(s));
+                } else if v["stream"] == true {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+                    for w in a.split_inclusive(' ') {
+                        let d = format!("data: {}\n\n", json!({"content": w, "stop": false}));
+                        let _ = s.write_all(format!("{:x}\r\n{d}\r\n", d.len()).as_bytes());
+                    }
+                    let _ = s.write_all(b"0\r\n\r\n");
+                } else {
+                    let d = json!({"content": a}).to_string();
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{d}", d.len()).as_bytes());
+                }
+            }
+        });
+        (Model::new(port, "k"), seen)
+    }
+    trait ThenDrop {
+        fn then_drop<T>(self, t: T);
+    }
+    impl ThenDrop for () {
+        fn then_drop<T>(self, t: T) {
+            drop(t)
+        }
+    }
+
+    #[test]
+    fn asks_and_streams() {
+        let (m, seen) = pretend(vec!["click 003", "milk and eggs"]);
+        let stop = Stopper::default();
+        assert_eq!(m.ask("hello", &["abc".into()], 60, &stop).unwrap(), "click 003");
+        assert_eq!(seen.lock().unwrap()[0]["prompt"]["multimodal_data"][0], "abc");
+        let mut all = String::new();
+        m.stream("write", &[], 60, &stop, |t| { all += t; true }).unwrap();
+        assert_eq!(all, "milk and eggs");
+    }
+    #[test]
+    fn stops_at_once() {
+        let (m, _) = pretend(vec!["SLOW"]);
+        let stop = Stopper::default();
+        let other = stop.clone();
+        let t = std::time::Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            other.stop();
+        });
+        let job = stop.job();
+        let _ = m.ask("x", &[], 5, &stop);
+        assert!(t.elapsed() < Duration::from_secs(2) && !stop.alive(job));
+    }
+}

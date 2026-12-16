@@ -1,0 +1,51 @@
+name: App
+on:
+  push:
+    branches: [main]
+    paths: ["app/**", ".github/workflows/app.yml"]
+  workflow_dispatch:
+concurrency: { group: app, cancel-in-progress: true }
+permissions: { contents: read }
+env:
+  ENGINE: b13368
+jobs:
+  linux:
+    runs-on: ubuntu-22.04 # an older system, so that the package also runs on older ones
+    timeout-minutes: 50
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Libraries
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev libdbus-1-dev libssl-dev patchelf
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            app/target
+          key: linux-${{ hashFiles('app/Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: linux-
+      - name: Engine
+        run: |
+          curl -fsSL -o engine.tgz "https://github.com/ggml-org/llama.cpp/releases/download/$ENGINE/llama-$ENGINE-bin-ubuntu-vulkan-x64.tar.gz"
+          echo "cf3808175fe69d93f2b5283a9585638603cb61a7b4e6bb7e03fc2f8994ebddd5  engine.tgz" | sha256sum -c
+          mkdir -p all app/desktop/engine && tar xzf engine.tgz -C all
+          from=$(dirname "$(find all -name llama-server -type f)")
+          cp -L "$from/llama-server" "$from"/*.so* app/desktop/engine/
+          find all -iname 'LICENSE*' -exec cp {} app/desktop/engine/ \;
+          ls -la app/desktop/engine && app/desktop/engine/llama-server --version
+      - name: Tests
+        working-directory: app
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          cargo test --workspace
+      - name: Package
+        working-directory: app/desktop
+        run: npx --yes @tauri-apps/cli@2 build --bundles deb
+      - name: Release
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          deb=$(ls app/target/release/bundle/deb/*.deb) && dpkg-deb -I "$deb" && sha256sum "$deb"
+          gh release create "test-${{ github.run_number }}" "$deb" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Linux test ${{ github.run_number }}" --notes "Built from $GITHUB_SHA"

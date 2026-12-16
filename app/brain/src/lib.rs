@@ -1,0 +1,9 @@
+//! The brain of the Swooplet app, the same on Mac, Windows and Linux.
+//! It writes the prompts exactly as in training, reads the model's answers and tells the host what to do.
+//! Nothing in this crate touches the screen by itself, so all of it can be tested without a computer to control.
+pub mod ears;
+pub mod ink;
+pub mod mind;
+pub mod net;
+pub mod run;
+pub mod words;

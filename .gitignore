@@ -1,0 +1,9 @@
+models/
+release/
+.tools/
+app/target/
+app/dist/
+app/desktop/gen/
+app/desktop/engine/
+__pycache__/
+.DS_Store

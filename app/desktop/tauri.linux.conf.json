@@ -1,0 +1,6 @@
+{
+  "bundle": {
+    "resources": { "engine/": "engine/" },
+    "linux": { "deb": { "section": "utils", "depends": ["libasound2t64 | libasound2", "libdbus-1-3", "libayatana-appindicator3-1 | libappindicator3-1", "libgomp1"], "recommends": ["libvulkan1", "at-spi2-core", "libglib2.0-bin"] } }
+  }
+}

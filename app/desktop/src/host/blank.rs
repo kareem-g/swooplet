@@ -1,0 +1,43 @@
+//! Systems whose native part is not written yet: the popup works, but it cannot see or control anything.
+use super::Rect;
+use swooplet_brain::run::Act;
+use swooplet_brain::words::{Platform, Screen};
+use tauri::{AppHandle, WebviewWindow};
+
+pub fn float(_: &WebviewWindow) {}
+pub fn show(w: &WebviewWindow, key: bool) {
+    let _ = w.show();
+    if key {
+        let _ = w.set_focus();
+    }
+}
+pub fn permissions() -> (bool, bool) {
+    (false, false)
+}
+pub fn ask_permission(_: &str) {}
+
+pub struct Native;
+impl Native {
+    pub fn new(_: AppHandle) -> Self {
+        Native
+    }
+    pub fn platform(&self) -> Platform {
+        if cfg!(windows) { Platform::Windows } else { Platform::Linux }
+    }
+    pub fn rect(&self, _: u64) -> Option<Rect> {
+        None
+    }
+    pub fn mouse(&self) -> (f64, f64) {
+        (0.0, 0.0)
+    }
+    pub fn screen(&self) -> Option<Screen> {
+        None
+    }
+    pub fn shot(&self, _: Option<[f64; 4]>, _: u32, _: u32) -> Result<String, String> {
+        Err("Swooplet cannot see the screen on this system yet".into())
+    }
+    pub fn act(&self, _: &Act) -> Result<(), String> {
+        Err("Swooplet cannot control this system yet".into())
+    }
+    pub fn settle(&self) {}
+}

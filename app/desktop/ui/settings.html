@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Swooplet settings</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="settings.css">
+</head>
+<body>
+<main>
+  <header data-tauri-drag-region><h1>Settings</h1><p id="status" role="status"></p></header>
+
+  <section id="permissions" hidden>
+    <h2>Permissions</h2>
+    <div class="group">
+      <div class="row"><span>Accessibility<small>To press buttons and type for you</small></span><button class="ask" data-permission="accessibility">Allow</button></div>
+      <div class="row"><span>Screen Recording<small>To find things by looking. Pictures stay on this computer unless you choose a provider</small></span><button class="ask" data-permission="screen">Allow</button></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Model</h2>
+    <div class="switch" role="radiogroup" aria-label="Which model">
+      <label><input type="radio" name="provider" value="own"><span>Swooplet on this computer</span></label>
+      <label><input type="radio" name="provider" value="other"><span>Another provider</span></label>
+    </div>
+    <div class="group" id="own">
+      <div class="row"><span>Model file<small data-file="model"></small></span><button data-pick="model">Choose</button></div>
+      <div class="row"><span>Eyes and ears<small data-file="senses"></small></span><button data-pick="senses">Choose</button></div>
+      <div class="row"><span>Engine<small data-file="engine"></small></span><button data-pick="engine">Choose</button></div>
+      <p class="hint">Everything stays on this computer and works without internet.</p>
+    </div>
+    <div class="group" id="other">
+      <div class="row"><label for="vendor">Provider</label><select id="vendor"></select></div>
+      <div class="row"><label for="vendor_model">Model</label><input id="vendor_model" spellcheck="false" autocomplete="off"></div>
+      <div class="row"><label for="url">Address</label><input id="url" spellcheck="false" autocomplete="off" inputmode="url"></div>
+      <div class="row"><label for="secret">Key<small id="has_key"></small></label><span class="pair"><input id="secret" type="password" autocomplete="off" placeholder="Paste your key"><button id="save_key">Save</button></span></div>
+      <p class="hint" id="leaves"></p>
+    </div>
+    <div class="test"><button id="test">Test the model</button><span id="result" role="status"></span></div>
+  </section>
+
+  <section>
+    <h2>Behaviour</h2>
+    <div class="group">
+      <label class="row"><span>Ask before risky things<small>Deleting, sending, buying, publishing. Answer by voice or with the buttons</small></span><input type="checkbox" id="careful" role="switch"></label>
+      <label class="row"><span>Practice<small>Only shows what it would do and presses nothing</small></span><input type="checkbox" id="practice" role="switch"></label>
+      <label class="row"><span>Listen as soon as it opens</span><input type="checkbox" id="listen" role="switch"></label>
+      <label class="row"><span>Sounds</span><input type="checkbox" id="sounds" role="switch"></label>
+      <div class="row"><span>Shortcut<small>Tap to open, hold to talk</small></span><button id="key"></button></div>
+    </div>
+  </section>
+</main>
+<script src="settings.js"></script>
+</body>
+</html>

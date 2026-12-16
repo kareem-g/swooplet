@@ -1,0 +1,562 @@
+//! Prompts, the list of what is on the screen, and the model's answers.
+//! The prompts and the list must stay the same as in training (train/omni_train.py, train/omni_data.py).
+use std::collections::HashMap;
+
+pub const HEAD: &str = "<|im_start|>system\nYou control the computer. Answer only with actions.<|im_end|>\n<|im_start|>user\n";
+pub const SAID: &str = "The person said:";
+pub const ANSWER: &str = "<|im_end|>\n<|im_start|>assistant\n<think></think>";
+pub const WRITER: &str = "You write text that is typed straight into the app the person has open. Reply with only that text, with no introduction, no explanation and no markdown. Use exactly what the person gave you and keep it short. Lists have one item per line. Emails start with the greeting and end with a short closing. Never invent names, times or facts; leave them out.";
+/// Picture sizes in blocks of 32x32, as in training: the whole screen, then a close-up.
+pub const LOOK: u32 = 600;
+pub const CLOSE: u32 = 200;
+pub const CLOSE_GROW: f64 = 1.6;
+pub const CLOSE_PART: f64 = 0.3;
+
+pub fn safe(s: &str) -> String {
+    s.replace('<', "(").replace('|', "/")
+}
+pub fn list_prompt(list: &str) -> String {
+    format!("{HEAD}On screen:\n{}\n\n{SAID}", list.replace('<', "("))
+}
+pub fn picture_prompt(mark: &str) -> String {
+    format!("{HEAD}{mark}\n{SAID}")
+}
+/// `what`: the words of the person, or the mark that stands for their voice.
+pub fn write_prompt(what: &str) -> String {
+    format!("<|im_start|>system\n{WRITER}<|im_end|>\n<|im_start|>user\n{what}{ANSWER}")
+}
+pub fn tell_prompt(mark: &str, what: &str) -> String {
+    format!("<|im_start|>user\n{mark}\n{what}{ANSWER}")
+}
+
+/// The picture size used in training: sides are multiples of 32 and at most `most` blocks.
+pub fn fit(w: f64, h: f64, most: u32, grow: f64) -> (u32, u32) {
+    let s = grow.min((most as f64 * 1024.0 / (w * h)).sqrt());
+    let side = |x: f64| ((x * s / 32.0).round_ties_even() as u32).max(2);
+    let (mut a, mut b) = (side(w), side(h));
+    while a * b > most {
+        if a as f64 / b as f64 > w / h { a -= 1 } else { b -= 1 }
+    }
+    while a * b < 64 {
+        a += 1;
+        b += 1;
+    }
+    (a * 32, b * 32)
+}
+
+// ---------- the list of what is on the screen ----------
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Item {
+    pub id: u64,
+    /// button, field, checkbox, search field, link, tab, menu item, item, text, icon, slider or dropdown
+    pub role: &'static str,
+    pub name: String,
+    pub value: String,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Screen {
+    pub app: String,
+    pub items: Vec<Item>,
+    /// "File > New Window"
+    pub menus: Vec<String>,
+    /// the programs shown to the model (open ones first)
+    pub apps: Vec<String>,
+    /// every installed program, for "open ..." without the model
+    pub all_apps: Vec<String>,
+    /// "sheet Budget | selected F2 | data A1:D12 | ..." in spreadsheets
+    pub sheet: Option<String>,
+    pub size: (f64, f64),
+    pub scale: f64,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Row {
+    pub id: u64,
+    pub role: &'static str,
+    pub name: String,
+    pub value: String,
+    /// how many other things have the same name
+    pub same: u32,
+}
+#[derive(Clone, Debug, Default)]
+pub struct List {
+    pub text: String,
+    /// rows[0] is row 001
+    pub rows: Vec<Row>,
+}
+
+const COMMON_MENUS: [&str; 30] = [
+    "File > New Window", "File > New Folder", "File > Print...", "File > Export...", "File > Open...", "File > Save As...", "File > New Note", "File > New Message", "File > New Event", "File > Duplicate",
+    "File > Rename...", "File > Share...", "View > Zoom In", "View > Zoom Out", "View > Enter Full Screen", "View > Show Sidebar", "View > as List", "View > as Icons", "Window > Minimize", "Window > Close Window",
+    "Edit > Emoji & Symbols", "Playback > Play", "Playback > Next", "Playback > Previous", "Format > Bold", "Format > Italic", "History > Show All History", "Bookmarks > Bookmark This Page", "Tools > Word Count", "Go > Downloads",
+];
+const MOST_MENUS: usize = 16;
+const MOST_THINGS: usize = 90;
+const MOST_APPS: usize = 24;
+
+pub fn tidy(s: &str) -> String {
+    let s = s.replace('\u{2026}', "...");
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() > 40 { s.chars().take(40).collect::<String>().trim().to_string() } else { s }
+}
+
+pub fn make_list(screen: &Screen) -> List {
+    let mut rows: Vec<Row> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut add = |id: u64, role: &'static str, name: &str, value: &str| -> bool {
+        let name = tidy(name);
+        if name.is_empty() {
+            return false;
+        }
+        let key = format!("{role} {}", name.to_lowercase());
+        if let Some(&i) = seen.get(&key) {
+            rows[i].same += 1;
+            return false;
+        }
+        seen.insert(key, rows.len());
+        rows.push(Row { id, role, name, value: value.to_string(), same: 0 });
+        true
+    };
+    // the menus people use most come first when there are too many, but they keep their order
+    let rank = |m: &str| COMMON_MENUS.iter().position(|c| c.eq_ignore_ascii_case(m)).unwrap_or(99);
+    let mut menus: Vec<(usize, usize, String)> = screen.menus.iter().enumerate().map(|(i, m)| (rank(&tidy(m)), i, tidy(m))).collect();
+    menus.sort();
+    menus.truncate(MOST_MENUS);
+    menus.sort_by_key(|m| m.1);
+    for (_, _, m) in &menus {
+        add(0, "menu", m, "");
+    }
+    let mut n = 0;
+    for x in &screen.items {
+        if n < MOST_THINGS && add(x.id, x.role, &x.name, &x.value) {
+            n += 1;
+        }
+    }
+    for a in screen.apps.iter().take(MOST_APPS) {
+        add(0, "app", a, "");
+    }
+    let mut text = screen.sheet.as_ref().map(|s| format!("{s}\n")).unwrap_or_default();
+    for (i, r) in rows.iter().enumerate() {
+        if i > 0 {
+            text.push('\n');
+        }
+        text += &format!("{:03} {} {}", i + 1, r.role, r.name);
+        let v = tidy(&r.value);
+        if !v.is_empty() && ["slider", "checkbox", "dropdown", "field"].contains(&r.role) {
+            text.push(' ');
+            text += &v;
+        }
+    }
+    List { text, rows }
+}
+
+// ---------- the model's answer ----------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum How {
+    Click,
+    Double,
+    Right,
+    Show,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum To {
+    Row(usize),
+    /// parts of the picture, 0 to 1
+    Point(f64, f64),
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    Click(How, To),
+    Drag(To, To),
+    /// up, down, left, right, top or bottom; how far
+    Scroll(String, u32),
+    Type(String),
+    Key(String, u32),
+    Set(usize, String),
+    Cell(String),
+    Window(String),
+    Next(String),
+    Write,
+    Tell,
+    Look,
+    Wait,
+    Unknown(String),
+}
+
+fn three(s: &str) -> Option<usize> {
+    if s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()) { s.parse().ok() } else { None }
+}
+fn point(a: usize, b: usize) -> To {
+    To::Point((a as f64 + 0.5) / 1000.0, (b as f64 + 0.5) / 1000.0)
+}
+fn is_cell(s: &str) -> bool {
+    let one = |p: &str| {
+        let letters = p.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+        !p.is_empty() && letters <= 3 && p.len() - letters <= 7 && p.bytes().skip(letters).all(|b| b.is_ascii_digit())
+    };
+    let mut parts = s.split(':');
+    matches!((parts.next(), parts.next(), parts.next()), (Some(a), b, None) if one(a) && b.is_none_or(one))
+}
+
+pub fn parse_line(line: &str) -> Step {
+    let l = line.trim();
+    let (verb, rest) = l.split_once(' ').unwrap_or((l, ""));
+    let parts: Vec<&str> = rest.split(' ').filter(|p| !p.is_empty()).collect();
+    let numbers: Option<Vec<usize>> = parts.iter().map(|p| three(p)).collect();
+    let unknown = || Step::Unknown(l.to_string());
+    let how = match verb {
+        "click" => Some(How::Click),
+        "double" => Some(How::Double),
+        "right" => Some(How::Right),
+        "show" => Some(How::Show),
+        _ => None,
+    };
+    if let Some(how) = how {
+        return match numbers.as_deref() {
+            Some([r]) => Step::Click(how, To::Row(*r)),
+            Some([x, y]) => Step::Click(how, point(*x, *y)),
+            _ => unknown(),
+        };
+    }
+    match verb {
+        "drag" => match numbers.as_deref() {
+            Some([a, b]) => Step::Drag(To::Row(*a), To::Row(*b)),
+            Some([a, b, c, d]) => Step::Drag(point(*a, *b), point(*c, *d)),
+            _ => unknown(),
+        },
+        "scroll" => match parts.as_slice() {
+            [way @ ("top" | "bottom")] => Step::Scroll(way.to_string(), 0),
+            [way @ ("up" | "down" | "left" | "right")] => Step::Scroll(way.to_string(), 5),
+            [way @ ("up" | "down" | "left" | "right"), n] => n.parse::<u32>().map(|n| Step::Scroll(way.to_string(), n.min(60))).unwrap_or_else(|_| unknown()),
+            _ => unknown(),
+        },
+        "type" if !rest.is_empty() => Step::Type(rest.to_string()),
+        "key" => match parts.as_slice() {
+            [k] => Step::Key(k.to_lowercase(), 1),
+            [k, n] => n.parse::<u32>().map(|n| Step::Key(k.to_lowercase(), n.clamp(1, 50))).unwrap_or_else(|_| unknown()),
+            _ => unknown(),
+        },
+        "set" => match rest.split_once(' ') {
+            Some((r, v)) if three(r).is_some() && !v.trim().is_empty() => Step::Set(three(r).unwrap(), v.trim().to_string()),
+            _ => unknown(),
+        },
+        "cell" if is_cell(rest) => Step::Cell(rest.to_uppercase()),
+        "window" if ["left", "right", "full", "minimize", "close", "next"].contains(&rest) => Step::Window(rest.to_string()),
+        "next" if !rest.is_empty() => Step::Next(rest.to_string()),
+        "write" if rest.is_empty() => Step::Write,
+        "tell" if rest.is_empty() => Step::Tell,
+        "look" if rest.is_empty() => Step::Look,
+        "wait" if rest.is_empty() => Step::Wait,
+        _ => unknown(),
+    }
+}
+pub fn parse(answer: &str) -> Vec<Step> {
+    answer.lines().filter(|l| !l.trim().is_empty()).take(24).map(parse_line).collect()
+}
+
+// ---------- keys: the names the model uses -> what each system presses ----------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Platform {
+    Mac,
+    Windows,
+    Linux,
+}
+
+pub fn shortcut(key: &str, platform: Platform) -> String {
+    let mac = platform == Platform::Mac;
+    let named = match key {
+        "copy" => ("cmd+c", "ctrl+c"),
+        "paste" => ("cmd+v", "ctrl+v"),
+        "cut" => ("cmd+x", "ctrl+x"),
+        "undo" => ("cmd+z", "ctrl+z"),
+        "redo" => ("cmd+shift+z", "ctrl+y"),
+        "save" => ("cmd+s", "ctrl+s"),
+        "selectall" => ("cmd+a", "ctrl+a"),
+        "find" => ("cmd+f", "ctrl+f"),
+        "newtab" => ("cmd+t", "ctrl+t"),
+        "closetab" => ("cmd+w", "ctrl+w"),
+        "back" => ("cmd+[", "alt+left"),
+        "forward" => ("cmd+]", "alt+right"),
+        "reload" => ("cmd+r", "ctrl+r"),
+        "bold" => ("cmd+b", "ctrl+b"),
+        "italic" => ("cmd+i", "ctrl+i"),
+        "filldown" => ("cmd+d", "ctrl+d"),
+        "fillright" => ("cmd+r", "ctrl+r"),
+        "deleterow" | "deletecolumn" => ("cmd+-", "ctrl+-"),
+        "insertrow" | "insertcolumn" => ("cmd+shift+=", "ctrl+shift+="),
+        "currency" => ("ctrl+shift+4", "ctrl+shift+4"),
+        "percent" => ("ctrl+shift+5", "ctrl+shift+5"),
+        "center" => ("cmd+e", "ctrl+e"),
+        other => (other, other),
+    };
+    let k = if mac { named.0 } else { named.1 };
+    let one = |p: &str| -> String {
+        match p {
+            "control" => "ctrl",
+            "command" => "cmd",
+            "option" => "alt",
+            "windows" | "super" => "win",
+            "return" => "enter",
+            "esc" => "escape",
+            p => p,
+        }
+        .to_string()
+    };
+    k.split('+').map(one).map(|p| if mac && p == "win" { "cmd".into() } else if !mac && p == "cmd" { "ctrl".into() } else { p }).collect::<Vec<_>>().join("+")
+}
+/// The keys that open "go to cell" in each spreadsheet program.
+pub fn cell_keys(app: &str, platform: Platform) -> &'static str {
+    let a = app.to_lowercase();
+    if a.contains("excel") { "ctrl+g" } else if a.contains("calc") || a.contains("libreoffice") { "ctrl+shift+t" } else if platform == Platform::Mac { "cmd+j" } else { "ctrl+j" }
+}
+/// In these apps enter sends the message, so new lines are written with shift+enter.
+pub fn enter_sends(app: &str) -> bool {
+    let a = app.to_lowercase();
+    ["messages", "slack", "discord", "whatsapp", "telegram", "signal", "microsoft teams", "teams", "messenger", "claude", "chatgpt", "zoom"].iter().any(|c| a.starts_with(c))
+}
+
+// ---------- things that are asked about first ----------
+
+fn plain_words(s: &str) -> String {
+    let s: String = s.to_lowercase().chars().filter(|c| !matches!(c, '\'' | '\u{2019}')).map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    format!(" {} ", s.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+/// Does this delete, send, buy or publish something?
+pub fn risky(s: &str) -> bool {
+    const RISKY: [&str; 34] = [
+        "delete", "remove", "erase", "discard", "empty trash", "empty the trash", "empty bin", "empty recycle bin", "format disk", "format drive", "factory", "reset", "send", "pay", "buy", "purchase", "checkout", "check out",
+        "place order", "place your order", "place the order", "order now", "transfer", "subscribe", "unsubscribe", "log out", "sign out", "logout", "shut down", "restart", "uninstall", "submit", "publish", "dont save",
+    ];
+    let s = plain_words(s);
+    RISKY.iter().any(|r| s.contains(&format!(" {r} "))) || s == " post "
+}
+pub fn yes(s: &str) -> bool {
+    let s = plain_words(s);
+    [" yes ", " yeah ", " yep ", " yup ", " sure ", " ok ", " okay ", " do it ", " go ahead ", " confirm ", " please do "].iter().any(|y| s.starts_with(y))
+}
+pub fn no(s: &str) -> bool {
+    let s = plain_words(s);
+    [" no ", " nope ", " stop ", " cancel ", " dont ", " never mind ", " nevermind "].iter().any(|n| s.starts_with(n))
+}
+
+// ---------- reflexes: commands that need no model at all ----------
+
+/// The number of the only thing with this name ("save button", "Save").
+pub fn named(name: &str, rows: &[Row]) -> Option<usize> {
+    let name = name.to_lowercase();
+    let short = [" button", " link", " tab", " icon", " field", " menu"].iter().find_map(|s| name.strip_suffix(s)).unwrap_or(&name);
+    let called = |r: &Row| {
+        let n = if r.role == "menu" { r.name.rsplit(" > ").next().unwrap_or("").trim_end_matches('.').to_lowercase() } else { r.name.to_lowercase() };
+        n == short || n == name
+    };
+    let mut hits = rows.iter().enumerate().filter(|(_, r)| called(r));
+    match (hits.next(), hits.next()) {
+        (Some((i, r)), None) if r.same == 0 => Some(i + 1),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reflex {
+    Open(String),
+    Do(Step),
+}
+pub fn reflex(said: &str, rows: &[Row], all_apps: &[String]) -> Option<Reflex> {
+    let t = said.to_lowercase().replace(", ", " ");
+    let mut t = t.trim().trim_end_matches(['.', '!', ',']).trim();
+    for p in ["hey ", "okay ", "ok ", "so ", "now ", "please ", "can you ", "could you "] {
+        t = t.strip_prefix(p).unwrap_or(t).trim_start_matches([',', ' ']);
+    }
+    t = t.strip_suffix(" please").unwrap_or(t).trim_end_matches(',');
+    let line = match t {
+        "scroll down" => "scroll down 5",
+        "scroll up" => "scroll up 5",
+        "scroll to the top" | "go to the top" => "scroll top",
+        "scroll to the bottom" | "go to the bottom" => "scroll bottom",
+        "page down" => "key pagedown",
+        "page up" => "key pageup",
+        "press enter" | "hit enter" | "enter" => "key enter",
+        "press escape" => "key escape",
+        "press tab" => "key tab",
+        "copy" | "copy this" | "copy that" => "key copy",
+        "paste" | "paste it" => "key paste",
+        "undo" | "undo that" => "key undo",
+        "redo" => "key redo",
+        "cut" => "key cut",
+        "save" | "save this" => "key save",
+        "select all" => "key selectall",
+        "new tab" | "open a new tab" => "key newtab",
+        "close tab" | "close this tab" => "key closetab",
+        "go back" => "key back",
+        "go forward" => "key forward",
+        "refresh" | "reload" => "key reload",
+        _ => "",
+    };
+    if !line.is_empty() {
+        return Some(Reflex::Do(parse_line(line)));
+    }
+    for verb in ["open up ", "open ", "launch ", "start ", "switch to "] {
+        let Some(name) = t.strip_prefix(verb) else { continue };
+        let name = name.strip_prefix("the ").unwrap_or(name);
+        let name = name.strip_suffix(" app").unwrap_or(name);
+        let mut hits = all_apps.iter().filter(|a| a.to_lowercase() == name);
+        if let (Some(a), None) = (hits.next(), hits.next()) {
+            if !rows.iter().any(|r| r.role != "app" && r.name.to_lowercase() == name) {
+                return Some(Reflex::Open(a.clone()));
+            }
+        }
+        break;
+    }
+    for (verb, how) in [
+        ("double click ", How::Double), ("right click ", How::Right), ("show me ", How::Show), ("where is ", How::Show), ("highlight ", How::Show), ("click ", How::Click), ("press ", How::Click), ("tap ", How::Click), ("hit ", How::Click), ("select ", How::Click),
+    ] {
+        let Some(name) = t.strip_prefix(verb) else { continue };
+        let name = name.strip_prefix("on ").unwrap_or(name);
+        let name = name.strip_prefix("the ").unwrap_or(name);
+        if let Some(n) = named(name, rows) {
+            return Some(Reflex::Do(Step::Click(how, To::Row(n))));
+        }
+        break;
+    }
+    None
+}
+
+// ---------- writing: leaves out blanks such as [Your Name] ----------
+
+/// Text comes in small pieces. A blank like "[Your Name]" is dropped; "[ ]" and "[x]" stay.
+#[derive(Default)]
+pub struct Blanks {
+    held: String,
+    begun: bool,
+}
+impl Blanks {
+    pub fn piece(&mut self, t: &str) -> String {
+        let mut out = String::new();
+        for c in t.chars() {
+            if !self.begun && c.is_whitespace() {
+                continue;
+            }
+            self.begun = true;
+            if self.held.is_empty() {
+                if c == '[' { self.held.push(c) } else { out.push(c) }
+                continue;
+            }
+            self.held.push(c);
+            if c == ']' {
+                let held = std::mem::take(&mut self.held);
+                let inside = &held[1..held.len() - 1];
+                if !(inside.chars().filter(|c| c.is_alphabetic()).count() > 2 && inside.chars().all(|c| c.is_alphanumeric() || " '/-_".contains(c))) {
+                    out += &held;
+                }
+            } else if c == '\n' || self.held.chars().count() > 40 {
+                out += &std::mem::take(&mut self.held);
+            }
+        }
+        out
+    }
+    pub fn rest(&mut self) -> String {
+        std::mem::take(&mut self.held)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: u64, role: &'static str, name: &str, value: &str) -> Item {
+        Item { id, role, name: name.into(), value: value.into() }
+    }
+    fn screen() -> Screen {
+        Screen {
+            app: "Notes".into(),
+            items: vec![item(1, "button", "New Note", ""), item(2, "slider", "Volume", "49"), item(3, "checkbox", "Subtitles", "off"), item(4, "link", "More", ""), item(5, "link", "More", ""), item(6, "button", "  ", ""), item(7, "text", "Hello", "unused")],
+            menus: vec!["File > New Note".into(), "Format > Bold".into()],
+            apps: vec!["Notes".into(), "Spotify".into()],
+            all_apps: vec!["Notes".into(), "Spotify".into(), "Calendar".into()],
+            size: (1440.0, 900.0),
+            scale: 2.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn list_is_written_as_in_training() {
+        let l = make_list(&screen());
+        assert_eq!(l.text, "001 menu File > New Note\n002 menu Format > Bold\n003 button New Note\n004 slider Volume 49\n005 checkbox Subtitles off\n006 link More\n007 text Hello\n008 app Notes\n009 app Spotify");
+        assert_eq!(l.rows[5].same, 1);
+        let s = Screen { sheet: Some("sheet Budget | selected F2".into()), ..screen() };
+        assert!(make_list(&s).text.starts_with("sheet Budget | selected F2\n001 menu"));
+        assert!(list_prompt("001 button <b>").ends_with("On screen:\n001 button (b>\n\nThe person said:"));
+        assert_eq!(tidy("  Save\u{2026}  now "), "Save... now");
+    }
+    #[test]
+    fn answers() {
+        use Step::*;
+        let a = parse("click 003\nclick 250 999\nshow 012\ndrag 001 002\ndrag 100 100 200 200\nscroll down\nscroll up 99\nscroll top\ntype Hello there\nkey ctrl+C\nkey down 5\nset 005 on\ncell b5\ncell 1:1\nwindow left\nnext open the file\nwrite\nwait\nclick 12\ncell hello5x\ndance");
+        assert_eq!(a[0], Click(How::Click, To::Row(3)));
+        assert_eq!(a[1], Click(How::Click, To::Point(0.2505, 0.9995)));
+        assert_eq!(a[2], Click(How::Show, To::Row(12)));
+        assert_eq!(a[3], Drag(To::Row(1), To::Row(2)));
+        assert!(matches!(a[4], Drag(To::Point(..), To::Point(..))));
+        assert_eq!(a[5..8], [Scroll("down".into(), 5), Scroll("up".into(), 60), Scroll("top".into(), 0)]);
+        assert_eq!(a[8], Type("Hello there".into()));
+        assert_eq!(a[9..11], [Key("ctrl+c".into(), 1), Key("down".into(), 5)]);
+        assert_eq!(a[11], Set(5, "on".into()));
+        assert_eq!(a[12..14], [Cell("B5".into()), Cell("1:1".into())]);
+        assert_eq!(a[14..18], [Window("left".into()), Next("open the file".into()), Write, Wait]);
+        assert!(a[18..].iter().all(|s| matches!(s, Unknown(_))));
+    }
+    #[test]
+    fn picture_sizes() {
+        for (w, h) in [(2880.0, 1800.0), (1920.0, 1080.0), (1080.0, 2400.0), (3440.0, 1440.0), (800.0, 600.0)] {
+            let (a, b) = fit(w, h, LOOK, 1.0);
+            assert!(a % 32 == 0 && b % 32 == 0 && a * b <= LOOK * 1024 && a * b >= 64 * 1024, "{w}x{h} -> {a}x{b}");
+        }
+        assert_eq!(fit(320.0, 320.0, CLOSE, CLOSE_GROW), (448, 448));
+    }
+    #[test]
+    fn keys() {
+        assert_eq!(shortcut("copy", Platform::Mac), "cmd+c");
+        assert_eq!(shortcut("copy", Platform::Windows), "ctrl+c");
+        assert_eq!(shortcut("ctrl+return", Platform::Linux), "ctrl+enter");
+        assert_eq!(shortcut("cmd+k", Platform::Windows), "ctrl+k");
+        assert_eq!(shortcut("ctrl+c", Platform::Mac), "ctrl+c");
+        assert_eq!(cell_keys("Microsoft Excel", Platform::Mac), "ctrl+g");
+    }
+    #[test]
+    fn asks_first() {
+        for s in ["Delete", "Send message", "Don\u{2019}t Save", "Place your order", "Sign Out", "Empty Trash"] {
+            assert!(risky(s), "{s}");
+        }
+        for s in ["Format", "Post office", "Sender", "Save", "Deleted items", "Paypal"] {
+            assert!(!risky(s), "{s}");
+        }
+        assert!(yes("Yes, please") && yes("ok") && !yes("yesterday") && no("No!") && !no("nothing"));
+    }
+    #[test]
+    fn reflexes() {
+        let l = make_list(&screen());
+        let r = |s: &str| reflex(s, &l.rows, &screen().all_apps);
+        assert_eq!(r("Hey, open Spotify"), Some(Reflex::Open("Spotify".into())));
+        assert_eq!(r("open the calendar app"), Some(Reflex::Open("Calendar".into())));
+        assert_eq!(r("scroll down please"), Some(Reflex::Do(Step::Scroll("down".into(), 5))));
+        assert_eq!(r("turn the subtitles on"), None);
+        assert_eq!(r("click on the subtitles"), Some(Reflex::Do(Step::Click(How::Click, To::Row(5)))));
+        assert_eq!(r("click bold"), Some(Reflex::Do(Step::Click(How::Click, To::Row(2)))));
+        assert_eq!(r("click new note"), None, "the menu and the button have the same name: the model decides");
+        assert_eq!(r("click more"), None, "two links have this name");
+        assert_eq!(r("open spotify and play kind of blue"), None);
+    }
+    #[test]
+    fn blanks_are_left_out() {
+        let mut b = Blanks::default();
+        let mut s = String::new();
+        for p in [" \nHi Sam", ",\n\nThanks,\n[Yo", "ur Na", "me]", "\n[ ] milk\n[x] eggs [note"] {
+            s += &b.piece(p);
+        }
+        s += &b.rest();
+        assert_eq!(s, "Hi Sam,\n\nThanks,\n\n[ ] milk\n[x] eggs [note");
+    }
+}

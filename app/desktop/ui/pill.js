@@ -1,0 +1,53 @@
+"use strict";
+// The pill only shows things and passes on what the person types. All thinking happens in Rust.
+const $ = (id) => document.getElementById(id), T = window.__TAURI__;
+const call = (name, args) => (T ? T.core.invoke(name, args).catch((e) => show({ state: "sorry", text: String(e) })) : console.log(name, args));
+const bars = [...document.querySelectorAll(".g-live i")], SHAPE = [0.45, 0.8, 1, 0.7, 0.4];
+const BUSY = ["think", "look", "write"], LIVE = ["listen", "hear"], NAMES = { talk: "Talk", send: "Send", stop: "Stop", live: "Stop listening" };
+let state = "idle", back = 0;
+
+/** What the round button does now */
+function button() {
+  const go = BUSY.includes(state) ? "stop" : !$("text").hidden && $("text").value.trim() ? "send" : LIVE.includes(state) ? "live" : "talk";
+  $("pill").dataset.go = go; $("go").setAttribute("aria-label", NAMES[go]); return go;
+}
+/** s: {state, text, guess, seconds}. States: idle, listen, hear, think, look, write, done, sorry, ask */
+function show(s) {
+  clearTimeout(back); state = s.state; $("pill").dataset.state = state; $("pill").classList.toggle("busy", BUSY.includes(state));
+  const words = s.text || "", typing = state === "idle" || (state === "listen" && !words);
+  $("text").hidden = !typing; $("said").hidden = typing;
+  $("said").replaceChildren(...[[state === "ask" ? `${words}?` : words, ""], [s.guess ? " " + s.guess : "", "guess"]].filter(([t]) => t).map(([t, c]) => Object.assign(document.createElement("span"), { textContent: t.replace(/\s*\n\s*/g, "  "), className: c })));
+  $("time").hidden = !(state === "done" && s.seconds !== undefined); $("time").textContent = s.seconds === undefined ? "" : `${s.seconds < 0.095 ? s.seconds.toFixed(2) : s.seconds.toFixed(1)} s`;
+  $("choice").hidden = state !== "ask"; $("go").hidden = state === "ask";
+  $("said").classList.toggle("long", [...$("said").children].reduce((n, x) => n + x.offsetWidth, 0) > $("line").clientWidth);
+  $("text").placeholder = state === "listen" ? "Listening. Say or type what to do" : "Type or say what to do";
+  if (state === "ask") $("no").focus(); else if (typing) $("text").focus();
+  if (state === "done" || state === "sorry") back = setTimeout(() => call("rest"), state === "done" ? 1800 : 4000);
+  button();
+}
+function level(v) { bars.forEach((b, i) => b.style.setProperty("--h", Math.max(0.2, Math.min(1, v * SHAPE[i] * (0.8 + Math.random() * 0.4))).toFixed(2))); }
+function send() { const t = $("text").value.trim(); if (!t) return; $("text").value = ""; show({ state: "think", text: t }); call("submit", { text: t }); }
+
+$("text").addEventListener("input", () => { if (state === "listen") { state = "idle"; $("pill").dataset.state = "idle"; call("talk", { on: false }); } button(); });
+$("text").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) send(); });
+addEventListener("keydown", (e) => {
+  if (e.key === "," && (e.metaKey || e.ctrlKey)) { e.preventDefault(); return call("settings_window"); }
+  if (e.key === "Escape") { e.preventDefault(); if (state === "ask") call("reply", { yes: false }); else if (BUSY.includes(state)) call("stop"); else call("hide"); }
+  // typing while a result is still shown starts the next request
+  else if (["done", "sorry", "hear"].includes(state) && e.key.length === 1 && !e.metaKey && !e.ctrlKey) { call("talk", { on: false }); show({ state: "idle" }); }
+});
+$("go").onclick = () => { const go = button(); if (go === "send") send(); else if (go === "stop") call("stop"); else { call("talk", { on: go === "talk" }); if (go === "live") show({ state: "idle" }); } };
+$("mark").onclick = () => call("settings_window");
+$("yes").onclick = () => call("reply", { yes: true });
+$("no").onclick = () => call("reply", { yes: false });
+
+if (T) {
+  T.event.listen("pill", (e) => show(e.payload)); T.event.listen("level", (e) => level(e.payload));
+  call("ready").then((own) => own && Glass.use({ radius: 26, margin: 18 }));
+  T.event.listen("behind", (e) => { const i = new Image(); i.onload = () => Glass.behind(i); i.src = e.payload; });
+} else {                                             // opened in a browser: pill.html#listen shows that state
+  const demo = { listen: {}, hear: { text: "hey open", guess: "spotify and" }, think: { text: "hey open spotify and play kind of blue" }, look: { text: "Looking" }, write: { text: "Milk\nEggs\nBread\nTwo lemons\nRice and a bag of oranges\nOlive oil" }, done: { text: "Opened Spotify", seconds: 0.21 }, sorry: { text: "I can't find that on the screen" }, ask: { text: "Delete" }, type: {} };
+  if (parent !== window && parent.behind && Glass.use({ radius: 26, margin: 18 })) parent.behind(frameElement, Glass.behind);
+  const at = () => { const s = location.hash.slice(1) || "idle"; if (s === "type") $("text").value = "make me a grocery list"; show({ ...demo[s], state: s === "type" ? "idle" : s }); level(LIVE.includes(s) ? 0.9 : 0); };
+  addEventListener("hashchange", at); at();
+}

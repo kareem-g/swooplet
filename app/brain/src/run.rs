@@ -1,0 +1,664 @@
+//! Turns what the person said into actions.
+use crate::ink::{Drawing, Ink, Shape, Target, ink};
+use crate::mind::{Ask, Mind};
+use crate::net::Stopper;
+use crate::words::*;
+use std::time::Instant;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Spot {
+    Row(Row),
+    /// a place on the screen, in points from the top left
+    At(f64, f64),
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum Act {
+    Open(String),
+    Menu(String),
+    Click(How, Spot),
+    Drag(Spot, Spot),
+    Scroll(String, u32),
+    /// the text; true when a new line must not send the message (shift+enter)
+    Type(String, bool),
+    Key(String, u32),
+    Set(Row, String),
+    Window(String),
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mark {
+    pub spot: Spot,
+    pub label: String,
+    pub shape: Shape,
+    pub color: &'static str,
+}
+/// The native part: sees and controls the computer.
+pub trait Host {
+    fn platform(&self) -> Platform;
+    fn screen(&self) -> Option<Screen>;
+    /// A picture (JPEG or PNG in base64) of the whole screen or of a part (x, y, width, height), made `w` x `h`.
+    fn shot(&self, part: Option<[f64; 4]>, w: u32, h: u32) -> Result<String, String>;
+    fn act(&self, a: &Act) -> Result<(), String>;
+    /// Draws on top of the screen; an empty list clears it.
+    fn draw(&self, marks: &[Mark]);
+    /// Lets the person draw with the mouse.
+    fn pen(&self);
+    fn mouse(&self) -> (f64, f64);
+    /// Waits until the screen stops changing, for a moment at most.
+    fn settle(&self);
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Think,
+    Look,
+    Write,
+    Sorry,
+}
+/// The popup: shows what is going on.
+pub trait Tell {
+    fn status(&self, kind: Kind, text: &str);
+    /// Asks "really?" and waits for the answer.
+    fn confirm(&self, what: &str) -> bool;
+    fn answer(&self, text: &str, finished: bool);
+    fn done(&self, did: &[String], seconds: f64);
+}
+#[derive(Clone, Debug)]
+pub enum Said {
+    Text(String),
+    /// the sound (WAV in base64) and the words as far as they are known
+    Sound { wav: String, words: String },
+}
+impl Said {
+    fn words(&self) -> &str {
+        self.ask().words
+    }
+    pub fn ask(&self) -> Ask<'_> {
+        match self {
+            Said::Text(t) => Ask { words: t, sound: None },
+            Said::Sound { wav, words } => Ask { words, sound: Some(wav) },
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Outcome {
+    Done,
+    /// the sentence is not finished yet
+    Wait,
+    Stopped,
+    Failed,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    /// ask before deleting, sending, buying or publishing
+    pub careful: bool,
+    /// only show what would happen
+    pub practice: bool,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Options { careful: true, practice: false }
+    }
+}
+
+pub struct Brain<H: Host, T: Tell> {
+    pub host: H,
+    pub tell: T,
+    pub mind: Option<Mind>,
+    pub options: Options,
+    pub stopper: Stopper,
+    screen: Screen,
+    list: List,
+    /// the list the model has already read
+    read: String,
+    did: Vec<String>,
+    /// what is drawn on the screen; it stays until the person says to clear it
+    drawn: Vec<Mark>,
+    /// a ring points at something until the next request
+    pointing: bool,
+    /// the person drew with the pen
+    penned: bool,
+    /// why there is no model yet
+    pub missing: String,
+}
+struct Stop(String);
+impl From<String> for Stop {
+    fn from(s: String) -> Self {
+        Stop(s)
+    }
+}
+type Go = Result<bool, Stop>;
+
+impl<H: Host, T: Tell> Brain<H, T> {
+    pub fn new(host: H, tell: T, mind: Option<Mind>) -> Self {
+        Brain { host, tell, mind, options: Options::default(), stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), did: vec![], drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into() }
+    }
+    fn see_screen(&mut self) {
+        if let Some(s) = self.host.screen() {
+            self.list = make_list(&s);
+            self.screen = s;
+        }
+    }
+    /// Looks at the screen and lets the model read it, so that the next answer comes quickly. Call it whenever nothing else is going on.
+    pub fn look(&mut self) {
+        self.see_screen();
+        if let Some(m) = &self.mind {
+            if !self.list.text.is_empty() && self.list.text != self.read && m.read(&self.list.text, &self.stopper).is_ok() {
+                self.read = self.list.text.clone();
+            }
+        }
+    }
+    pub fn list(&self) -> &List {
+        &self.list
+    }
+    fn mind(&self) -> Result<&Mind, String> {
+        self.mind.as_ref().ok_or_else(|| self.missing.clone())
+    }
+    pub fn run(&mut self, said: &Said) -> Outcome {
+        let job = self.stopper.begin();
+        let t = Instant::now();
+        self.did.clear();
+        if std::mem::take(&mut self.pointing) {
+            self.host.draw(&self.drawn);
+        }
+        let r = self.one(said, 0, job);
+        self.stopper.end();
+        match r {
+            _ if !self.stopper.alive(job) => Outcome::Stopped,
+            Ok(false) if self.did.is_empty() => Outcome::Wait,
+            Ok(_) => {
+                self.tell.done(&self.did, t.elapsed().as_secs_f64());
+                Outcome::Done
+            }
+            Err(Stop(why)) => {
+                self.tell.status(Kind::Sorry, &why);
+                Outcome::Failed
+            }
+        }
+    }
+    /// One request. False with nothing done: the sentence is not finished yet.
+    fn one(&mut self, said: &Said, deep: u32, job: u64) -> Go {
+        self.see_screen();
+        match ink(said.words()) {
+            Some(i) if i != Ink::Clear || !self.drawn.is_empty() || self.penned => return self.ink(i, deep, job),
+            _ => {}
+        }
+        let steps = match reflex(said.words(), &self.list.rows, &self.screen.all_apps) {
+            Some(Reflex::Open(app)) => {
+                if deep == 0 && !self.stopper.acting(job) {
+                    return Ok(false);
+                }
+                self.act(Act::Open(app))?;
+                return Ok(true);
+            }
+            Some(Reflex::Do(s)) => vec![s],
+            None => {
+                self.tell.status(Kind::Think, said.words());
+                let a = self.mind()?.act(&self.list.text, &said.ask(), &self.stopper)?;
+                self.read = self.list.text.clone();
+                parse(&a)
+            }
+        };
+        if !self.stopper.alive(job) || steps.is_empty() || steps[0] == Step::Wait || (deep == 0 && !self.stopper.acting(job)) {
+            return Ok(false);
+        }
+        for s in &steps {
+            if !self.stopper.alive(job) || !self.step(s, said, deep, job)? {
+                break;
+            }
+        }
+        Ok(true)
+    }
+    fn act(&mut self, a: Act) -> Result<(), String> {
+        self.did.push(in_words(&a));
+        if !self.options.practice {
+            return self.host.act(&a);
+        }
+        if let Act::Click(_, spot) | Act::Drag(spot, _) = &a {
+            self.point(spot.clone(), "practice");
+        }
+        Ok(())
+    }
+    fn sure(&mut self, what: &str) -> bool {
+        if !self.options.careful || self.options.practice || !risky(what) || self.tell.confirm(what) {
+            return true;
+        }
+        self.did.push("Left it alone".into());
+        false
+    }
+    fn row(&self, n: usize) -> Result<Row, Stop> {
+        n.checked_sub(1).and_then(|i| self.list.rows.get(i)).cloned().ok_or_else(|| Stop("I lost sight of that. Say it again?".into()))
+    }
+    /// One line of the answer. False: stop here.
+    fn step(&mut self, s: &Step, said: &Said, deep: u32, job: u64) -> Go {
+        match s {
+            Step::Click(how, To::Row(n)) => {
+                let r = self.row(*n)?;
+                if *how == How::Show {
+                    self.did.push(format!("Here is {}", r.name));
+                    let name = r.name.clone();
+                    self.point(Spot::Row(r), &name);
+                    return Ok(true);
+                }
+                if r.role == "app" {
+                    self.act(Act::Open(r.name))?;
+                    return Ok(true);
+                }
+                if r.same > 0 {
+                    return self.see(said, deep, job); // several things have this name: look at the picture
+                }
+                let last = if r.role == "menu" { r.name.rsplit(" > ").next().unwrap_or("") } else { &r.name };
+                if !self.sure(last) {
+                    return Ok(false);
+                }
+                self.act(if r.role == "menu" { Act::Menu(r.name) } else { Act::Click(*how, Spot::Row(r)) })?;
+            }
+            Step::Drag(To::Row(a), To::Row(b)) => {
+                let (a, b) = (self.row(*a)?, self.row(*b)?);
+                self.act(Act::Drag(Spot::Row(a), Spot::Row(b)))?;
+            }
+            Step::Click(_, To::Point(..)) | Step::Drag(..) | Step::Look => return self.see(said, deep, job),
+            Step::Scroll(way, by) => self.act(Act::Scroll(way.clone(), *by))?,
+            Step::Type(t) => self.act(Act::Type(t.clone(), false))?,
+            Step::Key(k, n) => {
+                let k = shortcut(k, self.host.platform());
+                if (k.ends_with("enter") || k.ends_with("delete") || k.ends_with("backspace")) && !self.sure(said.words()) {
+                    return Ok(false);
+                }
+                self.act(Act::Key(k, *n))?;
+            }
+            Step::Set(n, v) => {
+                let r = self.row(*n)?;
+                if !self.sure(&r.name) {
+                    return Ok(false);
+                }
+                let last = v.to_lowercase();
+                let v = match (r.role, last.rsplit(' ').next().unwrap_or("")) {
+                    ("checkbox", "on" | "yes" | "true") => "on".to_string(),
+                    ("checkbox", "off" | "no" | "false") => "off".to_string(),
+                    _ => v.clone(),
+                };
+                self.act(Act::Set(r, v))?;
+            }
+            Step::Window(w) => self.act(Act::Window(w.clone()))?,
+            Step::Cell(c) => {
+                let keys = cell_keys(&self.screen.app, self.host.platform());
+                for a in [Act::Key(keys.into(), 1), Act::Type(c.clone(), false), Act::Key("enter".into(), 1)] {
+                    if self.options.practice {
+                        break;
+                    }
+                    self.host.act(&a)?;
+                }
+                self.did.push(format!("Went to {c}"));
+            }
+            Step::Next(words) => {
+                if deep > 3 {
+                    return Ok(false);
+                }
+                self.host.settle();
+                if !self.stopper.alive(job) {
+                    return Ok(false);
+                }
+                return self.one(&Said::Text(words.clone()), deep + 1, job);
+            }
+            Step::Write => return self.compose(said, job),
+            Step::Tell => return self.explain(said, job),
+            Step::Wait => return Ok(false),
+            Step::Unknown(_) => {
+                self.did.push("I didn't get all of that".into());
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    /// It is not on the list: look at a picture of the screen, then at a close-up around the first answer.
+    fn see(&mut self, said: &Said, deep: u32, job: u64) -> Go {
+        self.tell.status(Kind::Look, "Looking");
+        self.read.clear();
+        let (sw, sh) = self.screen.size;
+        let steps = self.look_for(&said.ask())?;
+        let Some(first) = steps.first().cloned() else { return Err(Stop("I can't find that on the screen".into())) };
+        let (how, x, y) = match first {
+            Step::Click(how, To::Point(x, y)) => (how, x * sw, y * sh),
+            Step::Drag(To::Point(a, b), To::Point(c, d)) => {
+                self.act(Act::Drag(Spot::At(a * sw, b * sh), Spot::At(c * sw, d * sh)))?;
+                return Ok(true);
+            }
+            Step::Look | Step::Wait | Step::Click(..) | Step::Drag(..) | Step::Set(..) | Step::Next(_) | Step::Unknown(_) => return Err(Stop("I can't find that on the screen".into())),
+            other => return self.step(&other, said, deep, job),
+        };
+        if !self.stopper.alive(job) {
+            return Ok(false);
+        }
+        let (x, y) = self.closer(&said.ask(), x, y)?;
+        if !self.stopper.alive(job) {
+            return Ok(false);
+        }
+        if how == How::Show {
+            self.did.push("Here".into());
+            self.point(Spot::At(x, y), "");
+            return Ok(true);
+        }
+        if !self.sure(said.words()) {
+            return Ok(false);
+        }
+        self.act(Act::Click(how, Spot::At(x, y)))?;
+        for s in &steps[1..] {
+            if matches!(s, Step::Type(_) | Step::Key(..) | Step::Scroll(..)) && self.stopper.alive(job) {
+                self.step(s, said, deep, job)?;
+            }
+        }
+        Ok(true)
+    }
+    /// A ring and an arrow that go away with the next request; drawings stay.
+    fn point(&mut self, spot: Spot, label: &str) {
+        let mut all = self.drawn.clone();
+        all.push(Mark { spot, label: label.into(), shape: Shape::Point, color: "blue" });
+        self.host.draw(&all);
+        self.pointing = true;
+    }
+    /// Takes all drawings off the screen.
+    pub fn clear(&mut self) {
+        self.drawn.clear();
+        (self.pointing, self.penned) = (false, false);
+        self.host.draw(&[]);
+    }
+    /// Draws what the person asked for.
+    fn ink(&mut self, i: Ink, deep: u32, job: u64) -> Go {
+        if matches!(i, Ink::Clear | Ink::Pen) && deep == 0 && !self.stopper.acting(job) {
+            return Ok(false);
+        }
+        let d = match i {
+            Ink::Clear => {
+                self.clear();
+                self.did.push("Cleared the drawings".into());
+                return Ok(true);
+            }
+            Ink::Pen => {
+                self.host.pen();
+                self.penned = true;
+                self.did.push("Draw with the mouse. Escape ends it".into());
+                return Ok(true);
+            }
+            Ink::Draw(d) => d,
+        };
+        let spot = match &d.target {
+            Target::Place(x, y) => Spot::At(x * self.screen.size.0, y * self.screen.size.1),
+            Target::Mouse => {
+                let (x, y) = self.host.mouse();
+                Spot::At(x, y)
+            }
+            Target::Thing(t) => self.find(t)?,
+        };
+        if !self.stopper.alive(job) || (deep == 0 && !self.stopper.acting(job)) {
+            return Ok(false);
+        }
+        let Drawing { shape, text, color, .. } = d;
+        self.did.push(if shape == Shape::Text { format!("Wrote \u{201c}{text}\u{201d} on the screen") } else { format!("Drew {}", match shape { Shape::Arrow => "an arrow", Shape::Circle => "a circle", Shape::Box => "a box", Shape::Underline => "a line", Shape::Star => "a star", Shape::Check => "a check mark", _ => "a cross" }) });
+        self.drawn.push(Mark { spot, label: text, shape, color });
+        self.host.draw(&self.drawn);
+        Ok(true)
+    }
+    /// Where something is: by its name, then by asking the model, then by looking at the picture.
+    fn find(&mut self, what: &str) -> Result<Spot, Stop> {
+        if let Some(n) = named(what, &self.list.rows).filter(|n| self.list.rows[n - 1].id != 0) {
+            return Ok(Spot::Row(self.row(n)?));
+        }
+        let words = format!("show me the {what}");
+        let ask = Ask { words: &words, sound: None };
+        self.tell.status(Kind::Look, "Looking");
+        let a = self.mind()?.act(&self.list.text, &ask, &self.stopper)?;
+        if let Some(Step::Click(_, To::Row(n))) = parse(&a).first() {
+            let r = self.row(*n)?;
+            if r.id != 0 && r.same == 0 {
+                return Ok(Spot::Row(r));
+            }
+        }
+        self.read.clear();
+        match self.look_for(&ask)?.first() {
+            Some(Step::Click(_, To::Point(x, y))) => {
+                let (x, y) = self.closer(&ask, x * self.screen.size.0, y * self.screen.size.1)?;
+                Ok(Spot::At(x, y))
+            }
+            _ => Err(Stop(format!("I can't find the {what}"))),
+        }
+    }
+    /// The answer for a picture of the whole screen.
+    fn look_for(&self, a: &Ask) -> Result<Vec<Step>, String> {
+        let ((w, h), k) = (self.screen.size, self.screen.scale.max(1.0));
+        self.ask_picture(a, None, fit(w * k, h * k, LOOK, 1.0))
+    }
+    /// Looks again at a close-up around a point. Gives the better point.
+    fn closer(&self, a: &Ask, x: f64, y: f64) -> Result<(f64, f64), String> {
+        let ((sw, sh), k) = (self.screen.size, self.screen.scale.max(1.0));
+        let (cw, ch) = (sw * CLOSE_PART, sh * CLOSE_PART);
+        let (left, top) = ((x - cw / 2.0).clamp(0.0, sw - cw), (y - ch / 2.0).clamp(0.0, sh - ch));
+        let a = self.ask_picture(a, Some([left, top, cw, ch]), fit(cw * k, ch * k, CLOSE, CLOSE_GROW))?;
+        Ok(match a.first() {
+            Some(Step::Click(_, To::Point(a, b))) => (left + a * cw, top + b * ch),
+            _ => (x, y),
+        })
+    }
+    fn ask_picture(&self, a: &Ask, part: Option<[f64; 4]>, (w, h): (u32, u32)) -> Result<Vec<Step>, String> {
+        Ok(parse(&self.mind()?.picture(self.host.shot(part, w, h)?, a, &self.stopper)?))
+    }
+    /// Writes a list or an email straight into the open app, as the words come.
+    fn compose(&mut self, said: &Said, job: u64) -> Go {
+        self.tell.status(Kind::Write, "");
+        self.read.clear();
+        let (soft, practice) = (enter_sends(&self.screen.app), self.options.practice);
+        let (mut blanks, mut all, mut wrong) = (Blanks::default(), String::new(), None);
+        let (host, tell, stopper) = (&self.host, &self.tell, &self.stopper);
+        let mut put = |t: String| -> bool {
+            if t.is_empty() {
+                return true;
+            }
+            if !stopper.alive(job) {
+                return false;
+            }
+            all += &t;
+            tell.status(Kind::Write, &all);
+            if !practice {
+                wrong = host.act(&Act::Type(t, soft)).err();
+            }
+            wrong.is_none()
+        };
+        self.mind()?.write(&said.ask(), stopper, |t| put(blanks.piece(t)))?;
+        put(blanks.rest());
+        if let Some(w) = wrong {
+            return Err(Stop(w));
+        }
+        self.did.push("Written".into());
+        Ok(true)
+    }
+    /// Answers a question about what is on the screen.
+    fn explain(&mut self, said: &Said, job: u64) -> Go {
+        self.tell.status(Kind::Look, "Reading the screen");
+        self.read.clear();
+        let ((sw, sh), k) = (self.screen.size, self.screen.scale.max(1.0));
+        let (w, h) = fit(sw * k, sh * k, LOOK, 1.0);
+        let picture = self.host.shot(None, w, h)?;
+        let mut all = String::new();
+        self.mind()?.tell(picture, &said.ask(), &self.stopper, |t| {
+            all += t;
+            self.tell.answer(all.trim(), false);
+            self.stopper.alive(job)
+        })?;
+        self.tell.answer(all.trim(), true);
+        self.did.push("Answered".into());
+        Ok(true)
+    }
+}
+
+/// What was done, in a few words.
+pub fn in_words(a: &Act) -> String {
+    let of = |s: &Spot| if let Spot::Row(r) = s { format!(" {}", r.name) } else { String::new() };
+    match a {
+        Act::Open(app) => format!("Opened {app}"),
+        Act::Menu(m) => m.rsplit(" > ").next().unwrap_or(m).trim_end_matches('.').to_string(),
+        Act::Click(How::Double, s) => format!("Double-clicked{}", of(s)),
+        Act::Click(How::Right, s) => format!("Right-clicked{}", of(s)),
+        Act::Click(_, s) => format!("Clicked{}", of(s)),
+        Act::Drag(a, b) => match (a, b) {
+            (Spot::Row(a), Spot::Row(b)) => format!("Moved {} to {}", a.name, b.name),
+            _ => "Moved it".into(),
+        },
+        Act::Scroll(w, 0) => format!("Scrolled to the {w}"),
+        Act::Scroll(w, _) => format!("Scrolled {w}"),
+        Act::Type(t, _) if t.chars().count() > 28 => format!("Typed \u{201c}{}\u{2026}\u{201d}", t.chars().take(27).collect::<String>()),
+        Act::Type(t, _) => format!("Typed \u{201c}{t}\u{201d}"),
+        Act::Key(k, 1) => format!("Pressed {k}"),
+        Act::Key(k, n) => format!("Pressed {k} \u{d7} {n}"),
+        Act::Set(r, v) => format!("{}: {v}", r.name),
+        Act::Window(w) => match w.as_str() {
+            "left" => "Window on the left",
+            "right" => "Window on the right",
+            "full" => "Window made full size",
+            "minimize" => "Window hidden",
+            "close" => "Window closed",
+            _ => "Switched window",
+        }
+        .into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::tests::pretend;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Pretend {
+        did: RefCell<Vec<Act>>,
+        marks: RefCell<Vec<Mark>>,
+        shots: RefCell<Vec<Option<[f64; 4]>>>,
+        yes: bool,
+        asked: RefCell<Vec<String>>,
+        told: RefCell<String>,
+    }
+    impl Host for std::rc::Rc<Pretend> {
+        fn platform(&self) -> Platform {
+            Platform::Mac
+        }
+        fn screen(&self) -> Option<Screen> {
+            let i = |id, role, name: &str, value: &str| Item { id, role, name: name.into(), value: value.into() };
+            Some(Screen {
+                app: "Slack".into(),
+                items: vec![i(1, "button", "Save", ""), i(2, "button", "Delete", ""), i(3, "checkbox", "Dark mode", "off"), i(4, "link", "More", ""), i(5, "link", "More", "")],
+                menus: vec!["Format > Bold".into()],
+                all_apps: vec!["Notes".into()],
+                apps: vec!["Notes".into()],
+                size: (1000.0, 800.0),
+                scale: 2.0,
+                ..Default::default()
+            })
+        }
+        fn shot(&self, part: Option<[f64; 4]>, _: u32, _: u32) -> Result<String, String> {
+            self.shots.borrow_mut().push(part);
+            Ok("cGlj".into())
+        }
+        fn act(&self, a: &Act) -> Result<(), String> {
+            self.did.borrow_mut().push(a.clone());
+            Ok(())
+        }
+        fn draw(&self, m: &[Mark]) {
+            *self.marks.borrow_mut() = m.to_vec();
+        }
+        fn settle(&self) {}
+        fn pen(&self) {}
+        fn mouse(&self) -> (f64, f64) {
+            (5.0, 6.0)
+        }
+    }
+    impl Tell for std::rc::Rc<Pretend> {
+        fn status(&self, _: Kind, t: &str) {
+            *self.told.borrow_mut() = t.into();
+        }
+        fn confirm(&self, what: &str) -> bool {
+            self.asked.borrow_mut().push(what.into());
+            self.yes
+        }
+        fn answer(&self, t: &str, _: bool) {
+            *self.told.borrow_mut() = t.into();
+        }
+        fn done(&self, _: &[String], _: f64) {}
+    }
+    fn go(said: &str, answers: Vec<&'static str>, yes: bool) -> (Outcome, std::rc::Rc<Pretend>, Vec<serde_json::Value>) {
+        let (m, seen) = pretend(answers);
+        let p = std::rc::Rc::new(Pretend { yes, ..Default::default() });
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        let o = b.run(&Said::Text(said.into()));
+        let s = seen.lock().unwrap().clone();
+        (o, p, s)
+    }
+    fn key(k: &str) -> Act {
+        Act::Key(k.into(), 1)
+    }
+
+    #[test]
+    fn without_the_model() {
+        let (o, p, seen) = go("open notes", vec![], false);
+        assert_eq!((o, p.did.borrow()[0].clone(), seen.len()), (Outcome::Done, Act::Open("Notes".into()), 0));
+    }
+    #[test]
+    fn several_actions() {
+        let (o, p, seen) = go("make it dark, save and copy", vec!["set 004 turn on\nclick 002\nkey copy\nclick 001"], false);
+        assert_eq!(o, Outcome::Done);
+        let d = p.did.borrow();
+        assert!(matches!(&d[0], Act::Set(r, v) if r.id == 3 && v == "on"));
+        assert!(matches!(&d[1], Act::Click(How::Click, Spot::Row(r)) if r.id == 1));
+        assert_eq!(d[2..], [key("cmd+c"), Act::Menu("Format > Bold".into())]);
+        let prompt = seen[0]["prompt"].as_str().unwrap();
+        assert!(prompt.ends_with("004 checkbox Dark mode off\n005 link More\n006 app Notes\n\nThe person said: make it dark, save and copy<|im_end|>\n<|im_start|>assistant\n<think></think>"), "{prompt}");
+    }
+    #[test]
+    fn asks_before_deleting() {
+        let (_, p, _) = go("get rid of it", vec!["click 003"], false);
+        assert_eq!((p.did.borrow().len(), p.asked.borrow().clone()), (0, vec!["Delete".to_string()]));
+        let (_, p, _) = go("get rid of it", vec!["click 003"], true);
+        assert_eq!(p.did.borrow().len(), 1);
+        let (_, p, _) = go("send it", vec!["key enter"], false);
+        assert_eq!((p.did.borrow().len(), p.asked.borrow().len()), (0, 1));
+    }
+    #[test]
+    fn unfinished_sentence() {
+        assert_eq!(go("open the", vec!["wait"], false).0, Outcome::Wait);
+    }
+    #[test]
+    fn looks_twice() {
+        let (o, p, _) = go("click the blue bird", vec!["look", "click 899 899", "click 499 499"], false);
+        assert_eq!((o, p.shots.borrow().len()), (Outcome::Done, 2));
+        assert_eq!(p.shots.borrow()[1].unwrap().map(f64::round), [700.0, 560.0, 300.0, 240.0]);
+        assert!(matches!(p.did.borrow()[0], Act::Click(How::Click, Spot::At(x, y)) if (x - 849.85).abs() < 0.01 && (y - 679.88).abs() < 0.01), "{:?}", p.did.borrow());
+        let (_, p, _) = go("click on more at the bottom", vec!["click 005", "click 100 900", "click 500 500"], false);
+        assert_eq!(p.shots.borrow().len(), 2, "two links are called More");
+    }
+    #[test]
+    fn draws() {
+        let (o, p, seen) = go("make an arrow at the save button", vec![], false);
+        assert_eq!((o, seen.len(), p.marks.borrow().len()), (Outcome::Done, 0, 1), "a known name needs no model");
+        assert!(matches!(&p.marks.borrow()[0], Mark { shape: Shape::Arrow, spot: Spot::Row(r), .. } if r.id == 1));
+        let (_, p, seen) = go("draw a red circle around the blue bird", vec!["look", "show 500 500", "show 500 500"], false);
+        assert!(seen[0]["prompt"].as_str().unwrap().contains("The person said: show me the blue bird<"));
+        assert!(matches!(p.marks.borrow()[0], Mark { shape: Shape::Circle, color: "red", spot: Spot::At(x, y), .. } if (x - 500.5).abs() < 1.0 && (y - 400.4).abs() < 1.0), "{:?}", p.marks.borrow());
+        let (_, p, _) = go("write Hi there on the screen", vec![], false);
+        assert_eq!((p.marks.borrow()[0].label.as_str(), p.did.borrow().len()), ("Hi there", 0));
+        let (_, p, _) = go("remove the arrow", vec!["click 003"], true);
+        assert_eq!(p.did.borrow().len(), 1, "nothing is drawn, so it is about the app");
+    }
+    #[test]
+    fn then_the_next_thing() {
+        let (o, p, seen) = go("open notes and write hi", vec!["click 006\nnext write hi", "type hi"], false);
+        assert_eq!((o, p.did.borrow().clone()), (Outcome::Done, vec![Act::Open("Notes".into()), Act::Type("hi".into(), false)]));
+        assert!(seen[1]["prompt"].as_str().unwrap().contains("The person said: write hi<"));
+    }
+    #[test]
+    fn writes_and_answers() {
+        let (_, p, _) = go("grocery list with milk and eggs", vec!["write", "milk\neggs [Your Name]"], false);
+        let t: String = p.did.borrow().iter().map(|a| if let Act::Type(t, true) = a { t.clone() } else { panic!("{a:?}") }).collect();
+        assert_eq!(t, "milk\neggs ");
+        let (_, p, _) = go("what is this", vec!["tell", "A chat app."], false);
+        assert_eq!(*p.told.borrow(), "A chat app.");
+        let (_, p, _) = go("where is save", vec![], false);
+        assert_eq!(p.marks.borrow()[0].label, "Save");
+    }
+}

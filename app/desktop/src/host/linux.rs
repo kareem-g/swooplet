@@ -91,6 +91,9 @@ impl Native {
         let p = self.linux.picture(Some([r.x, r.y, r.w, r.h]), &self.own()).ok()?;
         Some(format!("data:image/jpeg;base64,{}", base64(&p.jpeg().ok()?)))
     }
+    pub fn cell(&self, keys: &str, cell: &str) -> Option<Result<(), String>> {
+        self.linux.cell(keys, cell)
+    }
     pub fn act(&self, a: &Act) -> Result<(), String> {
         // a click on a place that the popup covers has to reach what is under it
         if let (Act::Click(_, s), false) = (a, self.linux.wayland) {

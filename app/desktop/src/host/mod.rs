@@ -66,6 +66,10 @@ impl Host for Computer {
     fn act(&self, a: &Act) -> Result<(), String> {
         self.native.act(a)
     }
+    #[cfg(target_os = "linux")]
+    fn cell(&self, keys: &str, cell: &str) -> Option<Result<(), String>> {
+        self.native.cell(keys, cell)
+    }
     fn begin(&self) {
         self.native.begin(self.app.state::<crate::App>().set().background);
     }

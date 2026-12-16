@@ -71,6 +71,8 @@ pub struct Linux {
     window: RefCell<Option<u32>>,
     places: RefCell<Vec<(Node, Option<Rect>)>>,
     menus: RefCell<Option<Menus>>,
+    /// the box of the open spreadsheet that says which cell is selected
+    place: RefCell<Option<Node>>,
     all: Vec<apps::App>,
 }
 pub fn wayland() -> bool {
@@ -84,7 +86,7 @@ impl Linux {
         if !wayland {
             x::tidy_up();
         }
-        Linux { wayland, beside: RefCell::default(), field: RefCell::default(), given: Cell::new(false), ax: Ax::new(), x: if wayland { None } else { X::new().ok() }, portal: RefCell::default(), memory: folder.join("desktop-permission"), aside, front: RefCell::default(), window: RefCell::default(), places: RefCell::default(), menus: RefCell::default(), all: apps::installed() }
+        Linux { wayland, beside: RefCell::default(), field: RefCell::default(), given: Cell::new(false), ax: Ax::new(), x: if wayland { None } else { X::new().ok() }, portal: RefCell::default(), memory: folder.join("desktop-permission"), aside, front: RefCell::default(), window: RefCell::default(), places: RefCell::default(), menus: RefCell::default(), place: RefCell::default(), all: apps::installed() }
     }
     fn ahead(&self, ax: &Ax) -> Option<(Node, Node)> {
         ax.front(self.x.as_ref().and_then(|x| x.pid(x.front()?)))
@@ -221,8 +223,9 @@ impl Linux {
         if !s.apps.contains(&s.app) && s.all_apps.contains(&s.app) {
             s.apps.insert(0, s.app.clone());
         }
-        let ax::Read { found, bars, sheet } = ax.read(&window, self.start(&app), Duration::from_millis(900));
+        let ax::Read { found, bars, sheet, place } = ax.read(&window, self.start(&app), Duration::from_millis(900));
         s.sheet = sheet;
+        *self.place.borrow_mut() = place;
         let mut places = self.places.borrow_mut();
         for f in found {
             places.push((f.node, f.rect.map(|r| Rect { x: r.x - area.x, y: r.y - area.y, ..r })));
@@ -364,6 +367,54 @@ impl Linux {
             return Ok(());
         }
         Err(format!("{} does not open", app.name))
+    }
+    /// Goes to a cell of a spreadsheet and looks whether it got there, so that nothing is ever written into the wrong one.
+    /// None: the program has no box that can be read for this. Then its keys have to do.
+    pub fn cell(&self, keys: &str, cell: &str) -> Option<Result<(), String>> {
+        let ax = self.ax.as_ref().ok()?;
+        let place = self.place.borrow().clone()?;
+        let there = || ax.says(&place).0.eq_ignore_ascii_case(cell);
+        let within = |ms: u64, is: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !is() {
+                if t.elapsed() > Duration::from_millis(ms) {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            true
+        };
+        // right after it has started, the program does not listen yet
+        let ready = || ax.says(&place).1;
+        if !within(1200, &ready) {
+            if let Some((x, w)) = self.x.as_ref().zip(*self.window.borrow()).filter(|_| !self.is_beside()) {
+                x.activate(w);
+            }
+            if !within(5000, &ready) {
+                return Some(Err("The spreadsheet does not listen yet. Try again in a moment".into()));
+            }
+        }
+        if there() {
+            return Some(Ok(()));
+        }
+        let key = |k: &str| self.act(&Act::Key(k.into(), 1));
+        let go = || -> Result<bool, String> {
+            for wait in [120, 300, 600] {
+                key(keys)?;
+                std::thread::sleep(Duration::from_millis(wait));
+                self.act(&Act::Type(cell.into(), false))?;
+                if within(500, &there) {
+                    key("enter")?;
+                    std::thread::sleep(Duration::from_millis(120));
+                    return Ok(true);
+                }
+                // the letters went into a cell: take them back before they count
+                key("escape")?;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(false)
+        };
+        Some(go().and_then(|ok| if ok { Ok(()) } else { Err(format!("I could not get to {cell}, so I wrote nothing")) }))
     }
     pub fn act(&self, a: &Act) -> Result<(), String> {
         if !self.is_beside() {

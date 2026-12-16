@@ -88,9 +88,9 @@ struct Walk {
     places: u32,
     at: (f64, f64),
     bars: Mutex<Vec<Node>>,
-    /// an open spreadsheet, and the cell or range that is selected in it
+    /// an open spreadsheet, and the box that says which cell or range is selected in it
     sheet: Mutex<Option<Node>>,
-    selected: Mutex<String>,
+    place: Mutex<Option<(Node, String)>>,
 }
 /// Does this look like "B5" or "A1:C10"?
 fn is_place(s: &str) -> bool {
@@ -117,6 +117,8 @@ pub struct Read {
     pub bars: Vec<Node>,
     /// "sheet Budget | selected F2 | data A1:D12 | A Item, B Price"
     pub sheet: Option<String>,
+    /// the box of a spreadsheet that says "F2" and takes the name of another cell
+    pub place: Option<Node>,
 }
 
 impl Ax {
@@ -254,10 +256,11 @@ impl Ax {
 
     /// Everything in a window from top to bottom, in the same words as in training, its menu bars and its table.
     pub fn read(&self, window: &Node, at: Option<(f64, f64)>, time: Duration) -> Read {
-        let w = Walk { until: Instant::now() + time, left: AtomicI32::new(1600), places: at.map_or(0, |_| 1), at: at.unwrap_or_default(), bars: Mutex::default(), sheet: Mutex::default(), selected: Mutex::default() };
+        let w = Walk { until: Instant::now() + time, left: AtomicI32::new(1600), places: at.map_or(0, |_| 1), at: at.unwrap_or_default(), bars: Mutex::default(), sheet: Mutex::default(), place: Mutex::default() };
         let found = zbus::block_on(self.walk(window.clone(), &w, 0));
-        let sheet = w.sheet.into_inner().unwrap().map(|t| zbus::block_on(self.sheet(&t, &w.selected.into_inner().unwrap())));
-        Read { found, bars: w.bars.into_inner().unwrap(), sheet }
+        let (place, selected) = w.place.into_inner().unwrap().unzip();
+        let sheet = w.sheet.into_inner().unwrap().map(|t| zbus::block_on(self.sheet(&t, selected.as_deref().unwrap_or(""))));
+        Read { found, bars: w.bars.into_inner().unwrap(), place: place.filter(|_| sheet.is_some()), sheet }
     }
     async fn cell(&self, table: &Node, row: usize, column: usize) -> String {
         let of = "org.a11y.atspi.Table";
@@ -326,6 +329,10 @@ impl Ax {
             let kids = if whole { vec![] } else { self.kids(&n).await };
             let mut inside: Vec<Found> = join_all(kids.into_iter().map(|k| self.walk(k, w, deep + 1))).await.into_iter().flatten().collect();
             if role.is_empty() || now & state::SENSITIVE == 0 {
+                if matches!(role, "field" | "text" | "dropdown") {
+                    // right after it has started, a spreadsheet program shows its boxes in grey
+                    self.keep_place(&n, w).await;
+                }
                 return inside;
             }
             let mut value = String::new();
@@ -344,7 +351,7 @@ impl Ax {
                         value = join_all(self.kids(&n).await.iter().map(|k| self.text(k, 40))).await.into_iter().find(|t| !t.is_empty()).unwrap_or_default();
                     }
                     if is_place(&value) {
-                        *w.selected.lock().unwrap() = value.clone();
+                        self.keep_place(&n, w).await;
                     }
                 }
                 "slider" => {
@@ -361,7 +368,7 @@ impl Ax {
                         value = Some(self.text(&n, 60).await).filter(|v| !v.trim().is_empty()).unwrap_or("empty".into());
                     }
                     if name == "Field" && is_place(&value) {
-                        *w.selected.lock().unwrap() = value.clone();
+                        self.keep_place(&n, w).await;
                         name = "Name Box".into();
                     }
                 }
@@ -388,6 +395,21 @@ impl Ax {
             }
             inside
         })
+    }
+    /// Remembers this box, or the one inside it, when it says something like "B5".
+    async fn keep_place(&self, n: &Node, w: &Walk) {
+        for n in std::iter::once(n.clone()).chain(self.kids(n).await.into_iter().take(4)) {
+            let says = self.text(&n, 40).await;
+            if is_place(&says) {
+                *w.place.lock().unwrap() = Some((n, says));
+                return;
+            }
+        }
+    }
+    /// What a field says now, and whether it can be used.
+    pub fn says(&self, n: &Node) -> (String, bool) {
+        let (t, now) = zbus::block_on(join(self.text(n, 40), self.state(n)));
+        (t, now & state::SENSITIVE != 0)
     }
     async fn text(&self, n: &Node, most: i32) -> String {
         let t: String = self.call(n, TEXT, "GetText", &(0i32, most)).await.unwrap_or_default();

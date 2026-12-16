@@ -55,6 +55,10 @@ pub trait Host {
     /// A picture (JPEG or PNG in base64) of the whole screen or of a part (x, y, width, height), made `w` x `h`.
     fn shot(&self, part: Option<[f64; 4]>, w: u32, h: u32) -> Result<String, String>;
     fn act(&self, a: &Act) -> Result<(), String>;
+    /// Goes to a cell of a spreadsheet and makes sure that it got there. None: press `keys`, write its name and press enter.
+    fn cell(&self, _keys: &str, _cell: &str) -> Option<Result<(), String>> {
+        None
+    }
     /// A task begins and ends. In between, a host that works beside the person stays in the same window.
     fn begin(&self) {}
     fn end(&self) {}
@@ -415,13 +419,17 @@ impl<H: Host, T: Tell> Brain<H, T> {
             }
             Step::Cell(c) => {
                 let keys = cell_keys(&self.screen.app, self.host.platform());
-                for a in [Act::Key(keys.into(), 1), Act::Type(c.clone(), false), Act::Key("enter".into(), 1)] {
-                    if self.options.practice {
-                        break;
-                    }
-                    self.host.act(&a)?;
-                    if matches!(a, Act::Key(..)) {
-                        std::thread::sleep(Duration::from_millis(cell_wait(&self.screen.app)));
+                if !self.options.practice {
+                    match self.host.cell(keys, c) {
+                        Some(there) => there?,
+                        None => {
+                            for a in [Act::Key(keys.into(), 1), Act::Type(c.clone(), false), Act::Key("enter".into(), 1)] {
+                                self.host.act(&a)?;
+                                if matches!(a, Act::Key(..)) {
+                                    std::thread::sleep(Duration::from_millis(cell_wait(&self.screen.app)));
+                                }
+                            }
+                        }
                     }
                 }
                 self.did.push(format!("Went to {c}"));

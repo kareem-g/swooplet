@@ -44,6 +44,7 @@ if which soffice >/dev/null; then
   soffice --norestore --nologo "$d/Budget.ods" >/dev/null 2>&1 & for i in $(seq 40); do sleep 1; xdotool search --onlyvisible --class libreoffice >/dev/null 2>&1 && break; done; sleep 5
   $try list 2>&1 | tee "$out/sheet.txt" | head -70; shot 9-sheet
   ok "understands a spreadsheet" 'grep -q "^sheet Budget | selected A1 | data A1:C3 | A Item, B Price, C Quantity" "$out/sheet.txt"'
+  echo "in front: $(xdotool getactivewindow getwindowname), has the keyboard: $(xdotool getwindowfocus getwindowname)"
   $try cell B5; $try type 25; $try key enter; sleep 1; shot 9-cell; xdotool key ctrl+Home Right Down Down Down Down ctrl+c; sleep 1
   ok "writes into the right cell" '[ "$(xclip -o -selection clipboard)" = 25 ]'
   pkill -f soffice; sleep 1

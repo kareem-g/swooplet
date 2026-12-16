@@ -25,6 +25,9 @@ fn main() {
         ["type", t] => Act::Type(t.into(), false),
         ["key", k] => Act::Key(k.into(), 1),
         ["cell", c] => {
+            if let Some(r) = l.cell(cell_keys(&s.app, Platform::Linux), c) {
+                return println!("{c}: {r:?} after {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+            }
             for a in [Act::Key(cell_keys(&s.app, Platform::Linux).into(), 1), Act::Type(c.into(), false), Act::Key("enter".into(), 1)] {
                 l.act(&a).unwrap();
                 std::thread::sleep(std::time::Duration::from_millis(cell_wait(&s.app)));

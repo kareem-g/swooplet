@@ -1,6 +1,6 @@
 //! Tries the Linux part on the app in front: `try list`, `try click Save`, `try set "Search" hello`, `try type hello`, `try key ctrl+a`, `try open Calculator`, `try window left`, `try scroll down`, `try shot picture.jpg`
 use swooplet_brain::run::{Act, Spot};
-use swooplet_brain::words::{How, make_list, named};
+use swooplet_brain::words::{How, make_list_for, named};
 use swooplet_linux::Linux;
 
 fn main() {
@@ -9,7 +9,7 @@ fn main() {
     let l = Linux::new(std::env::temp_dir(), Box::new(|_| {}));
     let t = std::time::Instant::now();
     let s = l.screen().expect("no accessibility");
-    let list = make_list(&s);
+    let list = make_list_for(&s, a.get(1).unwrap_or(&""));
     eprintln!("read {} in {:.0} ms", s.app, t.elapsed().as_secs_f64() * 1000.0);
     let row = |n: &str| list.rows[named(n, &list.rows).unwrap_or_else(|| panic!("no {n} in\n{}", list.text)) - 1].clone();
     let act = match a[..] {

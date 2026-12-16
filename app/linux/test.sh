@@ -36,7 +36,7 @@ ok "fills the screen" '[ "$(wide)" -ge 1270 ]'
 $try window left; sleep 1
 $try open "Calculator"; sleep 5; pkill -x gnome-calculator; sleep 1; gnome-calculator > "$out/calculator.log" 2>&1 & sleep 5; $try list 2>&1 | tee "$out/calculator.txt" | head -50; shot 6-calculator
 ok "opens a program" 'grep -qi "^app Calculator" "$out/calculator.txt"'
-for k in 7 8 9; do $try click $k; done; sleep 1; shot 7-pressed; ok "the calculator is still there" 'pgrep -x gnome-calculator'; tail -5 "$out/calculator.log"; $try where 8
+for k in 7 8 9; do $try click $k; done; sleep 1; shot 7-pressed; must "programs survive being pressed" 'pgrep -x gnome-calculator'; tail -5 "$out/calculator.log"; $try where 8
 $try mouse 5; sleep 1; shot 8-mouse
 if [ -x "${2:-}" ]; then
   RUST_BACKTRACE=1 "$2" > "$out/app.log" 2>&1 & app=$!; sleep 8

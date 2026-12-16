@@ -342,8 +342,10 @@ impl Ax {
     /// Presses something without the mouse. `menu`: opens its right-click menu instead.
     pub fn press(&self, n: &Node, menu: bool) -> bool {
         zbus::block_on(async {
-            let all: Vec<(String, String, String)> = self.call(n, ACTION, "GetActions", &()).await.unwrap_or_default();
-            let names: Vec<String> = all.iter().map(|a| a.0.to_lowercase().replace([' ', '-', '_'], "")).collect();
+            // one by one: asking for all of them at once ("GetActions") ends some GTK programs on Ubuntu 22.04
+            let many: i32 = self.get(n, ACTION, "NActions").await.unwrap_or(0);
+            let all = join_all((0..many.clamp(0, 12)).map(|i| async move { self.call::<_, String>(n, ACTION, "GetName", &(i,)).await.unwrap_or_default() })).await;
+            let names: Vec<String> = all.iter().map(|a| a.to_lowercase().replace([' ', '-', '_'], "")).collect();
             let is_menu = |s: &String| s.contains("menu");
             let i = if menu { names.iter().position(is_menu) } else { ["click", "press", "activate", "jump", "dodefault", "toggle", "open", "select", "check", "uncheck"].iter().find_map(|w| names.iter().position(|n| n == w)).or_else(|| names.iter().position(|n| !is_menu(n))) };
             match i {

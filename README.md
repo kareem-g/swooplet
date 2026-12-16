@@ -1,5 +1,118 @@
-# skydive-model
+<p align="center">
+  <img src="app/desktop/icons/icon.png" width="128" alt="Swooplet icon">
+</p>
+<h1 align="center">Swooplet</h1>
+<p align="center">
+  Tell your computer what to do. Type it or say it, and Swooplet does it.<br>
+  One small AI model that sees, hears, clicks, types, scrolls, writes and draws. It runs on your own computer, without internet.
+</p>
 
-Swoop / Skydive model project — placeholder workspace on a Mac mini for Claude Code cloud (Remote Control) use.
+> **Status: early test version.** The app runs on Linux and Mac for testing, Windows comes next. The final model is still in training. See [What works today](#what-works-today).
 
-Swoop is the Linux voice + screen agent ("talk, it clicks"); this folder is the home for Skydive model work.
+## What you can say
+
+| You want to | Say or type |
+|---|---|
+| Open and switch apps | `open the calculator` · `switch to Firefox` |
+| Press things | `press the seven button` · `turn on the line numbers` |
+| Type exact words | `type Meeting at 10:30 with Lena` |
+| Have something written | `make me a grocery list with milk, eggs and bread` · `write an email to Sam that I will be late` |
+| Move around | `scroll down` · `go to the top` · `put this window on the left` |
+| Use the keyboard | `select everything` · `undo that` · `press ctrl+5` |
+| Find something by looking | `click the green circle` |
+| Ask about the screen | `what is this window about?` |
+| Be shown something | `where is the save button` |
+| Draw on the screen | `draw a red arrow at the save button` · `write Look here on the screen` |
+| Do many things in a row | `open the calculator, then press 7, then press times, then press 8, then press equals` |
+
+## How it feels
+
+- **A small glass popup** at the bottom of the screen. Press **Ctrl+Alt+Space** (Mac: **Option+Space**), then talk or type.
+- **Tap** the keys to open and close it, or **hold** them, talk, and let go.
+- **It listens while you speak.** Your words appear live, and the next words are guessed in grey.
+- **It asks first** before it deletes, sends, buys or publishes something. Answer with the buttons or just say "yes" or "no".
+- **Sounds** tell you when it listens, is done, needs an answer or is sorry.
+- **Escape** stops it at any time.
+
+## Install on Linux
+
+For Debian, Ubuntu, Mint and similar systems, 64-bit. You need both files from the [releases](../../releases):
+
+1. the app: `Swooplet_…_amd64.deb` from the newest **Linux test**
+2. the model: `swooplet-model_…_all.deb` from **Trial model for Linux** (1.4 GB)
+
+```bash
+sudo apt install ./Swooplet_*_amd64.deb ./swooplet-model_*_all.deb
+```
+
+Then start **Swooplet** from your apps. Starting it a second time also opens the popup, so you can bind it to any key.
+
+| Needs | |
+|---|---|
+| Memory | about 3 GB free |
+| Disk | about 1.5 GB |
+| Graphics chip | not needed, but much faster with one (Vulkan) |
+| Desktop | tested on X11. Wayland is built in but not tested yet, and asks for permission once |
+
+## Choose your model
+
+Click the Swooplet mark on the left of the popup to open the settings. There you can point Swooplet to any model file, or use another provider instead:
+
+OpenAI · Anthropic · Google Gemini · OpenRouter · Ollama · LM Studio · vLLM · anything that speaks the OpenAI format
+
+Keys are kept in the safe place of your system (keychain), never in a file.
+
+**What leaves your computer:** with Swooplet's own model, nothing. With another provider, your words, the names of things on the screen and, when needed, a picture of the screen are sent to that provider. The sound of your voice never is.
+
+## What works today
+
+Scores of the final model after a quarter of its training (16 December 2026), on tests it never saw in training:
+
+| Test | Score | Goal |
+|---|---|---|
+| Typed commands | 73 of 77 (95%) | 95% |
+| Spoken commands | 67 of 74 (91%) | 95% |
+| Finding easy things by looking (ScreenSpot v2, desktop) | 45 of 56 (80%) | better |
+| Finding hard things by looking (GroundCUA) | 22 of 34 (65%) | better |
+
+These are small tests, so a few points up or down mean little. Most clicks don't need looking at all: Swooplet reads the buttons and fields from the app itself and picks from that list, which is faster and surer.
+
+## How it works
+
+```
+ you speak ──► Earlybird-29M ──► live words
+     │                              │
+     └────────► Swooplet model ◄────┘◄── list of buttons, fields, menus and apps on the screen
+                      │              ◄── a picture, only when the list is not enough
+                      ▼
+        click · type · keys · scroll · drag · window · write · answer · draw
+```
+
+1. While the popup is open, the app reads what is on the screen and the model reads along, so the answer comes quickly.
+2. Simple commands such as "scroll down" need no model and are done in a few hundredths of a second.
+3. The model answers in very short lines, like `click 012`, `type hello` or `window left`.
+4. Long requests are split into steps. The screen is read again before each step, and Swooplet says where it stopped if a step fails.
+
+## Folders
+
+| Folder | What is in it |
+|---|---|
+| `app/brain` | what to do with words and answers, model and providers, live speech (Rust, no system parts) |
+| `app/desktop` | the popup, settings, sounds, microphone, Mac control (Tauri) |
+| `app/linux` | reading and controlling Linux desktops, and the tests on a real desktop |
+| `train` | data, training and scoring on Kaggle |
+
+Everything in the app is Rust. To build it:
+
+```bash
+cd app/desktop && npx @tauri-apps/cli@2 build
+```
+
+This needs the engine ([llama.cpp](https://github.com/ggml-org/llama.cpp)) in `app/desktop/engine` and the speech files in `app/desktop/voice`. The steps in [`.github/workflows/app.yml`](.github/workflows/app.yml) show how to get both.
+
+## Thanks to
+
+- [LFM3-Omni-2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B) by Liquid AI, the model Swooplet is trained from (LFM Open License v1.0)
+- [Earlybird-29M](https://huggingface.co/sahilmahendrakar/Earlybird-29M) for live words, made from Moonshine by Useful Sensors (MIT)
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) and [Tauri](https://tauri.app) (MIT, Apache 2.0)
+- The training data: GroundCUA, Screen2AX-Task, AgentNet, LibriTTS-R and VCTK, and Piper for made-up voices

@@ -1,6 +1,6 @@
 //! Tries the Linux part on the app in front: `try list`, `try click Save`, `try set "Search" hello`, `try type hello`, `try key ctrl+a`, `try open Calculator`, `try window left`, `try scroll down`, `try shot picture.jpg`
 use swooplet_brain::run::{Act, Spot};
-use swooplet_brain::words::{How, Platform, cell_keys, make_list_for, named};
+use swooplet_brain::words::{How, Platform, cell_keys, cell_wait, make_list_for, named};
 use swooplet_linux::Linux;
 
 fn main() {
@@ -27,6 +27,7 @@ fn main() {
         ["cell", c] => {
             for a in [Act::Key(cell_keys(&s.app, Platform::Linux).into(), 1), Act::Type(c.into(), false), Act::Key("enter".into(), 1)] {
                 l.act(&a).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(cell_wait(&s.app)));
             }
             return;
         }

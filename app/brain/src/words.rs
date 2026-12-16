@@ -321,6 +321,10 @@ pub fn cell_keys(app: &str, platform: Platform) -> &'static str {
     let a = app.to_lowercase();
     if a.contains("excel") { "ctrl+g" } else if a.contains("calc") || a.contains("libreoffice") { "ctrl+shift+t" } else if platform == Platform::Mac { "cmd+j" } else { "ctrl+j" }
 }
+/// How long a spreadsheet program needs after these keys until it takes the name of the cell, in milliseconds.
+pub fn cell_wait(app: &str) -> u64 {
+    if cell_keys(app, Platform::Linux) == "ctrl+shift+t" { 120 } else { 300 }
+}
 /// In these apps enter sends the message, so new lines are written with shift+enter.
 pub fn enter_sends(app: &str) -> bool {
     let a = app.to_lowercase();

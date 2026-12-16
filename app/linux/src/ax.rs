@@ -360,6 +360,10 @@ impl Ax {
                     if !secret {
                         value = Some(self.text(&n, 60).await).filter(|v| !v.trim().is_empty()).unwrap_or("empty".into());
                     }
+                    if name == "Field" && is_place(&value) {
+                        *w.selected.lock().unwrap() = value.clone();
+                        name = "Name Box".into();
+                    }
                 }
                 _ => {}
             }
@@ -386,7 +390,16 @@ impl Ax {
         })
     }
     async fn text(&self, n: &Node, most: i32) -> String {
-        self.call(n, TEXT, "GetText", &(0i32, most)).await.unwrap_or_default()
+        let t: String = self.call(n, TEXT, "GetText", &(0i32, most)).await.unwrap_or_default();
+        if !t.is_empty() {
+            return t;
+        }
+        // LibreOffice says nothing when it is asked for more letters than there are
+        let many: i32 = self.get(n, TEXT, "CharacterCount").await.unwrap_or(0);
+        if many <= 0 || many >= most {
+            return t;
+        }
+        self.call(n, TEXT, "GetText", &(0i32, many)).await.unwrap_or_default()
     }
     async fn range(&self, n: &Node) -> Option<(f64, f64, f64)> {
         let (a, b, v) = join3(self.get(n, VALUE, "MinimumValue"), self.get(n, VALUE, "MaximumValue"), self.get(n, VALUE, "CurrentValue")).await;

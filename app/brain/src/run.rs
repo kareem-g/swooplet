@@ -419,6 +419,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
                         break;
                     }
                     self.host.act(&a)?;
+                    if matches!(a, Act::Key(..)) {
+                        std::thread::sleep(Duration::from_millis(cell_wait(&self.screen.app)));
+                    }
                 }
                 self.did.push(format!("Went to {c}"));
             }

@@ -47,6 +47,7 @@ pub const VENDORS: [Vendor; 8] = [
     Vendor { id: "openai-compatible", name: "Other (OpenAI-compatible)", url: "http://127.0.0.1:8080/v1", model: "my-model", needs_key: false },
 ];
 
+const TELLER: &str = "Answer the person's question. The picture shows their screen now; use it when the question is about it. Be short and plain. If the answer is longer than two sentences, begin with a title line such as \"# Title\", then short paragraphs or a list with \"- \". No tables. Say so when you don't know.";
 /// Other models were not trained on Swooplet's actions, so they get them explained.
 const GUIDE: &str = "You control a computer for a person. You get a numbered list of what is on the screen (or a picture of it) and what the person said. Answer only with actions, one per line, with no explanation and no markdown.
 click 012 = click row 012 of the list (always three digits). double 012, right 012 = double click, right click. show 012 = point at it without clicking, when the person asks where something is.
@@ -54,7 +55,7 @@ drag 012 015 = drag one row onto another. set 012 VALUE = slider 0-100, checkbox
 scroll down 5, scroll up 5, scroll top, scroll bottom. type TEXT = type one short line exactly as dictated.
 key NAME = copy, paste, cut, undo, redo, save, selectall, find, newtab, closetab, back, forward, reload, bold, italic, enter, escape, tab, or a combination such as ctrl+shift+k; a number repeats it: key down 5.
 cell B5 = go to a cell in a spreadsheet. window left, right, full, minimize, close or next.
-write = alone, when the person wants a longer text such as a list or an email; you are asked for the text afterwards. tell = alone, when the person asks a question about what is on the screen.
+write = alone, when the person wants a longer text such as a list or an email; you are asked for the text afterwards. tell = alone, when the person asks a question, about the screen or anything else.
 look = alone, when the thing is not on the list but may be visible in a picture. wait = alone, when the sentence is clearly not finished.
 next WORDS = last line: the rest of the request, when the screen has to change first (for example after opening an app).
 When you get a picture instead of a list, use click 250 730, double, right or show with the position in thousandths of the picture's width and height from the top left, 000 to 999, always three digits.";
@@ -193,14 +194,19 @@ impl Mind {
         }
     }
     /// Answers a question about a picture of the screen.
-    pub fn tell(&self, picture: String, a: &Ask, stop: &Stopper, piece: impl FnMut(&str) -> bool) -> Result<(), String> {
+    /// `before`: the question and answer just before this one.
+    pub fn tell(&self, picture: String, a: &Ask, before: Option<(&str, &str)>, stop: &Stopper, piece: impl FnMut(&str) -> bool) -> Result<(), String> {
         match self {
             Mind::Local(m) => {
                 let (what, mut media) = Self::plain(m, a);
                 media.insert(0, picture);
-                m.stream(&tell_prompt(&m.mark, &what), &media, 400, stop, piece)
+                let old = before.map(|(q, a)| format!("<|im_start|>user\n{}{ANSWER}{}<|im_end|>\n", safe(q), safe(a))).unwrap_or_default();
+                m.stream(&format!("{old}{}", tell_prompt(&m.mark, &what)), &media, 400, stop, piece)
             }
-            Mind::Provider(p) => p.chat("Answer the question about this picture of the screen in a few short sentences, without markdown.", known(a)?, Some(&picture), 500, stop, piece),
+            Mind::Provider(p) => {
+                let old = before.map(|(q, a)| format!("Just before, the person asked: {q}\nYou answered: {a}\n\nNow they ask: ")).unwrap_or_default();
+                p.chat(TELLER, &format!("{old}{}", known(a)?), Some(&picture), 700, stop, piece)
+            }
         }
     }
     /// Was that a yes or a no? None: neither, ask again.

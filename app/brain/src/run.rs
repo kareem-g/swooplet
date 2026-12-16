@@ -3,7 +3,7 @@ use crate::ink::{Drawing, Ink, Shape, Target, ink};
 use crate::mind::{Ask, Mind};
 use crate::net::Stopper;
 use crate::words::*;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A place on the screen in points from the top left.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -72,12 +72,24 @@ pub enum Kind {
     Write,
     Sorry,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Progress {
+    Now,
+    Done,
+    Wrong,
+}
 /// The popup: shows what is going on.
 pub trait Tell {
     fn status(&self, kind: Kind, text: &str);
     /// Asks "really?" and waits for the answer.
     fn confirm(&self, what: &str) -> bool;
     fn answer(&self, text: &str, finished: bool);
+    /// A question or a long task begins: what was asked and what will be done, for the panel.
+    fn plan(&self, _ask: &str, _steps: &[String]) {}
+    /// How a step of the plan is going. `text`: what was done, or why not.
+    fn step(&self, _at: usize, _how: Progress, _text: &str) {}
+    /// The picture of the screen (JPEG in base64) that the answer is about.
+    fn seen(&self, _picture: &str) {}
     fn done(&self, did: &[String], seconds: f64);
 }
 #[derive(Clone, Debug)]
@@ -141,6 +153,10 @@ pub struct Brain<H: Host, T: Tell> {
     penned: bool,
     /// why there is no model yet
     pub missing: String,
+    /// the request is one thing, not a list of steps
+    alone: bool,
+    /// the last question, its answer and when that was
+    before: Option<(String, String, Instant)>,
 }
 struct Stop(String);
 impl From<String> for Stop {
@@ -152,7 +168,7 @@ type Go = Result<bool, Stop>;
 
 impl<H: Host, T: Tell> Brain<H, T> {
     pub fn new(host: H, tell: T, mind: Option<Mind>) -> Self {
-        Brain { host, tell, mind, options: Options::default(), stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), did: vec![], drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into() }
+        Brain { host, tell, mind, options: Options::default(), stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), did: vec![], drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None }
     }
     fn see_screen(&mut self) {
         if let Some(s) = self.host.screen() {
@@ -179,6 +195,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
         let job = self.stopper.begin();
         let t = Instant::now();
         self.did.clear();
+        self.alone = true;
         if std::mem::take(&mut self.pointing) {
             self.host.draw(&self.drawn);
         }
@@ -206,6 +223,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
         if let Said::Text(t) = said {
             let parts = steps_in(t);
             if parts.len() > 1 {
+                self.alone = false;
                 return self.each(&parts, deep, job);
             }
         }
@@ -246,17 +264,36 @@ impl<H: Host, T: Tell> Brain<H, T> {
         if deep == 0 && !self.stopper.acting(job) {
             return Ok(false);
         }
+        let top = deep == 0;
+        if top {
+            self.tell.plan(&parts.join(", then "), parts);
+        }
         for (i, p) in parts.iter().enumerate() {
             if i > 0 {
                 self.host.settle();
             }
             let before = self.did.len();
-            let ok = self.stopper.alive(job) && self.one(&Said::Text(p.clone()), deep + 1, job)?;
+            if top {
+                self.tell.step(i, Progress::Now, "");
+            }
+            let ok = if self.stopper.alive(job) { self.one(&Said::Text(p.clone()), deep + 1, job) } else { Ok(false) };
+            if top {
+                match &ok {
+                    Err(Stop(why)) => self.tell.step(i, Progress::Wrong, why),
+                    Ok(_) if self.did.len() > before => self.tell.step(i, Progress::Done, &self.did[before..].join(", ")),
+                    Ok(_) => {}
+                }
+            }
+            let ok = ok?;
             if !self.stopper.alive(job) {
                 return Ok(false);
             }
             if self.did.len() == before {
-                return Err(Stop(format!("I don't know how to do this step: {p}")));
+                let why = format!("I don't know how to do this step: {p}");
+                if top {
+                    self.tell.step(i, Progress::Wrong, &why);
+                }
+                return Err(Stop(why));
             }
             if !ok || self.did.last().is_some_and(|d| d == LEFT) {
                 return Ok(false); // the person said no, or the rest was not understood
@@ -532,14 +569,27 @@ impl<H: Host, T: Tell> Brain<H, T> {
         self.read.clear();
         let ((sw, sh), k) = (self.screen.size, self.screen.scale.max(1.0));
         let (w, h) = fit(sw * k, sh * k, LOOK, 1.0);
+        if self.alone {
+            self.tell.plan(said.words(), &["Look at the screen".into()]);
+            self.tell.step(0, Progress::Now, "");
+        }
         let picture = self.host.shot(None, w, h)?;
+        if self.alone {
+            self.tell.seen(&picture);
+            self.tell.step(0, Progress::Done, "Looked at the screen");
+        }
         let mut all = String::new();
-        self.mind()?.tell(picture, &said.ask(), &self.stopper, |t| {
+        // a follow-up is about the answer before it
+        let before = self.before.take().filter(|b| b.2.elapsed() < Duration::from_secs(240));
+        self.mind()?.tell(picture, &said.ask(), before.as_ref().map(|b| (b.0.as_str(), b.1.as_str())), &self.stopper, |t| {
             all += t;
             self.tell.answer(all.trim(), false);
             self.stopper.alive(job)
         })?;
         self.tell.answer(all.trim(), true);
+        if !said.words().is_empty() {
+            self.before = Some((said.words().into(), all.trim().into(), Instant::now()));
+        }
         self.did.push("Answered".into());
         Ok(true)
     }
@@ -585,6 +635,7 @@ mod tests {
 
     #[derive(Default)]
     struct Pretend {
+        panel: RefCell<Vec<String>>,
         did: RefCell<Vec<Act>>,
         marks: RefCell<Vec<Mark>>,
         shots: RefCell<Vec<Option<[f64; 4]>>>,
@@ -638,6 +689,14 @@ mod tests {
             *self.told.borrow_mut() = t.into();
         }
         fn done(&self, _: &[String], _: f64) {}
+        fn plan(&self, ask: &str, steps: &[String]) {
+            self.panel.borrow_mut().push(format!("{ask} = {}", steps.len()));
+        }
+        fn step(&self, at: usize, how: Progress, text: &str) {
+            if how != Progress::Now {
+                self.panel.borrow_mut().push(format!("{at} {how:?} {text}"));
+            }
+        }
     }
     fn go(said: &str, answers: Vec<&'static str>, yes: bool) -> (Outcome, std::rc::Rc<Pretend>, Vec<serde_json::Value>) {
         let (m, seen) = pretend(answers);
@@ -655,6 +714,15 @@ mod tests {
     fn without_the_model() {
         let (o, p, seen) = go("open notes", vec![], false);
         assert_eq!((o, p.did.borrow()[0].clone(), seen.len()), (Outcome::Done, Act::Open("Notes".into()), 0));
+    }
+    #[test]
+    fn the_panel_shows_each_step() {
+        let (o, p, _) = go("open notes, then scroll down, then press the purple button", vec!["look", "wait"], false);
+        let seen = p.panel.borrow().clone();
+        assert_eq!((o, seen[0].as_str(), seen[1].as_str()), (Outcome::Failed, "open notes, then scroll down, then press the purple button = 3", "0 Done Opened Notes"));
+        assert!(seen[2].starts_with("1 Done") && seen.last().unwrap().starts_with("2 Wrong"), "{seen:?}");
+        let (_, p, _) = go("open notes", vec![], false);
+        assert!(p.panel.borrow().is_empty(), "quick things need no panel");
     }
     #[test]
     fn several_actions() {

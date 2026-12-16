@@ -18,6 +18,13 @@ use swooplet_brain::run::{Act, Host, Mark, Rect, Spot};
 use swooplet_brain::words::{Platform, Screen};
 use tauri::{AppHandle, Emitter, Manager};
 
+/// What is on a part of the screen right now, for the glass that Swooplet draws itself.
+pub fn glimpse(r: Rect) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    return swooplet_linux::glimpse(r).map(|p| format!("data:image/jpeg;base64,{p}"));
+    #[cfg(not(target_os = "linux"))]
+    return Some(r).and(None);
+}
 pub struct Computer {
     app: AppHandle,
     native: native::Native,

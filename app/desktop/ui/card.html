@@ -6,9 +6,13 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<article id="card" aria-live="polite">
-  <h1><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.500 5.500c5-.9 8.600 1.500 9.900 6.100"/><path d="m11.400 11.500 9.100 3.300-4 1.900-1.900 4z" fill="currentColor"/></svg>Swooplet</h1>
-  <p id="answer"></p>
+<article id="card">
+  <div id="inside">
+    <div id="asked"><img id="seen" alt="Your screen when you asked" hidden><p id="ask"></p></div>
+    <button id="worked" aria-expanded="true" aria-controls="steps"><span></span><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 10 4 4 4-4"/></svg></button>
+    <ol id="steps"></ol>
+    <div id="answer" aria-live="polite"></div>
+  </div>
 </article>
 <script src="glass.js"></script>
 <script src="card.js"></script>

@@ -18,13 +18,15 @@ use std::time::{Duration, Instant};
 use swooplet_brain::ears::{Heard, Speech, base64, wav};
 use swooplet_brain::mind::{Ask, Mind, VENDORS};
 use swooplet_brain::net::Stopper;
-use swooplet_brain::run::{Brain, Kind, Options, Outcome, Rect, Said, Tell};
+use swooplet_brain::run::{Brain, Kind, Options, Outcome, Progress, Rect, Said, Tell};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, RunEvent, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 const PILL: (f64, f64) = (480.0, 52.0);
+/// the panel above it: its width and the most it can grow
+const CARD: (f64, f64) = (560.0, 400.0);
 /// Windows and Linux: room around the glass for its shadow, which is drawn by the page.
 const EDGE: f64 = if cfg!(target_os = "macos") { 0.0 } else { 18.0 };
 
@@ -53,6 +55,8 @@ struct App {
     file: PathBuf,
     mind: Mutex<Result<Mind, String>>,
     live: live::Live,
+    /// the running request has its own panel
+    panel: AtomicBool,
     /// what was wrong with the microphone
     trouble: Mutex<String>,
 }
@@ -139,6 +143,7 @@ fn close(app: &AppHandle) {
             let _ = w.hide();
         }
     }
+    let _ = app.emit_to("pill", "panel", false);
 }
 /// Tap the key: open or close. Hold it: talk, and let go when done.
 fn key(app: &AppHandle, down: bool) {
@@ -226,9 +231,17 @@ fn card_size(app: AppHandle, height: f64) {
     let (Some(c), Some(p)) = (window(&app, "card"), window(&app, "pill")) else { return };
     let k = p.scale_factor().unwrap_or(1.0);
     let Ok(at) = p.outer_position().map(|p| p.to_logical::<f64>(k)) else { return };
-    let height = height.clamp(40.0, 400.0);
-    let _ = c.set_size(LogicalSize::new(PILL.0 + 2.0 * EDGE, height + 2.0 * EDGE));
-    let _ = c.set_position(LogicalPosition::new(at.x, at.y - height - 10.0));
+    let height = height.clamp(40.0, CARD.1);
+    let x = at.x - (CARD.0 - PILL.0) / 2.0;
+    if !c.is_visible().unwrap_or(false) {
+        // the glass needs to know what is behind the biggest place it can take
+        let r = Rect { x: x * k, y: (at.y - CARD.1 - 10.0) * k, w: (CARD.0 + 2.0 * EDGE) * k, h: (CARD.1 + 2.0 * EDGE) * k };
+        if let Some(b) = host::glimpse(r) {
+            let _ = app.emit_to("card", "behind", b);
+        }
+    }
+    let _ = c.set_size(LogicalSize::new(CARD.0 + 2.0 * EDGE, height + 2.0 * EDGE));
+    let _ = c.set_position(LogicalPosition::new(x, at.y - height - 10.0));
     if !c.is_visible().unwrap_or(false) && is_open(&app) {
         host::show(&c, false);
     }
@@ -323,11 +336,23 @@ fn test(s: State<App>) -> Result<f64, String> {
 // ---------- what the brain tells ----------
 
 struct Popup(AppHandle);
+impl Popup {
+    /// The panel stays for questions and long tasks; after anything else the old one goes away.
+    fn panel_ends(&self) {
+        if self.0.state::<App>().panel.swap(false, SeqCst) {
+            let _ = self.0.emit_to("card", "end", ());
+        } else if let Some(c) = window(&self.0, "card") {
+            let _ = c.hide();
+            let _ = self.0.emit_to("pill", "panel", false);
+        }
+    }
+}
 impl Tell for Popup {
     fn status(&self, kind: Kind, text: &str) {
         let text = if text.is_empty() { match kind { Kind::Write => "Writing", _ => "One moment" } } else { text };
         say(&self.0, match kind { Kind::Think => "think", Kind::Look => "look", Kind::Write => "write", Kind::Sorry => "sorry" }, text);
         if kind == Kind::Sorry {
+            self.panel_ends();
             self.0.state::<App>().cue(Cue::Sorry);
         }
     }
@@ -355,9 +380,23 @@ impl Tell for Popup {
         if finished {
             log(format_args!("answer: {text}"));
         }
-        let _ = self.0.emit_to("card", "answer", text);
+        let _ = self.0.emit_to("card", "answer", json!({"text": text, "finished": finished}));
+    }
+    fn plan(&self, ask: &str, steps: &[String]) {
+        self.0.state::<App>().panel.store(true, SeqCst);
+        let _ = self.0.emit_to("pill", "panel", true);
+        let _ = self.0.emit_to("card", "card", json!({"ask": ask, "steps": steps}));
+    }
+    fn step(&self, at: usize, how: Progress, text: &str) {
+        let how = match how { Progress::Now => "now", Progress::Done => "done", Progress::Wrong => "wrong" };
+        log(format_args!("step {} {how}: {text}", at + 1));
+        let _ = self.0.emit_to("card", "step", json!({"at": at, "state": how, "text": text}));
+    }
+    fn seen(&self, picture: &str) {
+        let _ = self.0.emit_to("card", "seen", format!("data:image/jpeg;base64,{picture}"));
     }
     fn done(&self, did: &[String], seconds: f64) {
+        self.panel_ends();
         log(format_args!("done: {} ({seconds:.3} s)", did.join(", ")));
         let _ = self.0.emit_to("pill", "pill", json!({"state": "done", "text": did.join(", "), "seconds": seconds}));
         self.0.state::<App>().cue(Cue::Done);
@@ -379,7 +418,10 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
         match job {
             Ok(Job::Type(t)) => match brain.run(&Said::Text(t)) {
                 Outcome::Wait => Popup(app.clone()).status(Kind::Sorry, "I don't know what to do with that"),
-                Outcome::Stopped => rest(app.clone()),
+                Outcome::Stopped => {
+                    Popup(app.clone()).panel_ends();
+                    rest(app.clone());
+                }
                 Outcome::Done | Outcome::Failed => {}
             },
             Ok(Job::Hear(h)) => {
@@ -403,7 +445,11 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                         done = (h.turn, h.to());
                         let _ = s.mic.send(mic::Order::Used(done.0, done.1));
                     }
-                    Outcome::Wait | Outcome::Stopped => rest(app.clone()),
+                    Outcome::Wait => rest(app.clone()),
+                    Outcome::Stopped => {
+                        Popup(app.clone()).panel_ends();
+                        rest(app.clone());
+                    }
                 }
             }
             Ok(Job::Mind(m)) => {
@@ -512,7 +558,7 @@ fn keep_engine(app: AppHandle, engine: engine::Engine, change: Receiver<()>) {
 }
 
 fn build(app: &AppHandle) -> tauri::Result<()> {
-    for (name, page, size) in [("pill", "pill.html", PILL), ("card", "card.html", (PILL.0, 120.0))] {
+    for (name, page, size) in [("pill", "pill.html", PILL), ("card", "card.html", (CARD.0, 120.0))] {
         let mut b = WebviewWindowBuilder::new(app, name, WebviewUrl::App(page.into())).title("Swooplet").inner_size(size.0 + 2.0 * EDGE, size.1 + 2.0 * EDGE);
         b = b.decorations(false).transparent(true).always_on_top(true).skip_taskbar(true).visible_on_all_workspaces(true).resizable(false).visible(false).focused(false).accept_first_mouse(true).shadow(cfg!(target_os = "macos"));
         #[cfg(target_os = "macos")]
@@ -576,7 +622,7 @@ fn main() {
                     let _ = pill.emit_to("pill", "pill", json!({"state": "hear", "text": w.text, "guess": w.guess}));
                 }
             });
-            app.manage(App { live, trouble: Mutex::default(), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, mind: Mutex::new(Err("The model is starting".into())) });
+            app.manage(App { live, trouble: Mutex::default(), panel: AtomicBool::new(false), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, mind: Mutex::new(Err("The model is starting".into())) });
             let h = app.handle().clone();
             build(&h)?;
             let item = |id: &str, name: &str, keys: Option<&str>| MenuItem::with_id(app, id, name, true, keys);

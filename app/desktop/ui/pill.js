@@ -4,7 +4,7 @@ const $ = (id) => document.getElementById(id), T = window.__TAURI__;
 const call = (name, args) => (T ? T.core.invoke(name, args).catch((e) => show({ state: "sorry", text: String(e) })) : console.log(name, args));
 const bars = [...document.querySelectorAll(".g-live i")], SHAPE = [0.45, 0.8, 1, 0.7, 0.4];
 const BUSY = ["think", "look", "write"], LIVE = ["listen", "hear"], NAMES = { talk: "Talk", send: "Send", stop: "Stop", live: "Stop listening" };
-let state = "idle", back = 0;
+let state = "idle", back = 0, panel = false;
 
 /** What the round button does now */
 function button() {
@@ -20,7 +20,7 @@ function show(s) {
   $("time").hidden = !(state === "done" && s.seconds !== undefined); $("time").textContent = s.seconds === undefined ? "" : `${s.seconds < 0.095 ? s.seconds.toFixed(2) : s.seconds.toFixed(1)} s`;
   $("choice").hidden = state !== "ask"; $("go").hidden = state === "ask";
   $("said").classList.toggle("long", [...$("said").children].reduce((n, x) => n + x.offsetWidth, 0) > $("line").clientWidth);
-  $("text").placeholder = state === "listen" ? "Listening. Say or type what to do" : "Type or say what to do";
+  $("text").placeholder = state === "listen" ? "Listening. Say or type what to do" : panel ? "Ask a follow-up" : "Type or say what to do";
   if (state === "ask") $("no").focus(); else if (typing) $("text").focus();
   if (state === "done" || state === "sorry") back = setTimeout(() => call("rest"), state === "done" ? 1800 : 4000);
   button();
@@ -42,7 +42,7 @@ $("yes").onclick = () => call("reply", { yes: true });
 $("no").onclick = () => call("reply", { yes: false });
 
 if (T) {
-  T.event.listen("pill", (e) => show(e.payload)); T.event.listen("level", (e) => level(e.payload));
+  T.event.listen("pill", (e) => show(e.payload)); T.event.listen("panel", (e) => { panel = e.payload; }); T.event.listen("level", (e) => level(e.payload));
   call("ready").then((own) => own && Glass.use({ radius: 26, margin: 18 }));
   T.event.listen("behind", (e) => { const i = new Image(); i.onload = () => Glass.behind(i); i.src = e.payload; });
 } else {                                             // opened in a browser: pill.html#listen shows that state

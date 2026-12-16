@@ -17,6 +17,17 @@ use swooplet_brain::run::{Act, Rect, Spot};
 use swooplet_brain::words::{How, Item, Row, Screen, tidy};
 use x::X;
 
+/// A picture (JPEG in base64) of a part of the screen, cut to what is visible at its top. Only on X11, where nobody has to be asked.
+pub fn glimpse(r: Rect) -> Option<String> {
+    if wayland() {
+        return None;
+    }
+    let x = X::new().ok()?;
+    let a = x.area();
+    let (top, left) = (r.y.max(a.y), r.x.max(a.x));
+    let part = Rect { x: left, y: top, w: (r.x + r.w).min(a.x + a.w) - left, h: (r.y + r.h).min(a.y + a.h) - top };
+    Some(base64(&x.picture(&part).ok()?.jpeg().ok()?))
+}
 /// Gets Swooplet's own popup out of the way before something is typed or clicked (true), and shows it again (false).
 pub type Aside = Box<dyn Fn(bool)>;
 struct Menus {

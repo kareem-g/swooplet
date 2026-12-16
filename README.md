@@ -30,6 +30,7 @@
 - **A small glass popup** at the bottom of the screen. Press **Ctrl+Alt+Space** (Mac: **Option+Space**), then talk or type.
 - **Tap** the keys to open and close it, or **hold** them, talk, and let go.
 - **It listens while you speak.** Your words appear live, and the next words are guessed in grey.
+- **A panel above the popup** answers questions, with a small picture of what it looked at. Ask a follow-up and it remembers the last answer. For long tasks, the panel ticks off each step.
 - **It asks first** before it deletes, sends, buys or publishes something. Answer with the buttons or just say "yes" or "no".
 - **It can work in the background** (switch it on in the settings). You keep your mouse, your keyboard and the window you are in, and Swooplet works beside you in another one.
 - **Sounds** tell you when it listens, is done, needs an answer or is sorry.

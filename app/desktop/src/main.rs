@@ -11,11 +11,12 @@ use serde_json::{Value, json};
 use settings::Settings;
 use sound::Cue;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use swooplet_brain::ears::{Heard, Speech, base64, wav};
+use swooplet_brain::flow::{self, Do, Line, Talk};
 use swooplet_brain::mind::{Ask, Mind, VENDORS};
 use swooplet_brain::net::Stopper;
 use swooplet_brain::web::{Page, Web};
@@ -33,8 +34,10 @@ const EDGE: f64 = if cfg!(target_os = "macos") { 0.0 } else { 18.0 };
 
 enum Job {
     /// what was typed or said, and where the person was at that moment
-    Type(String, host::Seen),
-    Hear(Speech, host::Seen),
+    Type(String, host::Seen, u64),
+    Hear(Speech, host::Seen, u64),
+    /// steps of a sentence that is still being said
+    Follow(Line, host::Seen, u64),
     /// the model, or the reason why there is none
     Mind(Result<Mind, String>),
     Clear,
@@ -47,8 +50,24 @@ enum Job {
     #[cfg(all(debug_assertions, target_os = "macos"))]
     Film(Option<String>),
 }
+/// What the part that follows a sentence needs to know.
+enum Talking {
+    /// speech begins or goes on in this sentence
+    Start(u64),
+    Words((u64, usize), String),
+    Pause(Speech, host::Seen),
+    /// the model did not do this yet
+    NotDone((u64, usize)),
+    /// the microphone was closed
+    Off,
+}
 struct App {
     jobs: Sender<Job>,
+    talk: Sender<Talking>,
+    /// goes up whenever everything is stopped: jobs from before do not count any more
+    round: AtomicU64,
+    /// when the person stopped everything
+    halted: Mutex<Option<Instant>>,
     mic: Sender<mic::Order>,
     engine: Sender<()>,
     stopper: Stopper,
@@ -78,6 +97,15 @@ impl App {
     }
     fn answer(&self, yes: bool) -> bool {
         self.asked.lock().unwrap().take().is_some_and(|a| a.send(yes).is_ok())
+    }
+    /// Stops what is being done and what is waiting.
+    fn stop_all(&self) {
+        self.round.fetch_add(1, SeqCst);
+        self.stopper.stop();
+        self.answer(false);
+    }
+    fn round(&self) -> u64 {
+        self.round.load(SeqCst)
     }
     /// Plays a sound that the microphone does not listen to.
     fn cue(&self, c: Cue) {
@@ -122,6 +150,9 @@ fn talk_now(app: &AppHandle, on: bool) {
     }
     s.speaking.store(false, SeqCst);
     let _ = s.mic.send(if on { mic::Order::On } else { mic::Order::Off });
+    if !on {
+        let _ = s.talk.send(Talking::Off);
+    }
     say(app, if on { "listen" } else { "idle" }, "");
 }
 fn open(app: &AppHandle, talk: bool) {
@@ -147,8 +178,7 @@ fn show(app: &AppHandle, w: &WebviewWindow, talk: bool) {
 }
 fn close(app: &AppHandle) {
     let s = app.state::<App>();
-    s.stopper.stop();
-    s.answer(false);
+    s.stop_all();
     talk_now(app, false);
     for name in ["pill", "card"] {
         if let Some(w) = window(app, name) {
@@ -209,11 +239,14 @@ fn ready() -> bool {
 }
 #[tauri::command]
 fn submit(app: AppHandle, s: State<App>, text: String) {
+    if s.stopper.busy() && flow::stops(&text) {
+        return halt(&app);
+    }
     let seen = host::seen();
     talk_now(&app, false);
     say(&app, "think", &text);
     s.stopper.make_way();
-    let _ = s.jobs.send(Job::Type(text, seen));
+    let _ = s.jobs.send(Job::Type(text, seen, s.round()));
 }
 #[tauri::command]
 fn talk(app: AppHandle, on: bool) {
@@ -222,9 +255,25 @@ fn talk(app: AppHandle, on: bool) {
 }
 #[tauri::command]
 fn stop(app: AppHandle, s: State<App>) {
-    s.stopper.stop();
-    s.answer(false);
+    s.stop_all();
     rest(app);
+}
+/// The person said "stop", "never mind", "no wait" or something like it.
+fn halt(app: &AppHandle) {
+    let s = app.state::<App>();
+    *s.halted.lock().unwrap() = Some(Instant::now());
+    s.speaking.store(false, SeqCst);
+    s.stop_all();
+    say(app, "done", "Stopped");
+    // the microphone does not listen to Swooplet's own sounds, so it only makes this one when nothing follows, as in "no wait, open ..."
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        let s = app.state::<App>();
+        if !s.speaking.load(SeqCst) && !s.stopper.busy() {
+            s.cue(Cue::No);
+        }
+    });
 }
 #[tauri::command]
 fn reply(s: State<App>, yes: bool) {
@@ -259,6 +308,11 @@ fn card_size(app: AppHandle, height: f64) {
     if !c.is_visible().unwrap_or(false) && is_open(&app) {
         host::show(&c, false);
     }
+}
+/// The drawing page really painted this many things.
+#[tauri::command]
+fn drawn(count: usize) {
+    log(format_args!("drawn: {count}"));
 }
 /// The person put the pen away.
 #[tauri::command]
@@ -391,6 +445,12 @@ impl Popup {
 }
 impl Tell for Popup {
     fn status(&self, kind: Kind, text: &str) {
+        let speaking = &self.0.state::<App>().speaking;
+        if kind == Kind::Sorry {
+            speaking.store(false, SeqCst);
+        } else if speaking.load(SeqCst) {
+            return; // the person is still talking: their words stay on show, the panel shows what is being done
+        }
         let text = if text.is_empty() { match kind { Kind::Write => "Writing", _ => "One moment" } } else { text };
         say(&self.0, match kind { Kind::Think => "think", Kind::Look => "look", Kind::Write => "write", Kind::Sorry => "sorry" }, text);
         if kind == Kind::Sorry {
@@ -429,6 +489,9 @@ impl Tell for Popup {
         let _ = self.0.emit_to("pill", "panel", true);
         let _ = self.0.emit_to("card", "card", json!({"ask": ask, "steps": steps}));
     }
+    fn more(&self, steps: &[String]) {
+        let _ = self.0.emit_to("card", "more", json!({"ask": steps.join(", then "), "steps": steps}));
+    }
     fn step(&self, at: usize, how: Progress, text: &str) {
         let how = match how { Progress::Now => "now", Progress::Done => "done", Progress::Wrong => "wrong" };
         log(format_args!("step {} {how}: {text}", at + 1));
@@ -464,44 +527,50 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
         brain.options = Options { careful: set.careful, practice: set.practice };
         brain.web = s.web.lock().unwrap().clone();
         match job {
-            Ok(Job::Type(t, seen)) => match {
+            Ok(Job::Type(_, _, round) | Job::Hear(_, _, round) | Job::Follow(_, _, round)) if round != s.round() => {} // stopped before it began
+            Ok(Job::Type(t, seen, _)) => {
                 brain.host.seen.set(Some(seen));
-                brain.run(&Said::Text(t))
-            } {
-                Outcome::Wait => Popup(app.clone()).status(Kind::Sorry, "I don't know what to do with that"),
-                Outcome::Stopped => {
-                    Popup(app.clone()).panel_ends();
-                    rest(app.clone());
+                match brain.run(&Said::Text(t)) {
+                    Outcome::Wait => Popup(app.clone()).status(Kind::Sorry, "I don't know what to do with that"),
+                    Outcome::Stopped => stopped(&app),
+                    Outcome::Done | Outcome::Failed => {}
                 }
-                Outcome::Done | Outcome::Failed => {}
-            },
-            Ok(Job::Hear(h, seen)) => {
+            }
+            Ok(Job::Follow(line, seen, _)) => {
+                brain.host.seen.set(Some(seen));
+                match brain.follow(&line) {
+                    Outcome::Stopped => stopped(&app),
+                    Outcome::Wait => rest(app.clone()),
+                    Outcome::Done | Outcome::Failed => {}
+                }
+            }
+            Ok(Job::Hear(h, seen, _)) => {
+                let key = (h.turn, h.from);
                 let Some(h) = h.after(done.0, done.1) else { continue };
                 let words = s.live.words(&h);
                 let said = match &brain.mind {
                     // the sound stays here: a provider only gets the words, and only once the sentence is over
                     Some(Mind::Provider(_)) => match words {
-                        _ if !h.last => continue,
-                        Some(w) if w.is_empty() => continue,
-                        Some(w) => Said::Text(w),
-                        None => {
+                        Some(w) if h.last && !w.is_empty() => Said::Text(w),
+                        None if h.last => {
                             Popup(app.clone()).status(Kind::Sorry, "The part that hears words is missing. Please type it");
+                            continue;
+                        }
+                        _ => {
+                            let _ = s.talk.send(Talking::NotDone(key));
                             continue;
                         }
                     },
                     _ => Said::Sound { wav: base64(&wav(&h.sound)), words: words.unwrap_or_default(), last: h.last },
                 };
                 brain.host.seen.set(Some(seen));
-                match brain.run(&said) {
-                    Outcome::Done | Outcome::Failed => {
-                        done = (h.turn, h.to());
-                        let _ = s.mic.send(mic::Order::Used(done.0, done.1));
-                    }
-                    Outcome::Wait => rest(app.clone()),
-                    Outcome::Stopped => {
-                        Popup(app.clone()).panel_ends();
-                        rest(app.clone());
-                    }
+                let o = brain.run(&said);
+                if matches!(o, Outcome::Done | Outcome::Failed) {
+                    done = (h.turn, h.to());
+                    let _ = s.mic.send(mic::Order::Used(done.0, done.1));
+                } else {
+                    let _ = s.talk.send(Talking::NotDone(key));
+                    if o == Outcome::Stopped { stopped(&app) } else { rest(app.clone()) }
                 }
             }
             Ok(Job::Mind(m)) => {
@@ -545,6 +614,88 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
         }
     }
 }
+/// A task ended early. What the person sees next depends on why.
+fn stopped(app: &AppHandle) {
+    let s = app.state::<App>();
+    Popup(app.clone()).panel_ends();
+    let told = s.halted.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_millis(2500));
+    if !told && !s.speaking.load(SeqCst) {
+        rest(app.clone());
+    }
+}
+/// Follows what is being said, word by word: begins with the first step before the sentence is over, and stops or changes
+/// course as soon as the person does.
+fn follow(app: AppHandle, news: Receiver<Talking>) {
+    let s = app.state::<App>();
+    let mut t = Talk::default();
+    for n in news {
+        let other = |t: &Talk, turn| s.stopper.busy() && !t.own(turn);
+        let (what, speech) = match n {
+            Talking::Start(turn) => {
+                if other(&t, turn) {
+                    s.stopper.hold(); // the person talks over what is being done: wait for what they say
+                }
+                continue;
+            }
+            Talking::Off => {
+                t.finish();
+                s.stopper.go_on();
+                continue;
+            }
+            Talking::NotDone(key) => {
+                t.not_done(key);
+                continue;
+            }
+            Talking::Words(key, words) => {
+                let o = other(&t, key.0);
+                let what = t.words(key, &words, o);
+                if t.stopping() {
+                    s.stopper.hold(); // for as long as they talk
+                }
+                (what, None)
+            }
+            Talking::Pause(h, seen) => {
+                let (key, o) = ((h.turn, h.from), other(&t, h.turn));
+                let what = match s.live.words(&h) {
+                    Some(w) => t.pause(key, &w, h.last, o),
+                    None => vec![Do::Go, Do::Ask], // the part that hears words is missing
+                };
+                (what, Some((h, seen)))
+            }
+        };
+        let mut speech = speech;
+        for d in what {
+            match d {
+                Do::Hold => s.stopper.hold(),
+                Do::Go => s.stopper.go_on(),
+                Do::Stop => {
+                    halt(&app);
+                    if let Some((h, _)) = &speech {
+                        // what comes after "no wait" may have begun already
+                        let _ = s.mic.send(mic::Order::Used(h.turn, h.to()));
+                    }
+                }
+                Do::Swap => {
+                    log(format_args!("swap"));
+                    s.stop_all();
+                }
+                Do::Start(line) => {
+                    log(format_args!("begin: {}", line.all().join(" | ")));
+                    s.stopper.make_way();
+                    let _ = s.mic.send(mic::Order::Long);
+                    let seen = speech.take().map_or_else(host::seen, |x| x.1);
+                    let _ = s.jobs.send(Job::Follow(line, seen, s.round()));
+                }
+                Do::More(steps) => Popup(app.clone()).more(&steps),
+                Do::Ask => {
+                    let Some((h, seen)) = speech.take() else { continue };
+                    s.stopper.make_way();
+                    let _ = s.jobs.send(Job::Hear(h, seen, s.round()));
+                }
+            }
+        }
+    }
+}
 fn hear(app: &AppHandle, news: mic::News) {
     let s = app.state::<App>();
     match news {
@@ -561,22 +712,26 @@ fn hear(app: &AppHandle, news: mic::News) {
             say(app, "sorry", &e);
             s.cue(Cue::Sorry);
         }
-        mic::News::Heard(Heard::Start) => {
+        mic::News::Heard(Heard::Start(turn)) => {
             s.speaking.store(true, SeqCst);
             s.stopper.more_is_coming();
+            if s.asked.lock().unwrap().is_none() {
+                let _ = s.talk.send(Talking::Start(turn));
+            }
         }
         mic::News::Heard(Heard::Pause(h)) => {
             s.speaking.store(false, SeqCst);
             if s.asked.lock().unwrap().is_none() {
-                s.stopper.make_way();
-                let _ = s.jobs.send(Job::Hear(h, host::seen()));
+                let _ = s.talk.send(Talking::Pause(h, host::seen()));
                 return;
             }
             // a question is open, so this is a yes or a no
             let (app, mind, live) = (app.clone(), s.mind.lock().unwrap().clone(), s.live.clone());
             std::thread::spawn(move || {
                 let (sound, words) = (base64(&wav(&h.sound)), live.words(&h).unwrap_or_default());
-                if let Some(yes) = mind.ok().and_then(|m| m.yes_or_no(&Ask { words: &words, sound: Some(&sound) }, &Stopper::default())) {
+                if flow::stops(&words) {
+                    app.state::<App>().answer(false);
+                } else if let Some(yes) = mind.ok().and_then(|m| m.yes_or_no(&Ask { words: &words, sound: Some(&sound) }, &Stopper::default())) {
                     app.state::<App>().answer(yes);
                 }
             });
@@ -666,7 +821,8 @@ fn main() {
             // only for tests: `swooplet --do "open notes"`. Never in the finished app, because any program could use it
             #[cfg(debug_assertions)]
             if let Some(t) = _args.iter().position(|a| a == "--do").and_then(|i| _args.get(i + 1)) {
-                let _ = app.state::<App>().jobs.send(Job::Type(t.clone(), host::seen()));
+                let s = app.state::<App>();
+                let _ = s.jobs.send(Job::Type(t.clone(), host::seen(), s.round()));
                 return;
             }
             #[cfg(debug_assertions)]
@@ -700,7 +856,7 @@ fn main() {
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _, e| key(app, e.state == ShortcutState::Pressed)).build())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![ready, submit, talk, stop, reply, hide, rest, card_size, pen_done, settings_window, settings, set_settings, save_key, pick, permission, test, open_page])
+        .invoke_handler(tauri::generate_handler![ready, submit, talk, stop, reply, hide, rest, card_size, pen_done, drawn, settings_window, settings, set_settings, save_key, pick, permission, test, open_page])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -708,14 +864,19 @@ fn main() {
             let set = Settings::load(&file);
             let (folder, beside) = folders(app.handle());
             let pill = app.handle().clone();
-            let live = live::Live::start(vec![beside.join("voice"), folder.join("voice")], move |w| {
+            let (talk, talk_rx) = channel();
+            let live = live::Live::start(vec![beside.join("voice"), folder.join("voice")], move |key, w, new| {
                 let s = pill.state::<App>();
+                if s.asked.lock().unwrap().is_some() {
+                    return;
+                }
+                let _ = s.talk.send(Talking::Words(key, w.text.clone()));
                 // only while the person is in the middle of it: afterwards the popup shows what is being done
-                if s.speaking.load(SeqCst) && s.asked.lock().unwrap().is_none() {
+                if new && s.speaking.load(SeqCst) {
                     let _ = pill.emit_to("pill", "pill", json!({"state": "hear", "text": w.text, "guess": w.guess}));
                 }
             });
-            app.manage(App { live, web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), panel: AtomicBool::new(false), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, mind: Mutex::new(Err("The model is starting".into())) });
+            app.manage(App { live, talk, round: AtomicU64::new(0), halted: Mutex::default(), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), panel: AtomicBool::new(false), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, mind: Mutex::new(Err("The model is starting".into())) });
             let h = app.handle().clone();
             build(&h)?;
             let item = |id: &str, name: &str, keys: Option<&str>| MenuItem::with_id(app, id, name, true, keys);
@@ -733,8 +894,9 @@ fn main() {
             }
             tray.build(app)?;
             let taken = app.global_shortcut().register(set.key.as_str()).is_err();
-            let (a, b, c) = (h.clone(), h.clone(), h.clone());
+            let (a, b, c, d) = (h.clone(), h.clone(), h.clone(), h.clone());
             std::thread::spawn(move || work(a, jobs_rx));
+            std::thread::spawn(move || follow(d, talk_rx));
             std::thread::spawn(move || mic::run(mic, mic_rx, |n| hear(&b, n)));
             std::thread::spawn(move || keep_engine(c, engine, change_rx));
             #[cfg(target_os = "linux")]

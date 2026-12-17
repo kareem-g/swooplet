@@ -3,8 +3,8 @@ pub const PIECE: usize = 1280;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Heard {
-    /// speech begins, or goes on after a short pause
-    Start,
+    /// speech begins, or goes on after a short pause. The number is that of the sentence
+    Start(u64),
     /// a pause: everything said so far. Commands start here, before the sentence is over.
     /// Afterwards call `used` if it was done, or nothing if the model wants to hear more.
     Pause(Speech),
@@ -51,11 +51,13 @@ pub struct Ears {
     turn: u64,
     /// pieces of this sentence that are already done
     gone: usize,
+    /// its steps are done while it is said, so it may take longer
+    pub long: bool,
     pub level: f32,
 }
 impl Default for Ears {
     fn default() -> Self {
-        Ears { floor: 0.004, before: vec![], said: vec![], quiet: 0, loud: 0, on: false, told: false, turn: 0, gone: 0, level: 0.0 }
+        Ears { floor: 0.004, before: vec![], said: vec![], quiet: 0, loud: 0, on: false, told: false, turn: 0, gone: 0, long: false, level: 0.0 }
     }
 }
 impl Ears {
@@ -92,19 +94,19 @@ impl Ears {
             }
             self.said = std::mem::take(&mut self.before);
             (self.on, self.quiet, self.told) = (true, 0, false);
-            return Some(Heard::Start);
+            return Some(Heard::Start(self.turn));
         }
         self.said.push(piece.to_vec());
         if speech {
             self.quiet = 0;
-            return std::mem::take(&mut self.told).then_some(Heard::Start);
+            return std::mem::take(&mut self.told).then_some(Heard::Start(self.turn));
         }
         self.quiet += 1;
         if self.quiet == 3 {
             self.told = true;
             return self.pause(false);
         }
-        if self.quiet >= 13 || self.said.len() > 250 {
+        if self.quiet >= 13 || self.said.len() > if self.long { 1000 } else { 250 } {
             return self.finish();
         }
         None
@@ -176,14 +178,14 @@ mod tests {
             assert_eq!(e.feed(&piece(20)), None);
         }
         assert_eq!(e.feed(&piece(3000)), None);
-        assert_eq!(e.feed(&piece(3000)), Some(Heard::Start));
+        assert_eq!(e.feed(&piece(3000)), Some(Heard::Start(0)));
         for _ in 0..10 {
             assert_eq!(e.feed(&piece(3000)), None);
         }
         assert_eq!((e.feed(&piece(20)), e.feed(&piece(20))), (None, None));
         let Some(Heard::Pause(first)) = e.feed(&piece(20)) else { panic!() };
         assert_eq!((first.to(), first.sound.len(), first.last), (18, 18 * PIECE, false));
-        assert_eq!(e.feed(&piece(3000)), Some(Heard::Start), "the person goes on");
+        assert_eq!(e.feed(&piece(3000)), Some(Heard::Start(0)), "the person goes on");
         e.used(first.turn + 1, 18);
         assert_eq!(e.said.len(), 19, "that was another sentence");
         e.used(first.turn, 18);

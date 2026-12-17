@@ -813,7 +813,10 @@ impl Native {
         }
     }
     /// Waits until the app in front and its window stay the same for a moment.
-    pub fn settle(&self) {
+    pub fn settle(&self, go: &dyn Fn() -> bool) {
+        if !permissions().0 {
+            return std::thread::sleep(Duration::from_millis(300)); // it can't be seen
+        }
         let sign = || {
             let f = self.target()?;
             let w = window_of(&El::app(f.processIdentifier()))?;
@@ -822,7 +825,7 @@ impl Native {
         let until = Instant::now() + Duration::from_millis(2500);
         std::thread::sleep(Duration::from_millis(180));
         let mut old = sign();
-        while Instant::now() < until {
+        while Instant::now() < until && go() {
             std::thread::sleep(Duration::from_millis(110));
             let new = sign();
             if new.is_some() && new == old {

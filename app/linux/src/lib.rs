@@ -147,9 +147,9 @@ impl Linux {
         ax.front(self.x.as_ref().and_then(|x| x.pid(x.front()?)))
     }
     /// Waits for the window of a program that was just started, so that the next step does not land in the old one.
-    fn wait_for_opened(&self) -> Option<u32> {
+    fn wait_for_opened(&self, go: &dyn Fn() -> bool) -> Option<u32> {
         let o = self.opening.take()?;
-        while o.at.elapsed() < Duration::from_secs(7) {
+        while o.at.elapsed() < Duration::from_secs(7) && go() {
             let late = o.at.elapsed() > Duration::from_millis(1200);
             let Some(x) = &self.x else {
                 // Wayland does not tell which windows there are
@@ -184,7 +184,7 @@ impl Linux {
         let came_before = self.opening.borrow().as_ref().zip(seen).is_some_and(|(o, s)| s.last.iter().any(|w| !o.windows.contains(w)));
         if came_before {
             self.opening.take();
-        } else if self.wait_for_opened().is_some() {
+        } else if self.wait_for_opened(&|| true).is_some() {
             self.note();
             return;
         }
@@ -591,7 +591,7 @@ impl Linux {
     }
     fn do_it(&self, a: &Act) -> Result<(), String> {
         let ax = self.ax.as_ref().map_err(Clone::clone)?;
-        self.wait_for_opened();
+        self.wait_for_opened(&|| true);
         match a {
             Act::Open(name) => {
                 let app = self.all.iter().find(|a| a.name == *name).ok_or(format!("{name} is not installed"))?;
@@ -720,14 +720,15 @@ impl Linux {
         }
     }
     /// Waits until the window in front stays the same for a moment.
-    pub fn settle(&self) {
+    /// `go`: false as soon as the person stopped everything.
+    pub fn settle(&self, go: &dyn Fn() -> bool) {
         let Ok(ax) = &self.ax else { return };
-        self.wait_for_opened();
+        self.wait_for_opened(go);
         let sign = || if self.is_beside() { self.same() } else { self.ahead(ax) }.map(|(_, w)| (ax.sign(&w), w));
         let until = Instant::now() + Duration::from_millis(3000);
         std::thread::sleep(Duration::from_millis(180));
         let mut old = sign();
-        while Instant::now() < until {
+        while Instant::now() < until && go() {
             std::thread::sleep(Duration::from_millis(120));
             let new = sign();
             if new.is_some() && new == old {

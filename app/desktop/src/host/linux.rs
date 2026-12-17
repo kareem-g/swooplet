@@ -121,7 +121,7 @@ impl Native {
     pub fn end(&self) {
         self.linux.end();
     }
-    pub fn settle(&self) {
-        self.linux.settle()
+    pub fn settle(&self, go: &dyn Fn() -> bool) {
+        self.linux.settle(go)
     }
 }

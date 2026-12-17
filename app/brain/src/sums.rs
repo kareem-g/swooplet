@@ -188,9 +188,39 @@ pub fn wants_result(said: &str) -> bool {
     let s = said.to_lowercase();
     ["work out", "calculate", "compute", "solve", "figure out", "how much", "what is", "what's", "result", "add up"].iter().any(|w| s.contains(w))
 }
+/// A breath inside a sum is heard as a sign: "five hundred, nine times one hundred" and "five hundred? nine times one hundred" are 509 x 100.
+fn joined(t: &str) -> String {
+    const BIG: [&str; 4] = ["hundred", "thousand", "million", "billion"];
+    const SIGNS: [&str; 8] = ["times", "plus", "minus", "divided", "multiplied", "over", "by", "and"];
+    let w: Vec<&str> = t.split(' ').collect();
+    let number = |x: &str| SMALL.contains(&x) || TENS.contains(&x) || x.starts_with(|c: char| c.is_ascii_digit());
+    let mut out: Vec<String> = vec![];
+    for (i, x) in w.iter().enumerate() {
+        let bare = x.trim_end_matches([',', '.', '?', ';']);
+        let next = w.get(i + 1).map_or("", |n| n.trim_end_matches([',', '.', '?', ';']));
+        let breath = bare.len() < x.len() && !next.is_empty() && (SIGNS.contains(&next) || SIGNS.contains(&bare) || (number(next) && (BIG.contains(&bare) || bare.ends_with("00"))));
+        // "500, 9": one number, in two pieces
+        match (breath, bare.parse::<u64>(), next.parse::<u64>()) {
+            (true, Ok(a), Ok(b)) if b > 0 && a % 10u64.pow(b.to_string().len() as u32) == 0 => out.push(format!("\u{1}{a}")),
+            (true, ..) => out.push(bare.into()),
+            _ => out.push((*x).into()),
+        }
+    }
+    for i in 0..out.len() {
+        if let Some(a) = out[i].strip_prefix('\u{1}').and_then(|a| a.parse::<u64>().ok()) {
+            let end = w[i + 1].trim_start_matches(|c: char| c.is_ascii_digit()).to_string();
+            let b: u64 = w[i + 1][..w[i + 1].len() - end.len()].parse().unwrap_or(0);
+            out[i + 1] = format!("{}{end}", a + b);
+            out[i].clear();
+        }
+    }
+    out.retain(|x| !x.is_empty());
+    out.join(" ")
+}
 /// "what is 509 times 100?" gives the sum as it was understood and its result. None: it is not a plain sum.
 pub fn sum(words: &str) -> Option<(String, String)> {
     let low = words.to_lowercase();
+    let low = joined(&low);
     let mut t = low.trim().trim_end_matches(['?', '.', '!', '=', ' ']);
     let mut asked = false;
     while let Some(rest) = ASKS.iter().find_map(|a| t.strip_prefix(a)).filter(|r| !r.starts_with(char::is_alphabetic)) {
@@ -231,7 +261,7 @@ mod tests {
         for (said, want) in [
             ("509 * 100", "50,900"), ("What is 509 times 100?", "50,900"), ("calculate 509x100", "50,900"), ("five hundred and nine times a hundred", "50,900"), ("what's 4197 multiplied by 771", "3,235,887"),
             ("12.5% of 840", "105"), ("what is 15 percent of eighty", "12"), ("1,250 + 750", "2,000"), ("2 + 3 * 4", "14"), ("(2 + 3) * 4", "20"), ("10 / 4", "2.5"), ("what is 10/3?", "about 3.33333333"), ("3 minus 5", "\u{2212}2"),
-            ("0.1 + 0.2", "0.3"), ("2^10", "1,024"), ("12 squared", "144"), ("twenty five plus two thousand three hundred", "2,325"), ("-3 * -2", "6"), ("what does 7 times 8 equal", "56"), ("2 million divided by 4", "500,000"), ("-2^2", "\u{2212}4"), ("2 to the power of 8", "256"),
+            ("0.1 + 0.2", "0.3"), ("2^10", "1,024"), ("12 squared", "144"), ("twenty five plus two thousand three hundred", "2,325"), ("-3 * -2", "6"), ("what does 7 times 8 equal", "56"), ("2 million divided by 4", "500,000"), ("What is five hundred, nine times one hundred?", "50,900"), ("What is five hundred? Nine times one hundred.", "50,900"), ("What is 500, 9 times 100?", "50,900"), ("what is 12, times 15", "180"), ("what is 2,000, plus 5", "2,005"), ("-2^2", "\u{2212}4"), ("2 to the power of 8", "256"),
         ] {
             assert_eq!(sum(said).map(|s| s.1).as_deref(), Some(want), "{said}");
         }

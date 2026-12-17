@@ -14,6 +14,8 @@ pub enum Order {
     Used(u64, usize),
     /// what was said so far does not count any more
     Forget,
+    /// the steps of this sentence are done while it is said: it may take longer
+    Long,
     /// the app makes a sound itself
     Deaf(Duration),
     Sound(Vec<f32>),
@@ -149,6 +151,7 @@ pub fn run(tx: Sender<Order>, orders: Receiver<Order>, news: impl Fn(News)) {
             }
             Order::Used(turn, to) => ears.used(turn, to),
             Order::Forget => ears.reset(),
+            Order::Long => ears.long = true,
             Order::Deaf(t) => deaf = deaf.max(Instant::now() + t),
             Order::Broken(e) => {
                 mic = None;

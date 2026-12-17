@@ -11,11 +11,17 @@ const IDLE: u8 = 0;
 const THINKING: u8 = 1;
 const ACTING: u8 = 2;
 
+fn now() -> u64 {
+    static FROM: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    FROM.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
 /// Stops what is running, from any thread.
 #[derive(Clone, Default)]
 pub struct Stopper(Arc<Inner>);
 #[derive(Default)]
 struct Inner {
+    /// until when nothing new is begun, in milliseconds since the first use
+    held: AtomicU64,
     job: AtomicU64,
     phase: AtomicU8,
     line: Mutex<Option<TcpStream>>,
@@ -26,9 +32,24 @@ impl Stopper {
             let _ = s.shutdown(Shutdown::Both);
         }
     }
+    /// The person talks while something is being done: nothing new begins until it is clear what they want. It goes on by itself
+    /// after a few seconds, so a noise can't block anything.
+    pub fn hold(&self) {
+        if self.busy() {
+            self.0.held.store(now() + 5000, SeqCst);
+        }
+    }
+    pub fn go_on(&self) {
+        self.0.held.store(0, SeqCst);
+    }
+    /// Something is being carried out right now.
+    pub fn busy(&self) -> bool {
+        self.0.phase.load(SeqCst) == ACTING
+    }
     /// Stops everything (escape key, stop button).
     pub fn stop(&self) {
         self.0.job.fetch_add(1, SeqCst);
+        self.go_on();
         self.hang_up();
     }
     /// The person went on talking: forget the answer, unless it is already being done.
@@ -46,6 +67,7 @@ impl Stopper {
         }
     }
     pub(crate) fn begin(&self) -> u64 {
+        self.go_on();
         self.0.phase.store(THINKING, SeqCst);
         self.0.job.fetch_add(1, SeqCst) + 1
     }
@@ -59,7 +81,11 @@ impl Stopper {
     pub(crate) fn job(&self) -> u64 {
         self.0.job.load(SeqCst)
     }
+    /// Is this job still wanted? Waits while everything is held.
     pub(crate) fn alive(&self, job: u64) -> bool {
+        while self.job() == job && now() < self.0.held.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(8));
+        }
         self.job() == job
     }
 }

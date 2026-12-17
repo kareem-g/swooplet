@@ -27,8 +27,8 @@ pub struct Live {
     parts: Sender<Part>,
 }
 impl Live {
-    /// `folders`: where its files may be. `show` gets the words whenever they change.
-    pub fn start(folders: Vec<PathBuf>, show: impl Fn(&Words) + Send + 'static) -> Live {
+    /// `folders`: where its files may be. `tell` gets the sentence, the words so far, and whether they changed, every 80 ms.
+    pub fn start(folders: Vec<PathBuf>, tell: impl Fn((u64, usize), &Words, bool) + Send + 'static) -> Live {
         let (parts, rx) = channel();
         let live = Live { bird: Arc::default(), now: Arc::default(), parts };
         let (bird, now) = (live.bird.clone(), live.now.clone());
@@ -36,7 +36,7 @@ impl Live {
             let b = folders.iter().find_map(|f| Bird::load(f).ok()).map(Arc::new);
             let _ = bird.set(b.clone());
             if let Some(b) = b {
-                listen(b, rx, &now, show);
+                listen(b, rx, &now, tell);
             }
         });
         live
@@ -57,7 +57,7 @@ impl Live {
         Some(Stream::all(b.clone(), &s.sound).text)
     }
 }
-fn listen(b: Arc<Bird>, rx: Receiver<Part>, now: &Mutex<Now>, show: impl Fn(&Words)) {
+fn listen(b: Arc<Bird>, rx: Receiver<Part>, now: &Mutex<Now>, tell: impl Fn((u64, usize), &Words, bool)) {
     let mut s = Stream::new(b.clone());
     let mut n = Now::default();
     while let Ok(mut p) = rx.recv() {
@@ -80,8 +80,8 @@ fn listen(b: Arc<Bird>, rx: Receiver<Part>, now: &Mutex<Now>, show: impl Fn(&Wor
         let new = w != n.words;
         n.words = w.clone();
         *now.lock().unwrap() = Now { words: w.clone(), ..n };
-        if new && !w.text.is_empty() {
-            show(&w);
+        if !w.text.is_empty() {
+            tell((n.turn, n.from), &w, new);
         }
     }
 }
@@ -97,7 +97,7 @@ mod tests {
         let all: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
         let sound = |i: usize| -> Vec<i16> { all[i]["sound"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap() as i16).collect() };
         let (tx, rx) = channel();
-        let live = Live::start(vec!["/nowhere".into(), concat!(env!("CARGO_MANIFEST_DIR"), "/voice").into()], move |w| drop(tx.send(w.clone())));
+        let live = Live::start(vec!["/nowhere".into(), concat!(env!("CARGO_MANIFEST_DIR"), "/voice").into()], move |_, w, new| if new { drop(tx.send(w.clone())) });
         for (turn, i) in [(1, 3), (2, 8)] {
             let x = sound(i);
             let x = &x[..x.len() / PIECE * PIECE];

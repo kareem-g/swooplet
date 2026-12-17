@@ -39,6 +39,8 @@ This is the trial model on a small GitHub computer without a graphics chip, so i
 - **A small glass popup** at the bottom of the screen. Press **Ctrl+Alt+Space** (Mac: **Option+Space**), then talk or type.
 - **Tap** the keys to open and close it, or **hold** them, talk, and let go.
 - **It listens while you speak.** Your words appear live, and the next words are guessed in grey.
+- **It begins before you finish.** In "open the calculator, then open Chess, then …" the calculator opens while you are still talking.
+- **Change your mind in mid-sentence.** "Stop", "cancel", "never mind", "hold on", "no, don't do that" stop everything. "No wait, open Notes instead" and "open Chess, I mean the calculator" do the other thing. It pauses as soon as you talk over it.
 - **A panel above the popup** answers questions, with a small picture of what it looked at. Ask a follow-up and it remembers the last answer. For long tasks, the panel ticks off each step.
 - **It asks first** before it deletes, sends, buys or publishes something. Answer with the buttons or just say "yes" or "no".
 - **It can work in the background** (switch it on in the settings). You keep your mouse, your keyboard and the window you are in, and Swooplet works beside you in another one.

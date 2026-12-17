@@ -37,6 +37,8 @@
   }
   /** s: {at, state: now | done | wrong, text} */
   function step(s) { const x = (steps[s.at] ||= { text: "" }); x.state = s.state; if (s.text) x.text = s.text; paint(); }
+  /** More steps while the person is still talking. c: {ask, steps} */
+  function more(c) { if (!steps.length) return; $("ask").textContent = c.ask; c.steps.slice(steps.length).forEach((text) => steps.push({ text, state: "later" })); paint(); }
   function end() { steps.forEach((s) => { if (s.state === "now") s.state = "later"; }); worked(false); paint(); }
   function answer(a) {
     $("answer").replaceChildren(...read(a.text)); $("answer").className = a.finished ? "" : "coming"; if (open && steps.length < 2) show(false); // the answer matters more than how it was found
@@ -51,7 +53,7 @@
   addEventListener("keydown", (e) => { if (e.key === "Escape" && T) T.core.invoke("hide"); });
 
   if (T) {
-    for (const [name, f] of Object.entries({ card: begin, step, answer, sources, end })) T.event.listen(name, (e) => f(e.payload));
+    for (const [name, f] of Object.entries({ card: begin, more, step, answer, sources, end })) T.event.listen(name, (e) => f(e.payload));
     T.event.listen("seen", (e) => { $("seen").onload = fit; $("seen").src = e.payload; $("seen").hidden = false; });
     // Rust sends one picture of the biggest place the panel can take; the lower part of it is what is behind it now
     let back = null;

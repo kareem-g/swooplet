@@ -1,6 +1,7 @@
 //! Turns what the person said into actions.
 use crate::ink::{Drawing, Ink, Shape, Target, ink};
 use crate::mind::{Ask, Mind};
+use crate::flow::{Line, Next};
 use crate::net::{Hint, Stopper};
 use crate::sums::{is_sum, sum, wants_result};
 use crate::web::{Page, Web, about_the_world, asks_to_search, for_model};
@@ -69,7 +70,8 @@ pub trait Host {
     fn pen(&self);
     fn mouse(&self) -> (f64, f64);
     /// Waits until the screen stops changing, for a moment at most.
-    fn settle(&self);
+    /// `go`: false as soon as the person stopped everything.
+    fn settle(&self, go: &dyn Fn() -> bool);
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -92,6 +94,8 @@ pub trait Tell {
     fn answer(&self, text: &str, finished: bool);
     /// A question or a long task begins: what was asked and what will be done, for the panel.
     fn plan(&self, _ask: &str, _steps: &[String]) {}
+    /// The person is still talking: these are all steps so far.
+    fn more(&self, _steps: &[String]) {}
     /// How a step of the plan is going. `text`: what was done, or why not.
     fn step(&self, _at: usize, _how: Progress, _text: &str) {}
     /// The picture of the screen (JPEG in base64) that the answer is about.
@@ -167,6 +171,10 @@ pub struct Brain<H: Host, T: Tell> {
     alone: bool,
     /// the last question, its answer and when that was
     before: Option<(String, String, Instant)>,
+    /// the steps that are still being said
+    line: Option<Line>,
+    /// what is being done now
+    now: u64,
 }
 struct Stop(String);
 impl From<String> for Stop {
@@ -178,7 +186,7 @@ type Go = Result<bool, Stop>;
 
 impl<H: Host, T: Tell> Brain<H, T> {
     pub fn new(host: H, tell: T, mind: Option<Mind>) -> Self {
-        Brain { host, tell, mind, options: Options::default(), web: None, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), did: vec![], drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None }
+        Brain { host, tell, mind, options: Options::default(), web: None, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), did: vec![], drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0 }
     }
     fn see_screen(&mut self) {
         if let Some(s) = self.host.screen() {
@@ -203,19 +211,35 @@ impl<H: Host, T: Tell> Brain<H, T> {
         self.mind.as_ref().ok_or_else(|| self.missing.clone())
     }
     pub fn run(&mut self, said: &Said) -> Outcome {
+        self.whole(true, |me, job| me.one(said, 0, job))
+    }
+    /// Does the steps of a sentence that is still being said.
+    pub fn follow(&mut self, line: &Line) -> Outcome {
+        let o = match line.only() {
+            Some(one) => self.run(&Said::Text(one)),
+            None => {
+                self.line = Some(line.clone());
+                self.whole(false, |me, job| if me.stopper.acting(job) { me.along(line, job) } else { Ok(false) })
+            }
+        };
+        self.line = None;
+        line.leave();
+        o
+    }
+    fn whole(&mut self, alone: bool, work: impl FnOnce(&mut Self, u64) -> Go) -> Outcome {
         let job = self.stopper.begin();
         let t = Instant::now();
         self.did.clear();
-        self.alone = true;
+        (self.alone, self.now) = (alone, job);
         if std::mem::take(&mut self.pointing) {
             self.host.draw(&self.drawn);
         }
         self.host.begin();
-        let r = self.one(said, 0, job);
+        let r = work(self, job);
         self.host.end();
         self.stopper.end();
         match r {
-            _ if !self.stopper.alive(job) => Outcome::Stopped,
+            _ if self.stopper.job() != job => Outcome::Stopped,
             Ok(false) if self.did.is_empty() => Outcome::Wait,
             Ok(_) => {
                 self.tell.done(&self.did, t.elapsed().as_secs_f64());
@@ -310,42 +334,78 @@ impl<H: Host, T: Tell> Brain<H, T> {
         if deep == 0 && !self.stopper.acting(job) {
             return Ok(false);
         }
-        let top = deep == 0;
-        if top {
+        if deep == 0 {
             self.tell.plan(&parts.join(", then "), parts);
         }
         for (i, p) in parts.iter().enumerate() {
-            if i > 0 {
-                self.host.settle();
-            }
-            let before = self.did.len();
-            if top {
-                self.tell.step(i, Progress::Now, "");
-            }
-            let ok = if self.stopper.alive(job) { self.one(&Said::Text(p.clone()), deep + 1, job) } else { Ok(false) };
-            if top {
-                match &ok {
-                    Err(Stop(why)) => self.tell.step(i, Progress::Wrong, why),
-                    Ok(_) if self.did.len() > before => self.tell.step(i, Progress::Done, &self.did[before..].join(", ")),
-                    Ok(_) => {}
-                }
-            }
-            let ok = ok?;
-            if !self.stopper.alive(job) {
+            if !self.part(i, p, deep == 0, deep, job)? {
                 return Ok(false);
-            }
-            if self.did.len() == before {
-                let why = format!("I don't know how to do this step: {p}");
-                if top {
-                    self.tell.step(i, Progress::Wrong, &why);
-                }
-                return Err(Stop(why));
-            }
-            if !ok || self.did.last().is_some_and(|d| d == LEFT) {
-                return Ok(false); // the person said no, or the rest was not understood
             }
         }
         Ok(true)
+    }
+    /// Steps that arrive while the person is still talking.
+    fn along(&mut self, line: &Line, job: u64) -> Go {
+        let mut shown = false;
+        let stopper = self.stopper.clone();
+        while let Some(n) = line.next(|| stopper.job() == job) {
+            let (i, p) = match n {
+                Next::Step(i, p) => (i, p),
+                Next::Maybe(p) => {
+                    // after a short pause, only what a rule knows is surely a whole step
+                    self.see_screen();
+                    let known = !risky(&p) && !ends(&p) && reflex(&p, &self.list.rows, &self.screen.all_apps).is_some_and(|r| !matches!(r, Reflex::Empty | Reflex::Do(Step::Tell)));
+                    match known.then(|| line.take(&p)) {
+                        Some(Some(i)) => (i, p),
+                        Some(None) => continue, // the person went on talking
+                        None => {
+                            line.not_yet(&p);
+                            continue;
+                        }
+                    }
+                }
+            };
+            if !std::mem::replace(&mut shown, true) {
+                let all = line.all();
+                self.tell.plan(&all.join(", then "), &all);
+                line.show();
+            }
+            self.tell.more(&line.all());
+            if !self.part(i, &p, true, 0, job)? {
+                return Ok(false);
+            }
+        }
+        Ok(shown)
+    }
+    /// One step of a long request. False: the rest is left alone.
+    fn part(&mut self, i: usize, p: &str, top: bool, deep: u32, job: u64) -> Go {
+        if i > 0 {
+            self.host.settle(&|| self.stopper.job() == job);
+        }
+        let before = self.did.len();
+        if top {
+            self.tell.step(i, Progress::Now, "");
+        }
+        let ok = if self.stopper.alive(job) { self.one(&Said::Text(p.into()), deep + 1, job) } else { Ok(false) };
+        if top {
+            match &ok {
+                Err(Stop(why)) => self.tell.step(i, Progress::Wrong, why),
+                Ok(_) if self.did.len() > before => self.tell.step(i, Progress::Done, &self.did[before..].join(", ")),
+                Ok(_) => {}
+            }
+        }
+        let ok = ok?;
+        if self.stopper.job() != job {
+            return Ok(false);
+        }
+        if self.did.len() == before {
+            let why = format!("I don't know how to do this step: {p}");
+            if top {
+                self.tell.step(i, Progress::Wrong, &why);
+            }
+            return Err(Stop(why));
+        }
+        Ok(ok && self.did.last().is_none_or(|d| d != LEFT)) // the person said no, or the rest was not understood
     }
     fn act(&mut self, a: Act) -> Result<(), String> {
         self.did.push(in_words(&a));
@@ -359,8 +419,15 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         Ok(())
     }
+    /// Asks the person. While they are still talking, the question waits: the rest of the sentence would be taken for the answer.
+    fn ask(&self, what: &str) -> bool {
+        if let Some(l) = &self.line {
+            l.until_over(|| self.stopper.job() == self.now);
+        }
+        self.stopper.alive(self.now) && self.tell.confirm(what)
+    }
     fn sure(&mut self, what: &str) -> bool {
-        if !self.options.careful || self.options.practice || !risky(what) || self.tell.confirm(what) {
+        if !self.options.careful || self.options.practice || !risky(what) || self.ask(what) {
             return true;
         }
         self.did.push(LEFT.into());
@@ -368,7 +435,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
     }
     /// The model may close something only when the person spoke about it. Otherwise Swooplet asks.
     fn sure_to_end(&mut self, what: &str, name: &str, said: &Said) -> bool {
-        if self.options.practice || !ends(what) || wants_to_end(said.words()) || self.tell.confirm(name) {
+        if self.options.practice || !ends(what) || wants_to_end(said.words()) || self.ask(name) {
             return true;
         }
         self.did.push(LEFT.into());
@@ -473,7 +540,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 if deep > MOST {
                     return Err(Stop("That has too many steps for me".into()));
                 }
-                self.host.settle();
+                self.host.settle(&|| self.stopper.job() == job);
                 if !self.stopper.alive(job) {
                     return Ok(false);
                 }
@@ -531,7 +598,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
         if (sure == Sure::Maybe || opens) && !self.options.practice {
             // better to show the place and ask than to click on something else
             self.point(Spot::At(x, y), "");
-            let yes = self.tell.confirm("Is it this?");
+            let yes = self.ask("Is it this?");
             self.host.draw(&self.drawn);
             self.pointing = false;
             if !yes {
@@ -825,7 +892,7 @@ mod tests {
         fn draw(&self, m: &[Mark]) {
             *self.marks.borrow_mut() = m.to_vec();
         }
-        fn settle(&self) {}
+        fn settle(&self, _: &dyn Fn() -> bool) {}
         fn pen(&self) {}
         fn mouse(&self) -> (f64, f64) {
             (5.0, 6.0)
@@ -963,6 +1030,52 @@ mod tests {
             let o = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m))).run(&said(last));
             assert_eq!((o, p.did.borrow().len(), seen.lock().unwrap().len()), if last { (Outcome::Done, 3, 0) } else { (Outcome::Wait, 0, 0) });
         }
+    }
+    /// Does steps that arrive one by one, 60 ms apart. `!` stops everything, `~` holds it for 120 ms.
+    fn talk(steps: &[&'static str], yes: bool) -> (Outcome, std::rc::Rc<Pretend>) {
+        let (m, _) = pretend(vec![]);
+        let p = std::rc::Rc::new(Pretend { yes, ..Default::default() });
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        let (line, stopper, steps) = (Line::default(), b.stopper.clone(), steps.to_vec());
+        let l = line.clone();
+        std::thread::spawn(move || {
+            for s in steps {
+                std::thread::sleep(Duration::from_millis(60));
+                match s {
+                    "!" => stopper.stop(),
+                    "~" => {
+                        stopper.hold();
+                        l.push("save it".into());
+                        std::thread::sleep(Duration::from_millis(120));
+                        stopper.go_on();
+                    }
+                    s => l.push(s.into()),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            l.end();
+        });
+        (b.follow(&line), p)
+    }
+    #[test]
+    fn steps_while_the_person_still_talks() {
+        let (o, p) = talk(&["open notes", "scroll down", "save it"], false);
+        assert_eq!((o, p.did.borrow().len()), (Outcome::Done, 3));
+        assert_eq!(p.panel.borrow().iter().filter(|l| l.contains("Done")).count(), 3, "{:?}", p.panel.borrow());
+        let (o, p) = talk(&["open notes", "!", "save it"], false);
+        assert_eq!((o, p.did.borrow().len()), (Outcome::Stopped, 1));
+        let t = Instant::now();
+        let (o, p) = talk(&["open notes", "~"], false);
+        assert_eq!((o, p.did.borrow().len(), t.elapsed() >= Duration::from_millis(240)), (Outcome::Done, 2, true));
+    }
+    #[test]
+    fn asks_only_when_the_sentence_is_over() {
+        let (o, p) = talk(&["open notes", "click delete", "save it"], true);
+        assert_eq!((o, p.did.borrow().len(), p.asked.borrow().clone()), (Outcome::Done, 3, vec!["Delete".to_string()]));
+        let (o, p) = talk(&["open notes", "click delete", "save it"], false);
+        assert_eq!((o, p.did.borrow().len()), (Outcome::Done, 1), "after a no, the rest is left alone");
+        let (o, p) = talk(&["click delete", "!"], true);
+        assert_eq!((o, p.did.borrow().len(), p.asked.borrow().len()), (Outcome::Stopped, 0, 0));
     }
     #[test]
     fn asks_before_opening_something_it_only_sees() {

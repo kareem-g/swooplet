@@ -126,7 +126,7 @@ impl Host for Computer {
     fn mouse(&self) -> (f64, f64) {
         self.native.mouse()
     }
-    fn settle(&self) {
-        self.native.settle()
+    fn settle(&self, go: &dyn Fn() -> bool) {
+        self.native.settle(go)
     }
 }

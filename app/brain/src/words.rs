@@ -339,19 +339,33 @@ pub fn enter_sends(app: &str) -> bool {
 
 // ---------- things that are asked about first ----------
 
+const VERBS: [&str; 49] = [
+    "open", "launch", "start", "click", "double", "right", "press", "hit", "tap", "type", "write", "enter", "scroll", "go", "save", "select", "copy", "paste", "cut", "undo", "redo", "close", "minimize", "maximize", "move", "drag", "put", "set", "turn", "switch", "search", "find",
+    "draw", "circle", "point", "show", "tell", "read", "make", "add", "delete", "clear", "play", "pause", "choose", "check", "work", "calculate", "look",
+];
+/// The action that a word stands for: "open", and also "opened", which is often heard instead.
+pub(crate) fn verb(word: &str) -> Option<&'static str> {
+    let is = |w: &str| VERBS.iter().find(|v| **v == w).copied();
+    is(word).or_else(|| word.strip_suffix("ed").and_then(is)).or_else(|| word.strip_suffix('d').filter(|w| w.ends_with('e')).and_then(is))
+}
+/// Does this step write something? Its words stay together.
+pub(crate) fn writes(part: &str) -> bool {
+    let part = part.to_lowercase();
+    ["type", "write", "make", "draft", "compose", "search", "tell", "note"].iter().any(|v| part.starts_with(v) || part.contains(&format!(" {v} ")))
+}
 /// Splits a long request into its steps: "open notes, then type hi and then save it". Words that should be typed or written
 /// stay together unless "then" and a new action follow.
 pub fn steps_in(said: &str) -> Vec<String> {
-    const VERBS: [&str; 48] = [
-        "open", "launch", "start", "click", "double", "right", "press", "hit", "tap", "type", "write", "enter", "scroll", "go", "save", "select", "copy", "paste", "cut", "undo", "redo", "close", "minimize", "maximize", "move", "drag", "put", "set", "turn", "switch", "search", "find",
-        "draw", "circle", "point", "show", "tell", "read", "make", "add", "delete", "clear", "play", "pause", "choose", "check", "work", "calculate",
-    ];
+    steps_at(said).into_iter().map(|p| p.1).collect()
+}
+/// The steps and where each of them begins.
+pub(crate) fn steps_at(said: &str) -> Vec<(usize, String)> {
     let lower = said.to_lowercase();
     if lower.len() != said.len() {
-        return vec![said.trim().into()]; // places in the two texts would not match
+        return vec![(0, said.trim().into())]; // places in the two texts would not match
     }
-    let verb = |s: &str| s.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty()).is_some_and(|w| VERBS.contains(&w));
-    let (mut out, mut from, mut at): (Vec<String>, usize, usize) = (vec![], 0, 0);
+    let acts = |s: &str| s.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty()).is_some_and(|w| VERBS.contains(&w));
+    let (mut out, mut from, mut at): (Vec<(usize, String)>, usize, usize) = (vec![], 0, 0);
     while at < said.len() {
         let rest = &lower[at..];
         // the longest way to say it comes first
@@ -361,17 +375,17 @@ pub fn steps_in(said: &str) -> Vec<String> {
             continue;
         };
         let part = lower[from..at].trim();
-        let words = ["type", "write", "make", "draft", "compose", "search", "tell", "note"].iter().any(|v| part.starts_with(v) || part.contains(&format!(" {v} ")));
+        let words = writes(part);
         let strong = g.contains("then") || g.contains("after that") || g.contains("finally");
         let next = rest[g.len()..].trim_start_matches(|c: char| !c.is_alphanumeric());
-        if !part.is_empty() && verb(next) && (strong || !words) {
-            out.push(said[from..at].trim().into());
+        if !part.is_empty() && acts(next) && (strong || !words) {
+            out.push((from, said[from..at].trim().into()));
             from = at + g.len();
         }
         at += g.len() - 1; // the blank at the end may begin the next gap
     }
-    out.push(said[from..].trim().into());
-    out.retain(|p| !p.is_empty());
+    out.push((from, said[from..].trim().into()));
+    out.retain(|p| !p.1.is_empty());
     out
 }
 fn plain_words(s: &str) -> String {
@@ -480,10 +494,13 @@ fn to_the_end(t: &str) -> &'static str {
 pub fn reflex(said: &str, rows: &[Row], all_apps: &[String]) -> Option<Reflex> {
     let t = said.to_lowercase().replace(", ", " ");
     let mut t = t.trim().trim_end_matches(['.', '!', ',']).trim();
-    for p in ["hey ", "okay ", "ok ", "so ", "now ", "please ", "can you ", "could you "] {
+    for p in ["and ", "then ", "also ", "hey ", "okay ", "ok ", "so ", "now ", "please ", "can you ", "could you "] {
         t = t.strip_prefix(p).unwrap_or(t).trim_start_matches([',', ' ']);
     }
     t = t.strip_suffix(" please").unwrap_or(t).trim_end_matches(',');
+    if !t.starts_with("type ") && !t.starts_with("write ") {
+        t = t.strip_suffix(" instead").unwrap_or(t).trim_end_matches(','); // "no wait, open notes instead"
+    }
     let line = match t {
         "scroll down" => "scroll down 5",
         "scroll up" => "scroll up 5",
@@ -667,6 +684,7 @@ mod tests {
         let r = |s: &str| reflex(s, &l.rows, &screen().all_apps);
         assert_eq!(r("Hey, open Spotify"), Some(Reflex::Open("Spotify".into())));
         assert_eq!(r("open the calendar app"), Some(Reflex::Open("Calendar".into())));
+        assert_eq!(r("open the calendar instead."), Some(Reflex::Open("Calendar".into())));
         assert_eq!(r("scroll down please"), Some(Reflex::Do(Step::Scroll("down".into(), 5))));
         assert_eq!(r("turn the subtitles on"), None);
         assert_eq!(r("click on the subtitles"), Some(Reflex::Do(Step::Click(How::Click, To::Row(5)))));

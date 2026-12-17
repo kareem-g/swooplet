@@ -43,5 +43,5 @@ impl Native {
     }
     pub fn begin(&self, _: bool) {}
     pub fn end(&self) {}
-    pub fn settle(&self) {}
+    pub fn settle(&self, _go: &dyn Fn() -> bool) {}
 }

@@ -43,7 +43,13 @@ addEventListener("pointermove", (e) => { if (!path) return; for (const q of e.ge
 addEventListener("pointerup", () => (path = null));
 addEventListener("keydown", (e) => { if (!pen) return; if (e.key === "Escape" || e.key === "Enter") penOn(false); else if (e.key === "z" && (e.metaKey || e.ctrlKey)) ink.lastChild?.remove(); });
 
-if (T) { T.event.listen("draw", (e) => draw(e.payload)); T.event.listen("pen", () => penOn(true)); T.core.invoke("ready"); }
+if (T) { 
+  // a window that is still hidden paints nothing, and the first time macOS then shows it empty: draw again as soon as it can be seen
+  let last = [], unseen = false;
+  const seen = () => requestAnimationFrame(() => requestAnimationFrame(() => T.core.invoke("drawn", { count: last.length })));
+  const now = (marks) => { last = marks; unseen = document.hidden && marks.length > 0; draw(marks); if (!unseen) seen(); };
+  addEventListener("visibilitychange", () => { if (document.hidden || !unseen) return; old = new Set(); now(last); });
+  T.event.listen("draw", (e) => now(e.payload)); T.event.listen("pen", () => penOn(true)); T.core.invoke("ready"); }
 else {
   const w = innerWidth, h = innerHeight;
   draw([{ shape: "arrow", x: 120, y: 80, w: 90, h: 30, label: "", color: "red" }, { shape: "circle", x: 420, y: 80, w: 120, h: 32, label: "", color: "blue" }, { shape: "box", x: 700, y: 80, w: 160, h: 40, label: "", color: "green" }, { shape: "point", x: 160, y: 330, w: 110, h: 32, label: "Save", color: "blue" }, { shape: "text", x: w / 2, y: h * 0.5, w: 0, h: 0, label: "Click here first", color: "orange" },

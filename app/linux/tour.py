@@ -236,12 +236,12 @@ if film:
     def clip(a, b, fast, top, low, colour="white"):
         i = len(parts); f = f"{tmp}/p{i:03d}.mp4"; long_ = max(0.2, b - a)
         for n, t in (("a", top), ("b", low)): open(f"{tmp}/{n}{i}.txt", "w").write(t)
-        v = f"setpts=(PTS-STARTPTS)/{fast},fps=24,pad=1280:896:0:96:color=0x15171c,drawtext=fontfile={font % '-Bold'}:textfile={tmp}/a{i}.txt:x=28:y=18:fontsize=26:fontcolor=white,drawtext=fontfile={font % ''}:textfile={tmp}/b{i}.txt:x=28:y=58:fontsize=19:fontcolor={colour},format=yuv420p"
+        v = f"setpts=(PTS-STARTPTS)/{fast},fps=24,pad=1280:896:0:96:color=0x15171c,drawtext=fontfile={font % '-Bold'}:textfile={tmp}/a{i}.txt:expansion=none:x=28:y=18:fontsize=26:fontcolor=white,drawtext=fontfile={font % ''}:textfile={tmp}/b{i}.txt:expansion=none:x=28:y=58:fontsize=19:fontcolor={colour},format=yuv420p"
         sound = "asetpts=PTS-STARTPTS" if fast == 1 else "volume=0"
         sp.run(["ffmpeg", "-loglevel", "error", "-y", "-ss", f"{a:.2f}", "-t", f"{long_:.2f}", "-i", raw, "-vf", v, "-af", f"{sound},aresample=44100,apad", "-t", f"{long_ / fast:.2f}", "-c:v", "libx264", "-crf", "23", "-preset", "fast", "-c:a", "aac", "-ac", "2", f], check=True); parts.append(f)
     def card(text, secs=4):
         i = len(parts); f = f"{tmp}/p{i:03d}.mp4"; open(f"{tmp}/c{i}.txt", "w").write(text)
-        sp.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=0x15171c:s=1280x896:r=24", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-vf", f"drawtext=fontfile={font % ''}:textfile={tmp}/c{i}.txt:x=90:y=(h-text_h)/2:fontsize=30:line_spacing=16:fontcolor=white,format=yuv420p", "-t", str(secs), "-c:v", "libx264", "-crf", "23", "-c:a", "aac", f], check=True); parts.append(f)
+        sp.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=0x15171c:s=1280x896:r=24", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-vf", f"drawtext=fontfile={font % ''}:textfile={tmp}/c{i}.txt:expansion=none:x=90:y=(h-text_h)/2:fontsize=30:line_spacing=16:fontcolor=white,format=yuv420p", "-t", str(secs), "-c:v", "libx264", "-crf", "23", "-c:a", "aac", f], check=True); parts.append(f)
     off = 0.0
     good = lambda k: f"{sum(r['ok'] for r in R if r['kind'] == k)} of {sum(r['kind'] == k for r in R)}"
     card("Swooplet - test with the trial model\n\nEverything here runs offline on a small GitHub computer\nwithout a graphics chip, so the model is slow.\nWaiting is sped up. The real time is always shown.", 6)
@@ -252,6 +252,6 @@ if film:
         clip(r["t0"] - off, r["t1"] - off, 1, top, f"The person {how}: {q}")
         clip(r["t1"] - off, r["t2"] - off, fast, top, f"{q}" if fast == 1 else f"Working, shown {fast:g} times faster")
         clip(r["t2"] - off, r["t3"] - off, 1, top, f"{'Worked' if r['ok'] else 'Went wrong'}. It took {r['took']:g} s here", "0x7ee2a8" if r["ok"] else "0xff9b8f")
-    card(f"Everyday commands: {good('one')} worked\nLong tasks: {good('long')} worked\nIn the background: {good('beside')} worked\n\nTrial model. The final one is still training.", 5)
+    card(f"Everyday commands: {good('one')} worked\nLong tasks: {good('long')} worked\nIn the background: {good('beside')} worked\n\nTrial model. A better one was still training when this was made.", 5)
     open(f"{tmp}/all.txt", "w").write("".join(f"file '{p}'\n" for p in parts))
     sp.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", f"{tmp}/all.txt", "-c", "copy", "-movflags", "+faststart", f"{out}/film.mp4"], check=True); print("film:", os.path.getsize(f"{out}/film.mp4") // 1000000, "MB")

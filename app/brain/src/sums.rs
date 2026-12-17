@@ -179,6 +179,15 @@ fn work(b: &[Bit], at: &mut usize, level: u8) -> Option<Num> {
         a = match o { '+' => a.add(n)?, '-' => a.add(n.mul(Num(-1, 1))?)?, '*' => a.mul(n)?, _ => a.mul(Num::new(n.1, n.0)?)? };
     }
 }
+/// Is this nothing but a sum, such as "12+30"?
+pub fn is_sum(t: &str) -> bool {
+    t.chars().all(|c| c.is_ascii_digit() || " .,+-*/()^\u{d7}\u{f7}\u{2212}".contains(c)) && sum(&format!("what is {t}")).is_some()
+}
+/// Do these words ask for the result of a sum?
+pub fn wants_result(said: &str) -> bool {
+    let s = said.to_lowercase();
+    ["work out", "calculate", "compute", "solve", "figure out", "how much", "what is", "what's", "result", "add up"].iter().any(|w| s.contains(w))
+}
 /// "what is 509 times 100?" gives the sum as it was understood and its result. None: it is not a plain sum.
 pub fn sum(words: &str) -> Option<(String, String)> {
     let low = words.to_lowercase();
@@ -212,6 +221,11 @@ pub fn sum(words: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn plain_sums() {
+        assert!(is_sum("12+30") && is_sum("4 \u{d7} (2 + 1)"));
+        assert!(!is_sum("12+30=") && !is_sum("42") && !is_sum("Buy 2 + 1 free"));
+    }
     #[test]
     fn sums() {
         for (said, want) in [

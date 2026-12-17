@@ -2,7 +2,7 @@
 use crate::ink::{Drawing, Ink, Shape, Target, ink};
 use crate::mind::{Ask, Mind};
 use crate::net::Stopper;
-use crate::sums::sum;
+use crate::sums::{is_sum, sum, wants_result};
 use crate::words::*;
 use std::time::{Duration, Instant};
 
@@ -389,7 +389,14 @@ impl<H: Host, T: Tell> Brain<H, T> {
             }
             Step::Click(_, To::Point(..)) | Step::Drag(..) | Step::Look => return self.see(said, deep, job),
             Step::Scroll(way, by) => self.act(Act::Scroll(way.clone(), *by))?,
-            Step::Type(t) => self.act(Act::Type(t.clone(), false))?,
+            Step::Type(t) => {
+                self.act(Act::Type(t.clone(), false))?;
+                // "work out 12 plus 30" wants the result, not only the sum on the display
+                let calculator = |s: &str| s.to_lowercase().contains("calculator");
+                if is_sum(t) && wants_result(said.words()) && (calculator(&self.screen.app) || self.did.iter().any(|d| d.starts_with("Opened") && calculator(d))) {
+                    self.act(Act::Key("enter".into(), 1))?;
+                }
+            }
             Step::Key(k, n) => {
                 let k = shortcut(k, self.host.platform());
                 if (k.ends_with("enter") || k.ends_with("delete") || k.ends_with("backspace")) && !self.sure(said.words()) {
@@ -688,6 +695,8 @@ mod tests {
 
     #[derive(Default)]
     struct Pretend {
+        /// programs that are open besides Notes
+        more: Vec<String>,
         panel: RefCell<Vec<String>>,
         did: RefCell<Vec<Act>>,
         marks: RefCell<Vec<Mark>>,
@@ -707,7 +716,7 @@ mod tests {
                 items: vec![i(1, "button", "Save", ""), i(2, "button", "Delete", ""), i(3, "checkbox", "Dark mode", "off"), i(4, "link", "More", ""), i(5, "link", "More", "")],
                 menus: vec!["Format > Bold".into()],
                 all_apps: vec!["Notes".into()],
-                apps: vec!["Notes".into()],
+                apps: [vec!["Notes".into()], self.more.clone()].concat(),
                 size: (1000.0, 800.0),
                 scale: 2.0,
                 ..Default::default()
@@ -782,6 +791,18 @@ mod tests {
         assert_eq!((p.did.borrow().clone(), seen.len()), (vec![key("cmd+a")], 0));
         let (_, p, _) = go("delete everything", vec![], true);
         assert_eq!(*p.did.borrow(), [key("cmd+a"), key("delete")]);
+    }
+    #[test]
+    fn works_a_sum_out_in_the_calculator() {
+        let typed = |s: &str| Act::Type(s.into(), false);
+        let go = |said: &str| {
+            let (m, _) = pretend(vec!["click 007\ntype 12+30"]);
+            let p = std::rc::Rc::new(Pretend { more: vec!["Calculator".into()], ..Default::default() });
+            Brain::new(p.clone(), p.clone(), Some(Mind::Local(m))).run(&Said::Text(said.into()));
+            p.did.borrow().clone()
+        };
+        assert_eq!(go("open the calculator and work out 12 plus 30"), [Act::Open("Calculator".into()), typed("12+30"), key("enter")]);
+        assert_eq!(go("open the calculator and type 12+30").last(), Some(&typed("12+30")), "only what was asked for");
     }
     #[test]
     fn sums_need_no_model() {

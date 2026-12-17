@@ -477,6 +477,37 @@ pub enum Reflex {
     /// select everything and delete it
     Empty,
 }
+/// How many letters have to change to get from one word to the other.
+fn apart(a: &[char], b: &[char]) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut corner = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.iter().enumerate() {
+            let best = (corner + (x != y) as usize).min(row[j] + 1).min(row[j + 1] + 1);
+            corner = std::mem::replace(&mut row[j + 1], best);
+        }
+    }
+    row[b.len()]
+}
+/// The one app whose name was heard a little differently: "text edit" and "text at it" are TextEdit.
+fn sounds_like<'a>(name: &str, all_apps: &'a [String]) -> Option<&'a String> {
+    let letters = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<Vec<char>>();
+    let said = letters(name);
+    let mut near: Vec<(usize, &String)> = all_apps.iter().filter_map(|a| {
+        let app = letters(a);
+        let d = apart(&said, &app);
+        // "the message" is hardly the app Messages
+        let many = |x: &[char], y: &[char]| x.len() == y.len() + 1 && x.starts_with(y) && x.ends_with(&['s']);
+        let close = d == 0 || (said.len() >= 5 && d <= app.len() / 4 && said.first() == app.first() && !many(&app, &said) && !many(&said, &app));
+        (close && !said.is_empty()).then_some((d, a))
+    }).collect();
+    near.sort_by_key(|n| n.0);
+    match near[..] {
+        [(_, a)] => Some(a),
+        [(d, a), (e, _), ..] if d < e => Some(a),
+        _ => None,
+    }
+}
 /// "take me to the very end", "go back to the top of the page"
 fn to_the_end(t: &str) -> &'static str {
     const WAYS: [&str; 16] = ["go", "go back", "go up", "go down", "go all the way", "scroll", "scroll back", "scroll up", "scroll down", "scroll all the way", "jump", "jump back", "take me", "take me back", "bring me", "bring me back"];
@@ -543,6 +574,8 @@ pub fn reflex(said: &str, rows: &[Row], all_apps: &[String]) -> Option<Reflex> {
             if !rows.iter().any(|r| r.role != "app" && r.name.to_lowercase() == name) {
                 return Some(Reflex::Open(a.clone()));
             }
+        } else if let Some(a) = sounds_like(name, all_apps).filter(|_| !rows.iter().any(|r| r.role != "app" && r.name.to_lowercase().contains(name))) {
+            return Some(Reflex::Open(a.clone()));
         }
         break;
     }
@@ -677,6 +710,18 @@ mod tests {
             assert!(!risky(s), "{s}");
         }
         assert!(yes("Yes, please") && yes("ok") && !yes("yesterday") && no("No!") && !no("nothing"));
+    }
+    #[test]
+    fn names_of_apps_heard_a_little_differently() {
+        let apps: Vec<String> = ["TextEdit", "Calculator", "Calendar", "Chess", "Messages", "Photos", "Photo Booth", "FindMy", "Notes", "Mail", "Dictionary", "Grapher", "QuickTime Player"].map(String::from).to_vec();
+        let o = |s: &str| match reflex(s, &[], &apps) {
+            Some(Reflex::Open(a)) => a,
+            _ => String::new(),
+        };
+        for (said, app) in [("open text at it", "TextEdit"), ("Open text edit.", "TextEdit"), ("open the calculater", "Calculator"), ("open the calculus", ""), ("open find my", "FindMy"), ("open quick time player", "QuickTime Player"), ("open the photo booth", "Photo Booth"),
+            ("open the message", ""), ("open the photo", ""), ("open photoshop", ""), ("open the male", ""), ("open the first mail", ""), ("open the graphic", ""), ("open the door", ""), ("open the note", "")] {
+            assert_eq!(o(said), app, "{said}");
+        }
     }
     #[test]
     fn reflexes() {

@@ -134,12 +134,12 @@ Good to know: it shares your clipboard, and it never clicks where your own windo
 
 Scores of the final model, [Swooplet-Omni-2B](https://huggingface.co/kareemgameel/Swooplet-Omni-2B), on tests it never saw in training. The small version is the one that runs on laptops:
 
-| Test | Full model | Small version, Apple M1 | Goal |
-|---|---|---|---|
-| Typed commands | 431 of 457 (94%) | 435 of 457 (95%), 0.15 s each | 95% |
-| Spoken commands | 393 of 434 (91%) | 388 of 434 (89%), 0.24 s each | 95% |
-| Finding easy things by looking (ScreenSpot v2, desktop) | 280 of 334 (84%) | not tested | better |
-| Finding hard things by looking (GroundCUA) | 148 of 200 (74%) | 73 of 100, about 3 s each | better |
+| Test | Full model | Small version, Apple M1 |
+|---|---|---|
+| Typed commands | 431 of 457 (94%) | 435 of 457 (95%), 0.15 s each |
+| Spoken commands | 393 of 434 (91%) | 388 of 434 (89%), 0.24 s each |
+| Finding easy things by looking (ScreenSpot v2, desktop) | 280 of 334 (84%) | not tested |
+| Finding hard things by looking (GroundCUA) | 148 of 200 (74%) | 73 of 100, about 3 s each |
 
 The times count from when it has read the buttons of the app. Most clicks don't need looking at all: Swooplet reads the buttons and fields from the app itself and picks from that list, which is faster and surer.
 

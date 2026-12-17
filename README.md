@@ -14,7 +14,19 @@
 
 Filmed in one take and at real speed on a Mac mini M1 with 8 GB. The commands are spoken by a computer voice and played straight into Swooplet.
 
-> **Status: early test version.** The model is finished and [free to download](https://huggingface.co/kareemgameel/Swooplet-Omni-2B). The app runs on Mac and Linux for testing, Windows comes next. See [What works today](#what-works-today).
+> **Status: early test version.** The model is finished and [free to download](https://huggingface.co/kareemgameel/Swooplet-Omni-2B). The app runs on Mac and Linux for testing, Windows comes next. See [Where it runs](#where-it-runs) and [What works today](#what-works-today).
+
+## Where it runs
+
+| | Mac | Linux | Windows |
+|---|---|---|---|
+| **The app** | in testing | in testing | not yet: it can't see or control anything there |
+| **The model by itself** | yes | yes | yes |
+| How to get the app | [build it](#try-it-on-a-mac) | [install the package](#install-on-linux) | |
+| Tested on | M1 with 8 GB | Ubuntu 22.04, X11 | Windows Server 2025 (the model) |
+| Open the popup | Option+Space | Ctrl+Alt+Space | |
+
+On Windows you can already use the model in your own programs. [Three steps on the model page](https://huggingface.co/kareemgameel/Swooplet-Omni-2B#how-to-use-it), the same for every system.
 
 ## What you can say
 
@@ -25,7 +37,7 @@ Filmed in one take and at real speed on a Mac mini M1 with 8 GB. The commands ar
 | Type exact words | `type Meeting at 10:30 with Lena` |
 | Have something written | `make me a grocery list with milk, eggs and bread` · `write an email to Sam that I will be late` |
 | Move around | `scroll down` · `go to the top` · `put this window on the left` |
-| Use the keyboard | `select everything` · `undo that` · `press ctrl+5` |
+| Use the keyboard | `select everything` · `undo that` · `press ctrl+5` (shortcuts such as copy and save fit your system) |
 | Find something by looking | `click the green circle` |
 | Work something out | `509 * 100` · `what is 12.5 percent of 840` (exact, no model needed) |
 | Ask about the screen | `what is this window about?` |
@@ -36,7 +48,7 @@ Filmed in one take and at real speed on a Mac mini M1 with 8 GB. The commands ar
 
 ## How it feels
 
-- **A small glass popup** at the bottom of the screen. Press **Ctrl+Alt+Space** (Mac: **Option+Space**), then talk or type.
+- **A small glass popup** at the bottom of the screen. Press **Option+Space** on a Mac or **Ctrl+Alt+Space** on Linux, then talk or type.
 - **Tap** the keys to open and close it, or **hold** them, talk, and let go.
 - **It listens while you speak.** Your words appear live, and the next words are guessed in grey.
 - **It begins before you finish.** In "open the calculator, then open Chess, then …" the calculator opens while you are still talking.

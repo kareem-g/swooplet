@@ -232,6 +232,8 @@ def together():
         beside("While you keep working", "go to the end of the document, then press enter, then type Buy batteries, then save the file", lambda r: saved().split() == "First line Buy batteries".split(), lambda: notes("First line"), late=late)
     for late in ((0, 0.02, 0.06, 0.1, 0.12, 0.2, 0.25, 0.3, 0.5, 0.7) if only == "together" else ()):      # a program that opens is the hardest part
         beside("While you keep working", "open the calculator, then press 7, then press times, then press 8, then press equals", lambda r: "56" in calc(), nothing, late=late)
+    marks = re.findall(r"marked|window \w+ came: front (\w+) typing (\w+) person (\w+)", "\n".join(notes_of(0))); came = [m for m in marks if m[0]]
+    print(f"programs opened: {len(came)}, took the keyboard for a moment: {sum(len(set(m)) > 1 for m in came)}")
     run("pkill", "-f", "mine.py"); print("second pointers:", run("xinput", "list", "--short").count("master pointer") - 1)
 
 ready = until(lambda: any(l.startswith("model: ready") for l in said()), 240, 1); print("model ready" if ready else "THE MODEL DID NOT START", [l for l in said() if l.startswith("model")], f"{now():.0f} s", flush=True)

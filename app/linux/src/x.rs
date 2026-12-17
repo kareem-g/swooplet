@@ -72,8 +72,10 @@ pub fn quietly(is: impl Fn(&str) -> bool + Send + 'static) -> Option<Quiet> {
     let (root, mask) = (c.setup().roots[n].root, c.setup().resource_id_mask);
     let a = Atoms::new(&c).ok()?.reply().ok()?;
     c.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY)).ok()?.check().ok()?;
-    // a program that starts now is new to the screen: whoever has a window already is not meant
-    let old: Vec<u32> = c.query_tree(root).ok()?.reply().ok()?.children.into_iter().map(|w| w & !mask).collect();
+    // Whoever has a real window already is not meant. Anything else on the screen does not count: it can belong to a program that is
+    // just ending, and the next one to start gets its numbers.
+    let open = c.get_property(false, root, a._NET_CLIENT_LIST_STACKING, AtomEnum::WINDOW, 0, 4096).ok()?.reply().ok()?;
+    let old: Vec<u32> = open.value32().into_iter().flatten().map(|w| w & !mask).collect();
     let stop = Arc::new(AtomicBool::new(false));
     let end = stop.clone();
     let work = std::thread::spawn(move || {

@@ -8,3 +8,6 @@ app/desktop/engine/
 app/desktop/voice/
 __pycache__/
 .DS_Store
+.claude/
+*.ipa
+DerivedData/

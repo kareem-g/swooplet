@@ -45,3 +45,7 @@ impl Native {
     pub fn end(&self) {}
     pub fn settle(&self, _go: &dyn Fn() -> bool) {}
 }
+/// For the phone.
+pub fn glance() -> Result<Vec<u8>, String> {
+    Err("The live picture only works with a Mac for now".into())
+}

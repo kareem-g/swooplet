@@ -38,6 +38,19 @@ pub fn glimpse(r: Rect) -> Option<String> {
     let part = Rect { x: left, y: top, w: (r.x + r.w).min(a.x + a.w) - left, h: (r.y + r.h).min(a.y + a.h) - top };
     Some(base64(&x.picture(&part).ok()?.jpeg().ok()?))
 }
+/// A live picture of the whole screen for the phone (JPEG), the same as the Mac sends: at most 1440 wide.
+/// X11 reads it straight; on Wayland the desktop's own screenshot door is used, so the person is asked as usual.
+pub fn glance() -> Result<Vec<u8>, String> {
+    let p = if wayland() {
+        portal::picture()?
+    } else {
+        let x = X::new()?;
+        x.picture(&x.area())?
+    };
+    let w = p.w.min(1440);
+    let h = (p.h * w / p.w.max(1)).max(1);
+    p.resize(w, h).jpeg_at(60)
+}
 /// Gets Swooplet's own popup out of the way before something is typed or clicked (true), and shows it again (false).
 pub type Aside = Box<dyn Fn(bool)>;
 struct Menus {

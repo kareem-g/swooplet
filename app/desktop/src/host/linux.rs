@@ -125,3 +125,7 @@ impl Native {
         self.linux.settle(go)
     }
 }
+/// For the phone: a live picture of the screen, the same JPEG the Mac sends.
+pub fn glance() -> Result<Vec<u8>, String> {
+    swooplet_linux::glance()
+}

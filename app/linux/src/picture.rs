@@ -52,8 +52,11 @@ impl Picture {
         Picture { w, h, rgb }
     }
     pub fn jpeg(&self) -> Result<Vec<u8>, String> {
+        self.jpeg_at(90)
+    }
+    pub fn jpeg_at(&self, quality: u8) -> Result<Vec<u8>, String> {
         let mut o = vec![];
-        jpeg_encoder::Encoder::new(&mut o, 90).encode(&self.rgb, self.w as u16, self.h as u16, jpeg_encoder::ColorType::Rgb).map_err(|e| e.to_string())?;
+        jpeg_encoder::Encoder::new(&mut o, quality).encode(&self.rgb, self.w as u16, self.h as u16, jpeg_encoder::ColorType::Rgb).map_err(|e| e.to_string())?;
         Ok(o)
     }
     pub fn from_png(file: &[u8]) -> Result<Picture, String> {

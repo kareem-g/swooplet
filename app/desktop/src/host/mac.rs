@@ -487,6 +487,51 @@ unsafe extern "C" {
     fn CGRequestScreenCaptureAccess() -> bool;
 }
 
+/// A picture without Swooplet's own popup on it.
+pub fn picture(part: Option<[f64; 4]>, w: u32, h: u32, good: f64) -> Result<Vec<u8>, String> {
+    use block2::RcBlock;
+    use objc2_foundation::NSError;
+    use objc2_screen_capture_kit::*;
+    if !permissions().1 {
+        return Err("Swooplet may not see the screen yet. Allow Screen Recording in its settings".into());
+    }
+    let (tx, rx) = channel::<Result<Vec<u8>, String>>();
+    let me = std::process::id() as i32;
+    let main = CGDisplay::main().id;
+    let shared = RcBlock::new(move |c: *mut SCShareableContent, _: *mut NSError| {
+        let Some(c) = (unsafe { c.as_ref() }) else { return drop(tx.send(Err("The screen is not reachable".into()))) };
+        unsafe {
+            let Some(d) = c.displays().iter().find(|d| d.displayID() == main) else { return drop(tx.send(Err("No screen found".into()))) };
+            let own: Vec<_> = c.applications().iter().filter(|a| a.processID() == me).collect();
+            let f = SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(SCContentFilter::alloc(), &d, &NSArray::from_retained_slice(&own), &NSArray::new());
+            let o = SCStreamConfiguration::new();
+            if let Some([x, y, w, h]) = part {
+                o.setSourceRect(objc2_core_foundation::CGRect::new(objc2_core_foundation::CGPoint::new(x, y), objc2_core_foundation::CGSize::new(w, h)));
+            }
+            o.setWidth(w as usize);
+            o.setHeight(h as usize);
+            o.setShowsCursor(false);
+            o.setScalesToFit(true);
+            let tx = tx.clone();
+            let done = RcBlock::new(move |i: *mut objc2_core_graphics::CGImage, _: *mut NSError| {
+                let Some(i) = i.as_ref() else { return drop(tx.send(Err("The picture of the screen did not work".into()))) };
+                let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), i);
+                let quality = NSDictionary::from_slices(&[objc2_app_kit::NSImageCompressionFactor], &[&*NSNumber::new_f64(good) as &AnyObject]);
+                let data = rep.representationUsingType_properties(NSBitmapImageFileType::JPEG, &quality);
+                let _ = tx.send(data.map(|d| d.to_vec()).ok_or("The picture could not be saved".into()));
+            });
+            SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(&f, &o, Some(&done));
+        }
+    });
+    unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&shared) };
+    rx.recv_timeout(Duration::from_secs(4)).map_err(|_| "The picture of the screen took too long".to_string())?
+}
+/// The whole screen as a small JPEG, for the phone.
+pub fn glance() -> Result<Vec<u8>, String> {
+    let b = CGDisplay::main().bounds();
+    picture(None, 1440, (1440.0 * b.size.height / b.size.width.max(1.0)).round() as u32, 0.6)
+}
+
 impl Native {
     pub fn new(app: AppHandle) -> Self {
         Native { app, places: RefCell::default(), menus: RefCell::default(), all: installed(), beside: Cell::default(), busy: Cell::default(), stay: Cell::default(), rest: Cell::default() }
@@ -575,44 +620,8 @@ impl Native {
         }
         Some(s)
     }
-    /// A picture without Swooplet's own popup on it.
     pub fn shot(&self, part: Option<[f64; 4]>, w: u32, h: u32) -> Result<String, String> {
-        use block2::RcBlock;
-        use objc2_foundation::NSError;
-        use objc2_screen_capture_kit::*;
-        if !permissions().1 {
-            return Err("Swooplet may not see the screen yet. Allow Screen Recording in its settings".into());
-        }
-        let (tx, rx) = channel::<Result<Vec<u8>, String>>();
-        let me = std::process::id() as i32;
-        let main = CGDisplay::main().id;
-        let shared = RcBlock::new(move |c: *mut SCShareableContent, _: *mut NSError| {
-            let Some(c) = (unsafe { c.as_ref() }) else { return drop(tx.send(Err("The screen is not reachable".into()))) };
-            unsafe {
-                let Some(d) = c.displays().iter().find(|d| d.displayID() == main) else { return drop(tx.send(Err("No screen found".into()))) };
-                let own: Vec<_> = c.applications().iter().filter(|a| a.processID() == me).collect();
-                let f = SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(SCContentFilter::alloc(), &d, &NSArray::from_retained_slice(&own), &NSArray::new());
-                let o = SCStreamConfiguration::new();
-                if let Some([x, y, w, h]) = part {
-                    o.setSourceRect(objc2_core_foundation::CGRect::new(objc2_core_foundation::CGPoint::new(x, y), objc2_core_foundation::CGSize::new(w, h)));
-                }
-                o.setWidth(w as usize);
-                o.setHeight(h as usize);
-                o.setShowsCursor(false);
-                o.setScalesToFit(true);
-                let tx = tx.clone();
-                let done = RcBlock::new(move |i: *mut objc2_core_graphics::CGImage, _: *mut NSError| {
-                    let Some(i) = i.as_ref() else { return drop(tx.send(Err("The picture of the screen did not work".into()))) };
-                    let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), i);
-                    let quality = NSDictionary::from_slices(&[objc2_app_kit::NSImageCompressionFactor], &[&*NSNumber::new_f64(0.9) as &AnyObject]);
-                    let data = rep.representationUsingType_properties(NSBitmapImageFileType::JPEG, &quality);
-                    let _ = tx.send(data.map(|d| d.to_vec()).ok_or("The picture could not be saved".into()));
-                });
-                SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(&f, &o, Some(&done));
-            }
-        });
-        unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&shared) };
-        rx.recv_timeout(Duration::from_secs(4)).map_err(|_| "The picture of the screen took too long".to_string())?.map(|b| base64(&b))
+        picture(part, w, h, 0.9).map(|b| base64(&b))
     }
     fn element(&self, r: &Row) -> Result<(El, Rect), String> {
         let p = self.places.borrow();

@@ -14,7 +14,7 @@ mod blank;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use blank as native;
 
-pub use native::{ask_permission, float, permissions, show};
+pub use native::{ask_permission, float, glance, permissions, show};
 #[cfg(target_os = "linux")]
 pub use swooplet_linux::{Seen, seen};
 /// Where the person is when they give a command.

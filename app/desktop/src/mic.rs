@@ -7,6 +7,8 @@ use swooplet_brain::ears::{Ears, Heard, PIECE};
 
 pub enum Order {
     On,
+    /// the sound comes from a phone, 16,000 samples a second
+    Away,
     Off,
     /// the talk key was let go: do what was said so far
     Finish,
@@ -139,6 +141,11 @@ pub fn run(tx: Sender<Order>, orders: Receiver<Order>, news: impl Fn(News)) {
                 }
             }
             Order::On => {}
+            Order::Away => {
+                ears.reset();
+                sound.clear();
+                mic = Some((None, Slower::new(16000)));
+            }
             Order::Off => {
                 mic = None;
                 ears.reset();

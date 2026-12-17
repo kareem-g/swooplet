@@ -4,6 +4,7 @@ mod engine;
 mod host;
 mod live;
 mod mic;
+mod phone;
 mod settings;
 mod sound;
 
@@ -13,7 +14,7 @@ use sound::Cue;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use swooplet_brain::ears::{Heard, Speech, base64, wav};
 use swooplet_brain::flow::{self, Do, Line, Talk};
@@ -93,6 +94,7 @@ struct App {
     sources: Mutex<Vec<String>>,
     /// what was wrong with the microphone
     trouble: Mutex<String>,
+    phones: Arc<phone::Phones>,
 }
 impl App {
     fn set(&self) -> Settings {
@@ -113,7 +115,8 @@ impl App {
     /// Plays a sound that the microphone does not listen to.
     fn cue(&self, c: Cue) {
         // never over the person's own words
-        if self.set().sounds && !(self.speaking.load(SeqCst) && matches!(c, Cue::Done | Cue::Listen)) {
+        // and not here when the person is somewhere else with their phone
+        if self.set().sounds && !self.phones.far.load(SeqCst) && !(self.speaking.load(SeqCst) && matches!(c, Cue::Done | Cue::Listen)) {
             let _ = self.mic.send(mic::Order::Deaf(if c == Cue::Listen { Duration::from_millis(200) } else { c.length() }));
             sound::play(c);
         }
@@ -147,7 +150,12 @@ fn log(what: std::fmt::Arguments) {
 }
 fn say(app: &AppHandle, state: &str, text: &str) {
     log(format_args!("{state}: {text}"));
-    let _ = app.emit_to("pill", "pill", json!({"state": state, "text": text}));
+    show_all(app, "pill", "pill", json!({"state": state, "text": text}));
+}
+/// For the popup here and for the phones.
+fn show_all(app: &AppHandle, window: &str, what: &str, p: Value) {
+    app.state::<App>().phones.tell(what, &p);
+    let _ = app.emit_to(window, what, p);
 }
 fn window(app: &AppHandle, name: &str) -> Option<WebviewWindow> {
     app.get_webview_window(name)
@@ -167,6 +175,14 @@ fn room(app: &AppHandle) -> Option<(f64, f64, f64, f64)> {
 fn talk_now(app: &AppHandle, on: bool) {
     let s = app.state::<App>();
     let was = s.talking.swap(on, SeqCst);
+    if on {
+        // the person is here now
+        s.phones.far.store(false, SeqCst);
+        if s.phones.talking.swap(0, SeqCst) != 0 {
+            let _ = s.mic.send(mic::Order::Off);
+            s.phones.tell("hush", ());
+        }
+    }
     if on && !was {
         s.cue(Cue::Listen);
     }
@@ -265,6 +281,7 @@ fn submit(app: AppHandle, s: State<App>, text: String) {
         return halt(&app);
     }
     let seen = host::seen();
+    s.phones.far.store(false, SeqCst);
     talk_now(&app, false);
     say(&app, "think", &text);
     s.stopper.make_way();
@@ -300,7 +317,8 @@ fn hide(app: AppHandle) {
 /// A result was shown long enough.
 #[tauri::command]
 fn rest(app: AppHandle) {
-    let on = app.state::<App>().talking.load(SeqCst);
+    let s = app.state::<App>();
+    let on = s.talking.load(SeqCst) || s.phones.talking.load(SeqCst) != 0;
     say(&app, if on { "listen" } else { "idle" }, "");
 }
 #[tauri::command]
@@ -380,10 +398,13 @@ fn set_settings(app: AppHandle, s: State<App>, settings: Settings) -> Result<(),
     }
     settings.save(&s.file)?;
     let mind = |s: &Settings| (s.provider, s.model.clone(), s.senses.clone(), s.engine.clone(), s.vendor.clone(), s.vendor_model.clone(), s.url.clone());
-    let (other, web) = (mind(&settings) != mind(&old), settings.web != old.web);
+    let (other, web, phone) = (mind(&settings) != mind(&old), settings.web != old.web, settings.phone != old.phone);
     *s.settings.lock().unwrap() = settings;
     if web {
         web_search(&s);
+    }
+    if phone {
+        phone_door(&s);
     }
     if other {
         *s.mind.lock().unwrap() = Err("The model is starting".into());
@@ -450,7 +471,7 @@ impl Popup {
     /// The panel stays for questions and long tasks; after anything else the old one goes away.
     fn panel_ends(&self) {
         if self.0.state::<App>().panel.swap(false, SeqCst) {
-            let _ = self.0.emit_to("card", "end", ());
+            show_all(&self.0, "card", "end", json!(null));
         } else if let Some(c) = window(&self.0, "card") {
             let _ = c.hide();
             let _ = self.0.emit_to("pill", "panel", false);
@@ -477,18 +498,20 @@ impl Tell for Popup {
         let s = self.0.state::<App>();
         let (tx, rx) = channel();
         *s.asked.lock().unwrap() = Some(tx);
-        if !is_open(&self.0) {
-            let app = self.0.clone();
-            let _ = self.0.run_on_main_thread(move || open(&app, false));
+        // someone with a phone answers there: nothing opens here, and the microphone stays off
+        if !s.phones.far.load(SeqCst) {
+            if !is_open(&self.0) {
+                let app = self.0.clone();
+                let _ = self.0.run_on_main_thread(move || open(&app, false));
+            }
+            let _ = s.mic.send(mic::Order::On);
         }
-        for o in [mic::Order::On, mic::Order::Forget] {
-            let _ = s.mic.send(o);
-        }
+        let _ = s.mic.send(mic::Order::Forget);
         s.cue(Cue::Ask);
         say(&self.0, "ask", what);
         let yes = rx.recv_timeout(Duration::from_secs(30)).unwrap_or(false);
         s.asked.lock().unwrap().take();
-        let _ = s.mic.send(if s.talking.load(SeqCst) { mic::Order::Forget } else { mic::Order::Off });
+        let _ = s.mic.send(if s.talking.load(SeqCst) || s.phones.talking.load(SeqCst) != 0 { mic::Order::Forget } else { mic::Order::Off });
         s.cue(if yes { Cue::Yes } else { Cue::No });
         yes
     }
@@ -496,32 +519,32 @@ impl Tell for Popup {
         if finished {
             log(format_args!("answer: {text}"));
         }
-        let _ = self.0.emit_to("card", "answer", json!({"text": text, "finished": finished}));
+        show_all(&self.0, "card", "answer", json!({"text": text, "finished": finished}));
     }
     fn plan(&self, ask: &str, steps: &[String]) {
         self.0.state::<App>().panel.store(true, SeqCst);
         let _ = self.0.emit_to("pill", "panel", true);
-        let _ = self.0.emit_to("card", "card", json!({"ask": ask, "steps": steps}));
+        show_all(&self.0, "card", "card", json!({"ask": ask, "steps": steps}));
     }
     fn more(&self, steps: &[String]) {
-        let _ = self.0.emit_to("card", "more", json!({"ask": steps.join(", then "), "steps": steps}));
+        show_all(&self.0, "card", "more", json!({"ask": steps.join(", then "), "steps": steps}));
     }
     fn step(&self, at: usize, how: Progress, text: &str) {
         let how = match how { Progress::Now => "now", Progress::Done => "done", Progress::Wrong => "wrong" };
         log(format_args!("step {} {how}: {text}", at + 1));
-        let _ = self.0.emit_to("card", "step", json!({"at": at, "state": how, "text": text}));
+        show_all(&self.0, "card", "step", json!({"at": at, "state": how, "text": text}));
     }
     fn seen(&self, picture: &str) {
         let _ = self.0.emit_to("card", "seen", format!("data:image/jpeg;base64,{picture}"));
     }
     fn sources(&self, pages: &[Page]) {
         *self.0.state::<App>().sources.lock().unwrap() = pages.iter().map(|p| p.url.clone()).collect();
-        let _ = self.0.emit_to("card", "sources", pages.iter().map(|p| json!({"title": p.title, "url": p.url})).collect::<Vec<_>>());
+        show_all(&self.0, "card", "sources", pages.iter().map(|p| json!({"title": p.title, "url": p.url})).collect());
     }
     fn done(&self, did: &[String], seconds: f64) {
         self.panel_ends();
         log(format_args!("done: {} ({seconds:.3} s)", did.join(", ")));
-        let _ = self.0.emit_to("pill", "pill", json!({"state": "done", "text": did.join(", "), "seconds": seconds}));
+        show_all(&self.0, "pill", "pill", json!({"state": "done", "text": did.join(", "), "seconds": seconds}));
         chime(&self.0, Cue::Done);
     }
 }
@@ -620,7 +643,7 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
             }
             Err(RecvTimeoutError::Timeout) => {
                 // only the own model reads ahead: a provider would cost money for nothing
-                if is_open(&app) && matches!(brain.mind, Some(Mind::Local(_))) {
+                if (is_open(&app) || s.phones.any()) && matches!(brain.mind, Some(Mind::Local(_))) {
                     brain.look();
                 }
             }
@@ -761,6 +784,7 @@ fn keep_engine(app: AppHandle, engine: engine::Engine, change: Receiver<()>) {
         *s.mind.lock().unwrap() = m.clone();
         let _ = s.jobs.send(Job::Mind(m));
         let _ = app.emit_to("settings", "changed", ());
+        s.phones.tell("model", about(&s));
     };
     loop {
         while change.try_recv().is_ok() {}
@@ -791,6 +815,100 @@ fn keep_engine(app: AppHandle, engine: engine::Engine, change: Receiver<()>) {
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
+    }
+}
+
+// ---------- the phone ----------
+
+fn computer_name() -> String {
+    let c = if cfg!(target_os = "macos") { std::process::Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"]).output() } else { std::process::Command::new("hostname").output() };
+    c.ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|n| !n.is_empty()).unwrap_or("Computer".into())
+}
+/// What a phone has to know about this computer.
+fn about(s: &App) -> Value {
+    let m = s.mind.lock().unwrap();
+    json!({"ready": m.is_ok(), "status": m.as_ref().err().cloned().unwrap_or_default()})
+}
+/// The secret of the code. `fresh`: a new one, so that every phone has to scan again.
+fn secret(fresh: bool) -> Result<phone::Key, String> {
+    // for tests, so that they leave the keychain alone
+    #[cfg(debug_assertions)]
+    if let Some(k) = std::env::var("SWOOPLET_PHONE").ok().and_then(|k| phone::read_key(&k)) {
+        return Ok(k);
+    }
+    if let Some(k) = phone::read_key(&settings::load_key(settings::PHONE)).filter(|_| !fresh) {
+        return Ok(k);
+    }
+    let k = phone::random();
+    settings::save_key(settings::PHONE, &phone::write_key(&k)).map(|_| k)
+}
+/// The code for the phone, as a picture.
+#[tauri::command(async)]
+fn phone_code(s: State<App>, fresh: bool) -> Result<String, String> {
+    if !s.set().phone {
+        return Err("Switch it on first".into());
+    }
+    let k = secret(fresh)?;
+    s.phones.door(Some(k));
+    let code = qrcode::QrCode::new(phone::link(&k, &computer_name())).map_err(|e| e.to_string())?;
+    Ok(code.render::<qrcode::render::svg::Color>().min_dimensions(220, 220).build())
+}
+fn phone_door(s: &App) {
+    let on = s.set().phone;
+    s.phones.door(if on { secret(false).map_err(|e| eprintln!("phone: {e}")).ok() } else { None });
+    phone::advertise(&computer_name(), on);
+}
+/// A phone wants something.
+fn from_phone(app: &AppHandle, id: u64, g: phone::Got) {
+    use phone::Got;
+    let s = app.state::<App>();
+    match g {
+        Got::Here => {
+            let mut a = about(&s);
+            a["name"] = computer_name().into();
+            s.phones.tell("hello", a);
+        }
+        Got::Text(t) => {
+            log(format_args!("phone: {t}"));
+            if s.stopper.busy() && flow::stops(&t) {
+                return halt(app);
+            }
+            s.phones.far.store(true, SeqCst);
+            s.speaking.store(false, SeqCst);
+            say(app, "think", &t);
+            s.stopper.make_way();
+            let _ = s.jobs.send(Job::Type(t, host::seen(), s.round()));
+        }
+        Got::Talk(true, _) => {
+            s.phones.far.store(true, SeqCst);
+            s.talking.store(false, SeqCst);
+            s.speaking.store(false, SeqCst);
+            s.phones.talking.store(id, SeqCst);
+            let _ = s.mic.send(mic::Order::Away);
+            if s.asked.lock().unwrap().is_none() {
+                say(app, "listen", "");
+            }
+        }
+        Got::Talk(false, finish) => {
+            if s.phones.talking.compare_exchange(id, 0, SeqCst, SeqCst).is_ok() {
+                s.speaking.store(false, SeqCst);
+                let _ = s.mic.send(if finish { mic::Order::Finish } else { mic::Order::Off });
+                if !finish {
+                    let _ = s.talk.send(Talking::Off);
+                }
+            }
+        }
+        Got::Sound(x) => {
+            if s.phones.talking.load(SeqCst) == id {
+                let _ = s.mic.send(mic::Order::Sound(x));
+            }
+        }
+        Got::Stop => {
+            s.stop_all();
+            rest(app.clone());
+        }
+        Got::Reply(yes) => drop(s.answer(yes)),
+        Got::Gone => from_phone(app, id, Got::Talk(false, false)),
     }
 }
 
@@ -871,7 +989,7 @@ fn main() {
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _, e| key(app, e.state == ShortcutState::Pressed)).build())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![ready, submit, talk, stop, reply, hide, rest, card_size, pen_done, drawn, settings_window, settings, set_settings, save_key, pick, permission, test, open_page])
+        .invoke_handler(tauri::generate_handler![ready, submit, talk, stop, reply, hide, rest, card_size, pen_done, drawn, settings_window, settings, set_settings, save_key, pick, permission, test, open_page, phone_code])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -888,10 +1006,10 @@ fn main() {
                 let _ = s.talk.send(Talking::Words(key, w.text.clone()));
                 // only while the person is in the middle of it: afterwards the popup shows what is being done
                 if new && s.speaking.load(SeqCst) {
-                    let _ = pill.emit_to("pill", "pill", json!({"state": "hear", "text": w.text, "guess": w.guess}));
+                    show_all(&pill, "pill", "pill", json!({"state": "hear", "text": w.text, "guess": w.guess}));
                 }
             });
-            app.manage(App { live, talk, round: AtomicU64::new(0), halted: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), panel: AtomicBool::new(false), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, mind: Mutex::new(Err("The model is starting".into())) });
+            app.manage(App { live, talk, round: AtomicU64::new(0), halted: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), panel: AtomicBool::new(false), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, mind: Mutex::new(Err("The model is starting".into())) });
             let h = app.handle().clone();
             build(&h)?;
             let item = |id: &str, name: &str, keys: Option<&str>| MenuItem::with_id(app, id, name, true, keys);
@@ -911,6 +1029,13 @@ fn main() {
             let taken = app.global_shortcut().register(set.key.as_str()).is_err();
             let (a, b, c, d) = (h.clone(), h.clone(), h.clone(), h.clone());
             std::thread::spawn(move || work(a, jobs_rx));
+            let p = h.clone();
+            std::thread::spawn(move || {
+                let s = p.state::<App>();
+                phone_door(&s);
+                let to = p.clone();
+                phone::serve(s.phones.clone(), phone::PORT, move |id, g| from_phone(&to, id, g), host::glance, |_| log(format_args!("phone: waiting")));
+            });
             std::thread::spawn(move || follow(d, talk_rx));
             std::thread::spawn(move || mic::run(mic, mic_rx, |n| hear(&b, n)));
             std::thread::spawn(move || keep_engine(c, engine, change_rx));

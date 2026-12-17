@@ -26,6 +26,8 @@ pub struct Settings {
     pub sounds: bool,
     /// listen as soon as the popup opens
     pub listen: bool,
+    /// a phone that has scanned the code can send commands
+    pub phone: bool,
     pub key: String,
 }
 impl Default for Settings {
@@ -45,6 +47,7 @@ impl Default for Settings {
             web: false,
             sounds: true,
             listen: true,
+            phone: false,
             key: if cfg!(target_os = "macos") { "Alt+Space" } else { "Ctrl+Alt+Space" }.into(),
         }
     }
@@ -80,8 +83,10 @@ impl Settings {
 
 /// The name that the key for web search is kept under.
 pub const SEARCH: &str = "brave-search";
+/// The secret that phones have scanned.
+pub const PHONE: &str = "phone";
 fn entry(vendor: &str) -> Result<keyring::Entry, String> {
-    if vendor != SEARCH && !VENDORS.iter().any(|v| v.id == vendor) {
+    if ![SEARCH, PHONE].contains(&vendor) && !VENDORS.iter().any(|v| v.id == vendor) {
         return Err("Unknown provider".into());
     }
     keyring::Entry::new("Swooplet", vendor).map_err(|e| format!("The keychain is not reachable: {e}"))

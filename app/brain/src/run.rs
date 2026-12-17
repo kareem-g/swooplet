@@ -324,7 +324,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
     fn act(&mut self, a: Act) -> Result<(), String> {
         self.did.push(in_words(&a));
         if !self.options.practice {
-            return self.host.act(&a);
+            return self.host.act(&a).inspect_err(|_| {
+                self.did.pop(); // it was not done after all
+            });
         }
         if let Act::Click(_, spot) | Act::Drag(spot, _) = &a {
             self.point(spot.clone(), "practice");

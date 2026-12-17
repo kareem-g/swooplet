@@ -55,6 +55,13 @@ struct Beside {
     /// the window in front when the last task ended: until that changes, the next task goes on in the same place
     rest: Option<u32>,
 }
+/// A program was started, but its window is not there yet.
+struct Opening {
+    at: Instant,
+    windows: Vec<u32>,
+    front: Option<u32>,
+    ahead: Option<Node>,
+}
 pub struct Linux {
     pub wayland: bool,
     beside: RefCell<Beside>,
@@ -72,6 +79,8 @@ pub struct Linux {
     window: RefCell<Option<u32>>,
     places: RefCell<Vec<(Node, Option<Rect>)>>,
     menus: RefCell<Option<Menus>>,
+    /// a program that was just started, and what was there before
+    opening: RefCell<Option<Opening>>,
     /// the box of the open spreadsheet that says which cell is selected
     place: RefCell<Option<Node>>,
     all: Vec<apps::App>,
@@ -88,13 +97,53 @@ impl Linux {
             x::tidy_up();
             x::follow();
         }
-        Linux { wayland, beside: RefCell::default(), field: RefCell::default(), given: Cell::new(false), ax: Ax::new(), x: if wayland { None } else { X::new().ok() }, portal: RefCell::default(), memory: folder.join("desktop-permission"), aside, front: RefCell::default(), window: RefCell::default(), places: RefCell::default(), menus: RefCell::default(), place: RefCell::default(), all: apps::installed() }
+        Linux { wayland, beside: RefCell::default(), field: RefCell::default(), given: Cell::new(false), ax: Ax::new(), x: if wayland { None } else { X::new().ok() }, portal: RefCell::default(), memory: folder.join("desktop-permission"), aside, front: RefCell::default(), window: RefCell::default(), places: RefCell::default(), menus: RefCell::default(), opening: RefCell::default(), place: RefCell::default(), all: apps::installed() }
     }
     fn ahead(&self, ax: &Ax) -> Option<(Node, Node)> {
         ax.front(self.x.as_ref().and_then(|x| x.pid(x.front()?)))
     }
+    /// Waits for the window of a program that was just started, so that the next step does not land in the old one.
+    fn wait_for_opened(&self) -> Option<u32> {
+        let o = self.opening.take()?;
+        while o.at.elapsed() < Duration::from_secs(7) {
+            let late = o.at.elapsed() > Duration::from_millis(1200);
+            let Some(x) = &self.x else {
+                // Wayland does not tell which windows there are
+                if self.ax.as_ref().ok().and_then(|ax| self.ahead(ax)).is_some_and(|f| Some(f.0) != o.ahead) {
+                    std::thread::sleep(Duration::from_millis(250));
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(60));
+                continue;
+            };
+            let new = x.windows().into_iter().rev().find(|w| !o.windows.contains(w));
+            // some programs only bring their old window to the front
+            if let Some(w) = new.or_else(|| x.front().filter(|f| late && Some(*f) != o.front)) {
+                let t = Instant::now();
+                while x.front() != Some(w) && t.elapsed() < Duration::from_millis(400) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if x.front() != Some(w) {
+                    x.activate(w);
+                }
+                std::thread::sleep(Duration::from_millis(200)); // it listens a moment after it can be seen
+                *self.window.borrow_mut() = Some(w);
+                return Some(w);
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        None
+    }
     /// Finds the window that was meant: the one the person was in when they gave the command.
     fn aim(&self, seen: Option<&Seen>) {
+        // "open the calculator" and at once "press 7": the window comes only after that was said
+        let came_before = self.opening.borrow().as_ref().zip(seen).is_some_and(|(o, s)| s.last.iter().any(|w| !o.windows.contains(w)));
+        if came_before {
+            self.opening.take();
+        } else if self.wait_for_opened().is_some() {
+            self.note();
+            return;
+        }
         let (Some(x), Some(s), Ok(ax)) = (&self.x, seen, &self.ax) else {
             self.note();
             return;
@@ -151,6 +200,14 @@ impl Linux {
         *self.field.borrow_mut() = None;
     }
     pub fn end(&self) {
+        if let Some(x) = self.x.as_ref().filter(|_| self.is_beside()) {
+            // the window manager may notice the last keys a little later
+            for _ in 0..3 {
+                std::thread::sleep(Duration::from_millis(20));
+                self.give_front_back(true);
+            }
+            x.rest_beside();
+        }
         let mut b = self.beside.borrow_mut();
         if std::mem::take(&mut b.busy) {
             b.rest = self.x.as_ref().and_then(X::front).or(b.person);
@@ -186,6 +243,11 @@ impl Linux {
     fn give_front_back(&self, ours: bool) {
         let Some((x, now)) = self.x.as_ref().and_then(|x| Some((x, x.front()?))) else { return };
         let mut b = self.beside.borrow_mut();
+        if let Some(p) = x.typing_in().filter(|p| b.busy && *p != now && b.chain.contains(&now) && !b.chain.contains(p)) {
+            b.person = Some(p); // they never left it: only the window manager believes so
+            x.give_back_to(p);
+            return;
+        }
         if !b.busy || b.person == Some(now) {
             return;
         }
@@ -198,7 +260,7 @@ impl Linux {
             b.put_back.push(now);
         }
         if let Some(p) = b.person {
-            x.activate(p);
+            x.give_back_to(p);
         }
     }
     /// Remembers which app is in front. Call it before Swooplet opens its popup.
@@ -330,6 +392,7 @@ impl Linux {
         if self.is_beside() {
             let x = self.x.as_ref().ok_or("Wayland has only one mouse and keyboard, and this step needs them. Switch off \"Work in the background\"")?;
             let w = self.window.borrow().ok_or("The window I worked in is closed")?;
+            self.give_front_back(false); // notices where the person is before the desktop gets confused
             x.work_beside(Some(w))?;
             let r = f(Hands::X(x, self.corner()));
             let _ = x.work_beside(None);
@@ -466,6 +529,7 @@ impl Linux {
     }
     fn do_it(&self, a: &Act) -> Result<(), String> {
         let ax = self.ax.as_ref().map_err(Clone::clone)?;
+        self.wait_for_opened();
         match a {
             Act::Open(name) => {
                 let app = self.all.iter().find(|a| a.name == *name).ok_or(format!("{name} is not installed"))?;
@@ -476,7 +540,11 @@ impl Linux {
                     x.activate(w);
                     return Ok(());
                 }
-                app.start()
+                let x = self.x.as_ref();
+                let before = Opening { at: Instant::now(), windows: x.map(X::windows).unwrap_or_default(), front: x.and_then(X::front), ahead: self.ahead(ax).map(|f| f.0) };
+                app.start()?;
+                *self.opening.borrow_mut() = Some(before);
+                Ok(())
             }
             Act::Menu(path) => {
                 let n = self.menus.borrow().as_ref().and_then(|m| m.all.iter().find(|x| tidy(&x.0) == *path).map(|x| x.1.clone()));
@@ -592,6 +660,7 @@ impl Linux {
     /// Waits until the window in front stays the same for a moment.
     pub fn settle(&self) {
         let Ok(ax) = &self.ax else { return };
+        self.wait_for_opened();
         let sign = || if self.is_beside() { self.same() } else { self.ahead(ax) }.map(|(_, w)| (ax.sign(&w), w));
         let until = Instant::now() + Duration::from_millis(3000);
         std::thread::sleep(Duration::from_millis(180));

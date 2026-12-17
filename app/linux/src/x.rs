@@ -12,7 +12,7 @@ use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xinput::{self, ChangeMode, ConnectionExt as _, HierarchyChange, HierarchyChangeData, HierarchyChangeDataAddMaster, HierarchyChangeDataRemoveMaster};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::Event;
-use x11rb::protocol::xproto::{self, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask, ImageFormat, ModMask, Window};
+use x11rb::protocol::xproto::{self, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask, ImageFormat, ModMask, NotifyDetail, NotifyMode, Window};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
@@ -214,6 +214,45 @@ impl X {
             }
         }
         false
+    }
+    /// The window that gets what the person types. The window manager can be wrong about it: it takes the second keyboard for theirs.
+    pub fn typing_in(&self) -> Option<Window> {
+        let mut w = self.c.get_input_focus().ok()?.reply().ok()?.focus;
+        let all = self.numbers(self.root, self.a._NET_CLIENT_LIST_STACKING);
+        for _ in 0..12 {
+            if all.contains(&w) {
+                return Some(w).filter(|w| self.pid(*w) != Some(std::process::id()));
+            }
+            if w <= 1 || w == self.root {
+                return None;
+            }
+            w = self.c.query_tree(w).ok()?.reply().ok()?.parent;
+        }
+        None
+    }
+    /// Puts the person's window back in front.
+    pub fn give_back_to(&self, p: Window) {
+        if self.typing_in() != Some(p) {
+            self.activate(p);
+            return;
+        }
+        // their keyboard never left it, so asking for it again changes nothing: tell the window manager where it is
+        let here = xproto::FocusInEvent { response_type: xproto::FOCUS_IN_EVENT, detail: NotifyDetail::NONLINEAR, sequence: 0, event: p, mode: NotifyMode::NORMAL };
+        let _ = self.c.send_event(false, p, EventMask::FOCUS_CHANGE, here);
+        let _ = self.c.flush();
+        for _ in 0..15 {
+            if self.front() == Some(p) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let _ = self.tell(p, self.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    }
+    /// The second keyboard lets go of the window it worked in.
+    pub fn rest_beside(&self) {
+        if let Some(s) = self.second.borrow().as_ref() {
+            let _ = s.c.xinput_xi_set_focus(x11rb::NONE, x11rb::CURRENT_TIME, s.keyboard).map(|c| c.check());
+        }
     }
     /// The topmost window whose program calls itself like this.
     pub fn window_of(&self, is: impl Fn(&str) -> bool) -> Option<Window> {

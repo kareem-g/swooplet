@@ -97,16 +97,16 @@ Good to know: it shares your clipboard, and it never clicks where your own windo
 
 ## What works today
 
-Scores of the final model after 96% of its training (17 December 2026), on tests it never saw in training:
+Scores of the final model, [Swooplet-Omni-2B](https://huggingface.co/kareemgameel/Swooplet-Omni-2B), on tests it never saw in training. The small version is the one that runs on laptops:
 
-| Test | Score | Goal |
-|---|---|---|
-| Typed commands | 75 of 77 (97%) | 95% |
-| Spoken commands | 67 of 74 (91%) | 95% |
-| Finding easy things by looking (ScreenSpot v2, desktop) | 45 of 56 (80%) | better |
-| Finding hard things by looking (GroundCUA) | 26 of 34 (76%) | better |
+| Test | Full model | Small version, Apple M1 | Goal |
+|---|---|---|---|
+| Typed commands | 431 of 457 (94%) | 435 of 457 (95%), 0.15 s each | 95% |
+| Spoken commands | 393 of 434 (91%) | 388 of 434 (89%), 0.24 s each | 95% |
+| Finding easy things by looking (ScreenSpot v2, desktop) | 280 of 334 (84%) | not tested | better |
+| Finding hard things by looking (GroundCUA) | 148 of 200 (74%) | 73 of 100, about 3 s each | better |
 
-These are small tests, so a few points up or down mean little. Most clicks don't need looking at all: Swooplet reads the buttons and fields from the app itself and picks from that list, which is faster and surer.
+The times count from when it has read the buttons of the app. Most clicks don't need looking at all: Swooplet reads the buttons and fields from the app itself and picks from that list, which is faster and surer.
 
 The app itself (Linux, X11, with the trial model) did all 42 commands of the test in the video right: 29 everyday commands, 7 long tasks, 3 with web search and 3 in the background.
 

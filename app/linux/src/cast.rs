@@ -596,14 +596,14 @@ fn pipewire(node: u32, display: &Display, generation: u64) -> End {
             (s.want.clone(), s.last_look)
         };
         if last_look.elapsed() > IDLE {
-            let s = state.borrow();
+            let Ok(s) = state.try_borrow() else { continue };
             eprintln!("[cast] {} frames, {} encoded in {:.1}s", s.frames, s.encoded, s.started.elapsed().as_secs_f64());
             return End::Idle;
         }
         if !want.is_empty() && want != display.id() {
             return End::Switch;
         }
-        let s = state.borrow();
+        let Ok(s) = state.try_borrow() else { continue };
         if s.error {
             return End::Failed("PipeWire stream error".into());
         }

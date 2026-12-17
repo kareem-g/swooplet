@@ -268,7 +268,7 @@ if film:
         sp.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=0x15171c:s=1280x896:r=24", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-vf", f"drawtext=fontfile={font % ''}:textfile={tmp}/c{i}.txt:expansion=none:x=90:y=(h-text_h)/2:fontsize=30:line_spacing=16:fontcolor=white,format=yuv420p", "-t", str(secs), "-c:v", "libx264", "-crf", "23", "-c:a", "aac", f], check=True); parts.append(f)
     off = late
     good = lambda k: f"{sum(r['ok'] for r in R if r['kind'] == k)} of {sum(r['kind'] == k for r in R)}"
-    card("Swooplet - test with the trial model\n\nThe model runs on a small GitHub computer without a\ngraphics chip, so it is slow. Only web search uses the internet.\nRecording the screen slows it down even more.\nWaiting is sped up. The real time is always shown.", 6)
+    card("Swooplet - test on Linux\n\nThe model runs on a small GitHub computer without a\ngraphics chip, so it is slow. Only web search uses the internet.\nRecording the screen slows it down even more.\nWaiting is sped up. The real time is always shown.", 6)
     for i, r in enumerate(R):
         if r["kind"] != "one" and (i == 0 or R[i - 1]["kind"] != r["kind"]): card(dict(long="Long tasks\n\nSeveral steps from one sentence", web="Web search\n\nOff until you switch it on.\nOnly the words of the question are sent", beside="Work in the background\n\nThe person keeps typing in their own window\nwhile Swooplet works in another one")[r["kind"]], 4)
         how = "says" if r["how"] == "say" else "types"; top = f"{i + 1}/{len(R)}  {r['title']}"; q = r["words"] if len(r["words"]) < 100 else r["words"][:97] + "..."
@@ -276,7 +276,7 @@ if film:
         clip(r["t0"] - off, r["t1"] - off, 1, top, f"The person {how}: {q}")
         clip(r["t1"] - off, r["t2"] - off, fast, top, f"{q}" if fast == 1 else f"Working, shown {fast:g} times faster")
         clip(r["t2"] - off, r["t3"] - off, 1, top, f"{'Worked' if r['ok'] else 'Went wrong'}. It took {r['took']:g} s here", "0x7ee2a8" if r["ok"] else "0xff9b8f")
-    card(f"Everyday commands: {good('one')} worked\nLong tasks: {good('long')} worked\nWeb search: {good('web')} worked\nIn the background: {good('beside')} worked\n\nTrial model. A better one was still training when this was made.", 5)
+    card(f"Everyday commands: {good('one')} worked\nLong tasks: {good('long')} worked\nWeb search: {good('web')} worked\nIn the background: {good('beside')} worked\n\nModel: Swooplet-Omni-2B, 4-bit", 5)
     open(f"{tmp}/all.txt", "w").write("".join(f"file '{p}'\n" for p in parts))
     sp.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", f"{tmp}/all.txt", "-c", "copy", "-movflags", "+faststart", f"{out}/film.mp4"], check=True)
     long_ = [lasts(f"{out}/film.mp4", k) for k in "va"]; print("film:", round(os.path.getsize(f"{out}/film.mp4") / 1e6, 1), "MB, picture and sound in seconds:", long_, "" if abs(long_[0] - long_[1]) < 1 else "THE FILM IS BROKEN")

@@ -64,7 +64,7 @@ jobs:
           sudo apt-get install -yq --no-install-recommends xvfb xauth dbus-x11 xfwm4 at-spi2-core libatk-adaptor mousepad gnome-calculator libreoffice-calc libreoffice-gtk3 xclip xdotool x11-utils x11-xserver-utils libglib2.0-bin adwaita-icon-theme fonts-noto-core gsettings-desktop-schemas dconf-gsettings-backend
           sudo apt-get install -yq ./app/target/release/bundle/deb/*.deb
           dpkg -L swooplet | head -40
-          gh release download model-trial1 --repo "$GITHUB_REPOSITORY" --pattern "*.deb" --dir model && sudo apt-get install -yq ./model/*.deb && rm -r model
+          gh release download model-1 --repo "$GITHUB_REPOSITORY" --pattern "*.deb" --dir model && sudo apt-get install -yq ./model/*.deb && rm -r model
           dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" app/linux/test.sh "$PWD/out" /usr/bin/swooplet
       - uses: actions/upload-artifact@v4
         if: always()

@@ -20,7 +20,7 @@ jobs:
           [ -n "$RELEASE" ] || RELEASE=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 30 --json tagName --jq '[.[].tagName|select(startswith("test-"))][0]')
           echo "app: $RELEASE"
           gh release download "$RELEASE" --repo "$GITHUB_REPOSITORY" --pattern "*.deb" --dir debs
-          gh release download model-trial1 --repo "$GITHUB_REPOSITORY" --pattern "*.deb" --dir debs
+          gh release download model-1 --repo "$GITHUB_REPOSITORY" --pattern "*.deb" --dir debs
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends ./debs/*.deb xvfb xauth dbus-x11 xfwm4 at-spi2-core libatk-adaptor mousepad gnome-calculator xdotool xinput x11-utils x11-xserver-utils xclip feh imagemagick ffmpeg pulseaudio pulseaudio-utils libasound2-plugins python3-gi python3-tk gir1.2-atspi-2.0 libreoffice-calc libreoffice-gtk3 libglib2.0-bin adwaita-icon-theme fonts-noto-core fonts-dejavu-core gsettings-desktop-schemas dconf-gsettings-backend
           rm -r debs

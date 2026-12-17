@@ -3,6 +3,7 @@ use crate::keys;
 use crate::picture::Picture;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::{Mutex, Once};
 use std::time::Duration;
 use swooplet_brain::run::Rect;
 use x11rb::connection::Connection;
@@ -10,7 +11,8 @@ use x11rb::protocol::composite::ConnectionExt as _;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xinput::{self, ChangeMode, ConnectionExt as _, HierarchyChange, HierarchyChangeData, HierarchyChangeDataAddMaster, HierarchyChangeDataRemoveMaster};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::{self, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, ImageFormat, ModMask, Window};
+use x11rb::protocol::Event;
+use x11rb::protocol::xproto::{self, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask, ImageFormat, ModMask, Window};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
@@ -52,6 +54,46 @@ pub fn tidy_up() {
 fn seconds(c: &RustConnection) -> R<Vec<(u16, u16)>> {
     let all = c.xinput_xi_query_device(xinput::Device::ALL_MASTER)?.reply()?.infos;
     Ok(all.into_iter().filter(|d| d.type_ == xinput::DeviceType::MASTER_POINTER && d.name.starts_with(SECOND.as_bytes())).map(|d| (d.deviceid, d.attachment)).collect())
+}
+/// Where the person is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Seen {
+    /// the window in front, unless that is Swooplet's own popup
+    pub now: Option<Window>,
+    /// the windows they were in, the last one first
+    pub last: Vec<Window>,
+}
+impl Seen {
+    fn add(&mut self, now: Option<Window>) {
+        self.now = now;
+        if let Some(w) = now {
+            self.last.retain(|o| *o != w);
+            self.last.insert(0, w);
+            self.last.truncate(8);
+        }
+    }
+}
+static SEEN: Mutex<Seen> = Mutex::new(Seen { now: None, last: vec![] });
+/// Where the person is at this moment. Ask when a command is given: a second later they may be in another window.
+pub fn seen() -> Seen {
+    SEEN.lock().unwrap().clone()
+}
+/// Follows the person from window to window.
+pub fn follow() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        std::thread::spawn(|| {
+            let _: R<()> = (|| {
+                let x = X::new()?;
+                x.c.change_window_attributes(x.root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE))?.check()?;
+                loop {
+                    let now = x.front().filter(|w| !x.is_place(*w));
+                    SEEN.lock().unwrap().add(now);
+                    while !matches!(x.c.wait_for_event()?, Event::PropertyNotify(e) if e.atom == x.a._NET_ACTIVE_WINDOW) {}
+                }
+            })();
+        });
+    });
 }
 pub struct X {
     c: RustConnection,
@@ -113,9 +155,13 @@ impl X {
     }
     /// All windows of other programs, the topmost one last. Panels and the desktop are not windows to work in.
     pub fn windows(&self) -> Vec<Window> {
-        let (me, a) = (Some(std::process::id()), &self.a);
-        let place = |w| self.numbers(w, a._NET_WM_WINDOW_TYPE).iter().any(|t| [a._NET_WM_WINDOW_TYPE_DOCK, a._NET_WM_WINDOW_TYPE_DESKTOP].contains(t));
-        self.numbers(self.root, a._NET_CLIENT_LIST_STACKING).into_iter().filter(|&w| self.pid(w) != me && !place(w)).collect()
+        let me = Some(std::process::id());
+        self.numbers(self.root, self.a._NET_CLIENT_LIST_STACKING).into_iter().filter(|&w| self.pid(w) != me && !self.is_place(w)).collect()
+    }
+    /// a panel or the desktop
+    fn is_place(&self, w: Window) -> bool {
+        let a = &self.a;
+        self.numbers(w, a._NET_WM_WINDOW_TYPE).iter().any(|t| [a._NET_WM_WINDOW_TYPE_DOCK, a._NET_WM_WINDOW_TYPE_DESKTOP].contains(t))
     }
     pub fn title(&self, w: Window) -> String {
         let r = self.c.get_property(false, w, self.a._NET_WM_NAME, AtomEnum::ANY, 0, 1024).ok().and_then(|r| r.reply().ok());
@@ -426,5 +472,18 @@ impl Sync for RustConnection {
     fn sync_now(&self) -> R<()> {
         self.get_input_focus()?.reply()?; // the answer comes after everything before it
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn remembers_where_the_person_was() {
+        let mut s = Seen::default();
+        for w in [Some(1), Some(2), None, Some(1), None] {
+            s.add(w); // None: the popup is in front
+        }
+        assert_eq!(s, Seen { now: None, last: vec![1, 2] });
     }
 }

@@ -31,8 +31,9 @@ const CARD: (f64, f64) = (560.0, 400.0);
 const EDGE: f64 = if cfg!(target_os = "macos") { 0.0 } else { 18.0 };
 
 enum Job {
-    Type(String),
-    Hear(Speech),
+    /// what was typed or said, and where the person was at that moment
+    Type(String, host::Seen),
+    Hear(Speech, host::Seen),
     /// the model, or the reason why there is none
     Mind(Result<Mind, String>),
     Clear,
@@ -197,9 +198,10 @@ fn ready() -> bool {
 }
 #[tauri::command]
 fn submit(app: AppHandle, s: State<App>, text: String) {
+    let seen = host::seen();
     talk_now(&app, false);
     say(&app, "think", &text);
-    let _ = s.jobs.send(Job::Type(text));
+    let _ = s.jobs.send(Job::Type(text, seen));
 }
 #[tauri::command]
 fn talk(app: AppHandle, on: bool) {
@@ -416,7 +418,10 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
         let set = s.set();
         brain.options = Options { careful: set.careful, practice: set.practice };
         match job {
-            Ok(Job::Type(t)) => match brain.run(&Said::Text(t)) {
+            Ok(Job::Type(t, seen)) => match {
+                brain.host.seen.set(Some(seen));
+                brain.run(&Said::Text(t))
+            } {
                 Outcome::Wait => Popup(app.clone()).status(Kind::Sorry, "I don't know what to do with that"),
                 Outcome::Stopped => {
                     Popup(app.clone()).panel_ends();
@@ -424,7 +429,7 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                 }
                 Outcome::Done | Outcome::Failed => {}
             },
-            Ok(Job::Hear(h)) => {
+            Ok(Job::Hear(h, seen)) => {
                 let Some(h) = h.after(done.0, done.1) else { continue };
                 let words = s.live.words(&h);
                 let said = match &brain.mind {
@@ -440,6 +445,7 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                     },
                     _ => Said::Sound { wav: base64(&wav(&h.sound)), words: words.unwrap_or_default(), last: h.last },
                 };
+                brain.host.seen.set(Some(seen));
                 match brain.run(&said) {
                     Outcome::Done | Outcome::Failed => {
                         done = (h.turn, h.to());
@@ -502,7 +508,7 @@ fn hear(app: &AppHandle, news: mic::News) {
         mic::News::Heard(Heard::Pause(h)) => {
             s.speaking.store(false, SeqCst);
             if s.asked.lock().unwrap().is_none() {
-                let _ = s.jobs.send(Job::Hear(h));
+                let _ = s.jobs.send(Job::Hear(h, host::seen()));
                 return;
             }
             // a question is open, so this is a yes or a no
@@ -599,7 +605,7 @@ fn main() {
             // only for tests: `swooplet --do "open notes"`. Never in the finished app, because any program could use it
             #[cfg(debug_assertions)]
             if let Some(t) = _args.iter().position(|a| a == "--do").and_then(|i| _args.get(i + 1)) {
-                let _ = app.state::<App>().jobs.send(Job::Type(t.clone()));
+                let _ = app.state::<App>().jobs.send(Job::Type(t.clone(), host::seen()));
                 return;
             }
             // opened again, for example by a shortcut of the desktop: works like a tap on the key

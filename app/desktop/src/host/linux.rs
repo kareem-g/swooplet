@@ -29,6 +29,9 @@ pub fn show(w: &WebviewWindow, key: bool) {
             let _ = x.set_focus();
             // the page inside has to have the keyboard too, also the very first time
             let _ = x.with_webview(|v| v.inner().grab_focus());
+        } else if x.label() == "pill" {
+            // it came back without taking the keyboard. From now on a click on it has to give it the keyboard again
+            gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || g.set_accept_focus(true));
         }
     });
 }
@@ -112,8 +115,8 @@ impl Native {
         }
         self.linux.act(a)
     }
-    pub fn begin(&self, beside: bool) {
-        self.linux.begin(beside);
+    pub fn begin(&self, beside: bool, seen: Option<swooplet_linux::Seen>) {
+        self.linux.begin(beside, seen);
     }
     pub fn end(&self) {
         self.linux.end();

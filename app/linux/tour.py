@@ -105,6 +105,9 @@ def ask(title, text, check, how="type", then=None, most=170, kind="one"):
     if how == "say":
         if popup(): start("swooplet").wait(); time.sleep(0.6)
         show(); time.sleep(0.5)
+    elif how == "click" and popup():                                                                       # like a person: no key, only the mouse
+        at = dict(x.split("=") for x in run("xdotool", "getwindowgeometry", "--shell", popup()).split() if "=" in x)
+        run("xdotool", "mousemove", str(int(at["X"]) + int(at["WIDTH"]) // 2), str(int(at["Y"]) + int(at["HEIGHT"]) // 2)); time.sleep(0.2); run("xdotool", "click", "1"); time.sleep(0.5)
     else: show()
     n = len(said()); r["t0"] = now()
     if how == "say": speak(text)
@@ -165,6 +168,7 @@ def everyday():
 def long():
     nothing(); L = dict(kind="long", most=420)
     ask("5 steps: calculate", "open the calculator, then press 7, then press times, then press 8, then press equals", lambda r: "56" in calc(), **L)
+    ask("Click on the popup", "press 5", lambda r: did(r, "Clicked 5"), how="click")
     notes("First line")
     ask("4 steps: add and save", "go to the end of the document, then press enter, then type Buy batteries, then save the file", lambda r: saved().split() == "First line Buy batteries".split(), **L)
     ask("4 steps: two windows", "put this window on the left, then open the calculator, then put the window on the right", lambda r: left("mousepad") and right("calculator"), **L)

@@ -13,6 +13,16 @@ mod blank;
 use blank as native;
 
 pub use native::{ask_permission, float, permissions, show};
+#[cfg(target_os = "linux")]
+pub use swooplet_linux::{Seen, seen};
+/// Where the person is when they give a command.
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone, Debug, Default)]
+pub struct Seen;
+#[cfg(not(target_os = "linux"))]
+pub fn seen() -> Seen {
+    Seen
+}
 use serde_json::json;
 use swooplet_brain::run::{Act, Host, Mark, Rect, Spot};
 use swooplet_brain::words::{Platform, Screen};
@@ -28,10 +38,12 @@ pub fn glimpse(r: Rect) -> Option<String> {
 pub struct Computer {
     app: AppHandle,
     native: native::Native,
+    /// where the person was when they gave the command that comes next
+    pub seen: std::cell::Cell<Option<Seen>>,
 }
 impl Computer {
     pub fn new(app: AppHandle) -> Self {
-        Computer { native: native::Native::new(app.clone()), app }
+        Computer { native: native::Native::new(app.clone()), app, seen: Default::default() }
     }
     /// Remembers the app in front, just before the popup opens.
     pub fn note(&self) {
@@ -71,7 +83,11 @@ impl Host for Computer {
         self.native.cell(keys, cell)
     }
     fn begin(&self) {
-        self.native.begin(self.app.state::<crate::App>().set().background);
+        let beside = self.app.state::<crate::App>().set().background;
+        #[cfg(target_os = "linux")]
+        self.native.begin(beside, self.seen.take());
+        #[cfg(not(target_os = "linux"))]
+        self.native.begin(beside);
     }
     fn end(&self) {
         self.native.end();

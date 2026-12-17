@@ -16,6 +16,7 @@ use swooplet_brain::ears::base64;
 use swooplet_brain::run::{Act, Rect, Spot};
 use swooplet_brain::words::{How, Item, Row, Screen, tidy};
 use x::X;
+pub use x::{Seen, seen};
 
 /// A picture (JPEG in base64) of a part of the screen, cut to what is visible at its top. Only on X11, where nobody has to be asked.
 pub fn glimpse(r: Rect) -> Option<String> {
@@ -85,16 +86,50 @@ impl Linux {
         let wayland = wayland();
         if !wayland {
             x::tidy_up();
+            x::follow();
         }
         Linux { wayland, beside: RefCell::default(), field: RefCell::default(), given: Cell::new(false), ax: Ax::new(), x: if wayland { None } else { X::new().ok() }, portal: RefCell::default(), memory: folder.join("desktop-permission"), aside, front: RefCell::default(), window: RefCell::default(), places: RefCell::default(), menus: RefCell::default(), place: RefCell::default(), all: apps::installed() }
     }
     fn ahead(&self, ax: &Ax) -> Option<(Node, Node)> {
         ax.front(self.x.as_ref().and_then(|x| x.pid(x.front()?)))
     }
+    /// Finds the window that was meant: the one the person was in when they gave the command.
+    fn aim(&self, seen: Option<&Seen>) {
+        let (Some(x), Some(s), Ok(ax)) = (&self.x, seen, &self.ax) else {
+            self.note();
+            return;
+        };
+        let goes_on = {
+            let b = self.beside.borrow();
+            b.on && b.rest.is_some() && !b.chain.is_empty() && s.now.is_none_or(|f| Some(f) == b.rest)
+        };
+        if goes_on {
+            self.same();
+            if self.window.borrow().is_some() {
+                return;
+            }
+        }
+        let open = x.windows();
+        let Some(w) = s.now.iter().chain(&s.last).copied().find(|w| open.contains(w)) else {
+            self.note();
+            return;
+        };
+        if !self.beside.borrow().on && x.front().is_some_and(|f| f != w) {
+            x.activate(w); // they went on to another window in the meantime
+        }
+        let f = x.pid(w).and_then(|p| ax.window(p, &x.title(w)));
+        if f.is_some() {
+            *self.front.borrow_mut() = f;
+        } else {
+            self.note();
+        }
+        *self.window.borrow_mut() = Some(w);
+    }
     /// A task begins. `beside`: stay in this window and leave the person's mouse and keyboard alone.
-    pub fn begin(&self, beside: bool) {
+    /// `seen`: where the person was when they gave the command.
+    pub fn begin(&self, beside: bool, seen: Option<Seen>) {
         self.beside.borrow_mut().on = beside;
-        self.note();
+        self.aim(seen.as_ref());
         let (w, x) = (*self.window.borrow(), self.x.as_ref());
         let mut b = self.beside.borrow_mut();
         if !beside {
@@ -109,7 +144,8 @@ impl Linux {
         b.known = x.map(X::windows).unwrap_or_default();
         // the window from the last task may be closed by now
         let still = b.person.filter(|p| b.known.contains(p));
-        b.person = x.and_then(X::front).or(still).or(w);
+        let last = seen.iter().flat_map(|s| &s.last).copied().find(|p| b.known.contains(p));
+        b.person = x.and_then(X::front).or(last).or(still).or(w);
         b.put_back.clear();
         self.given.set(false);
         *self.field.borrow_mut() = None;
@@ -492,7 +528,7 @@ impl Linux {
             Act::Type(t, soft) => self.there(|h| h.write(t, *soft)),
             Act::Key(k, n) => self.there(|h| (0..*n).try_for_each(|_| h.press(k))),
             Act::Set(r, v) => self.set(ax, r, v),
-            Act::Window(what) => match (&self.x, *self.window.borrow()) {
+            Act::Window(what) => match (&self.x, self.window.borrow().or_else(|| self.x.as_ref()?.windows().last().copied())) {
                 (Some(x), Some(w)) if what == "next" && self.is_beside() => {
                     let other = x.windows().into_iter().rev().find(|o| *o != w).ok_or("There is no other window")?;
                     let mut b = self.beside.borrow_mut();

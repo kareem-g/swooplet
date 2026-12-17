@@ -52,10 +52,43 @@ struct Beside {
     person: Option<u32>,
     /// the window of the program that was opened for this task
     opened: Option<u32>,
+    /// the windows that were there when a program was started, until its window has come
+    waiting: Option<Vec<u32>>,
     /// new windows that were put behind the person's window, and when that happened first
     put_back: Vec<(u32, Instant)>,
     /// the window in front when the last task ended: until that changes, the next task goes on in the same place
     rest: Option<u32>,
+}
+impl Beside {
+    /// What it means that this window is in front, while the person types in `typing`. Gives the window that has to get the front back.
+    fn front_is(&mut self, now: u32, typing: Option<u32>, ours: bool) -> Option<u32> {
+        if !self.busy {
+            return None;
+        }
+        // the window of the program that is just opening took the front by itself: nobody went there
+        let came = self.waiting.as_ref().is_some_and(|w| !w.contains(&now));
+        if let Some(p) = typing.filter(|p| *p != now && (came || self.chain.contains(&now)) && !self.chain.contains(p)) {
+            self.person = Some(p); // they never left it: only the window manager believes so
+            return Some(p);
+        }
+        if self.person == Some(now) {
+            return None;
+        }
+        if came {
+            return self.person;
+        }
+        // a new window takes the front by itself, on a busy computer quite late and more than once. After that it was the person
+        let first = self.put_back.iter().find(|p| p.0 == now).map(|p| p.1);
+        let new = (self.opened == Some(now) || !self.known.contains(&now)) && first.is_none_or(|t| t.elapsed() < Duration::from_millis(1500));
+        if !self.chain.contains(&now) || !(ours || new) {
+            self.person = Some(now); // the person went there
+            return None;
+        }
+        if new && first.is_none() {
+            self.put_back.push((now, Instant::now()));
+        }
+        self.person
+    }
 }
 /// A program was started, but its window is not there yet.
 struct Opening {
@@ -199,6 +232,7 @@ impl Linux {
         b.person = x.and_then(X::front).or(last).or(still).or(w);
         b.put_back.clear();
         b.opened = None;
+        b.waiting = None;
         self.given.set(false);
         *self.field.borrow_mut() = None;
     }
@@ -245,26 +279,9 @@ impl Linux {
     /// The person keeps the window they work in. `ours`: what just came to the front did so because of Swooplet.
     fn give_front_back(&self, ours: bool) {
         let Some((x, now)) = self.x.as_ref().and_then(|x| Some((x, x.front()?))) else { return };
-        let mut b = self.beside.borrow_mut();
-        if let Some(p) = x.typing_in().filter(|p| b.busy && *p != now && b.chain.contains(&now) && !b.chain.contains(p)) {
-            b.person = Some(p); // they never left it: only the window manager believes so
-            x.give_back_to(p);
-            return;
-        }
-        if !b.busy || b.person == Some(now) {
-            return;
-        }
-        // a new window takes the front by itself, on a busy computer quite late and more than once. After that it was the person
-        let first = b.put_back.iter().find(|p| p.0 == now).map(|p| p.1);
-        let new = (b.opened == Some(now) || !b.known.contains(&now)) && first.is_none_or(|t| t.elapsed() < Duration::from_millis(1500));
-        if !b.chain.contains(&now) || !(ours || new) {
-            b.person = Some(now); // the person went there
-            return;
-        }
-        if new && first.is_none() {
-            b.put_back.push((now, Instant::now()));
-        }
-        if let Some(p) = b.person {
+        let typing = x.typing_in();
+        let back = self.beside.borrow_mut().front_is(now, typing, ours);
+        if let Some(p) = back {
             x.give_back_to(p);
         }
     }
@@ -448,6 +465,7 @@ impl Linux {
             (b.chain, b.pid) = (vec![w], x.pid(w));
             b.known = x.windows();
             b.opened = None;
+            b.waiting = None;
         };
         if let Some(w) = x.window_of(|n| app.is(n)) {
             here(w);
@@ -455,12 +473,19 @@ impl Linux {
         }
         let (before, old) = (x.windows(), x.children());
         let mut soon: Option<Instant> = None; // since when its window is there, but not shown
-        app.start_behind()?;
+        self.beside.borrow_mut().waiting = Some(before.clone());
+        app.start_behind().inspect_err(|_| self.beside.borrow_mut().waiting = None)?;
         let until = Instant::now() + Duration::from_secs(20);
         while Instant::now() < until {
             // every moment counts here: the person may be typing
             std::thread::sleep(Duration::from_millis(if soon.is_some() { 2 } else { 8 }));
-            let Some(w) = x.windows().into_iter().rev().find(|w| !before.contains(w)) else {
+            let person = self.beside.borrow().person.and_then(|p| x.pid(p));
+            let (theirs, come): (Vec<u32>, Vec<u32>) = x.windows().into_iter().rev().filter(|w| !before.contains(w)).partition(|w| person.is_some() && x.pid(*w) == person && !x.calls_itself(*w, |n| app.is(n)));
+            if let Some(w) = self.beside.borrow_mut().waiting.as_mut() {
+                // a dialog that the person opened in their own program
+                theirs.into_iter().for_each(|t| if !w.contains(&t) { w.push(t) });
+            }
+            let Some(w) = come.first().copied() else {
                 self.give_front_back(false); // notices where the person goes in the meantime
                 let person = self.beside.borrow().person;
                 if let Some(p) = person.filter(|_| x.about_to_open(&old) && soon.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(2)) {
@@ -480,6 +505,7 @@ impl Linux {
             }
             return Ok(());
         }
+        self.beside.borrow_mut().waiting = None;
         Err(format!("{} does not open", app.name))
     }
     /// Goes to a cell of a spreadsheet and looks whether it got there, so that nothing is ever written into the wrong one.
@@ -769,5 +795,30 @@ impl Hands<'_> {
             Hands::X(h, _) => h.write(t, soft),
             Hands::Portal(h) => t.chars().try_for_each(|c| h.press(if c == '\n' && soft { &[keys::SHIFT] } else { &[] }, keys::of_char(c))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_person_keeps_their_window() {
+        // 1: the person's, 2: where Swooplet works, 3: another one of theirs, 9: the program that opens
+        let mut b = Beside { on: true, busy: true, chain: vec![2], known: vec![1, 2, 3], person: Some(1), ..Default::default() };
+        assert_eq!(b.front_is(1, Some(1), false), None);
+        assert_eq!(b.front_is(2, Some(1), true), Some(1), "only the window manager believes that they went there");
+        assert_eq!((b.front_is(3, Some(3), false), b.person), (None, Some(3)), "they went to another window");
+        assert_eq!((b.front_is(2, Some(2), false), b.person), (None, Some(2)), "they came to where Swooplet works");
+        // a program opens and takes the front before Swooplet knows its window
+        (b.person, b.waiting) = (Some(1), Some(vec![1, 2, 3]));
+        for typing in [Some(9), Some(1), None] {
+            assert_eq!((b.front_is(9, typing, false), b.person), (Some(1), Some(1)), "nobody went there: {typing:?}");
+        }
+        assert_eq!((b.front_is(3, Some(3), false), b.person), (None, Some(3)), "they may go elsewhere in the meantime");
+        // then Swooplet works in it; it may come to the front once more
+        (b.chain, b.known, b.waiting, b.opened) = (vec![9], vec![1, 2, 3, 9], None, Some(9));
+        assert_eq!(b.front_is(9, Some(9), false), Some(3));
+        b.put_back = vec![(9, Instant::now() - Duration::from_secs(3))];
+        assert_eq!((b.front_is(9, Some(9), false), b.person), (None, Some(9)), "much later it was the person");
     }
 }

@@ -344,10 +344,11 @@ impl X {
     }
     /// The topmost window whose program calls itself like this.
     pub fn window_of(&self, is: impl Fn(&str) -> bool) -> Option<Window> {
-        self.numbers(self.root, self.a._NET_CLIENT_LIST_STACKING).into_iter().rev().find(|&w| {
-            let class = self.c.get_property(false, w, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).ok().and_then(|r| r.reply().ok()).map(|r| r.value).unwrap_or_default();
-            class.split(|b| *b == 0).any(|n| is(&String::from_utf8_lossy(n)))
-        })
+        self.numbers(self.root, self.a._NET_CLIENT_LIST_STACKING).into_iter().rev().find(|&w| self.calls_itself(w, &is))
+    }
+    pub fn calls_itself(&self, w: Window, is: impl Fn(&str) -> bool) -> bool {
+        let class = self.c.get_property(false, w, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).ok().and_then(|r| r.reply().ok()).map(|r| r.value).unwrap_or_default();
+        class.split(|b| *b == 0).any(|n| is(&String::from_utf8_lossy(n)))
     }
     pub fn arrange(&self, w: Window, what: &str) -> Result<(), String> {
         let a = &self.a;

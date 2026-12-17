@@ -201,6 +201,7 @@ fn submit(app: AppHandle, s: State<App>, text: String) {
     let seen = host::seen();
     talk_now(&app, false);
     say(&app, "think", &text);
+    s.stopper.make_way();
     let _ = s.jobs.send(Job::Type(text, seen));
 }
 #[tauri::command]
@@ -508,6 +509,7 @@ fn hear(app: &AppHandle, news: mic::News) {
         mic::News::Heard(Heard::Pause(h)) => {
             s.speaking.store(false, SeqCst);
             if s.asked.lock().unwrap().is_none() {
+                s.stopper.make_way();
                 let _ = s.jobs.send(Job::Hear(h, host::seen()));
                 return;
             }

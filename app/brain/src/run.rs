@@ -183,8 +183,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
     }
     /// Looks at the screen and lets the model read it, so that the next answer comes quickly. Call it whenever nothing else is going on.
     pub fn look(&mut self) {
+        let job = self.stopper.job();
         self.see_screen();
-        if let Some(m) = &self.mind {
+        if let Some(m) = self.mind.as_ref().filter(|_| self.stopper.alive(job)) {
             if !self.list.text.is_empty() && self.list.text != self.read && m.read(&self.list.text, &self.stopper).is_ok() {
                 self.read = self.list.text.clone();
             }
@@ -791,6 +792,16 @@ mod tests {
         assert_eq!((p.did.borrow().clone(), seen.len()), (vec![key("cmd+a")], 0));
         let (_, p, _) = go("delete everything", vec![], true);
         assert_eq!(*p.did.borrow(), [key("cmd+a"), key("delete")]);
+    }
+    #[test]
+    fn a_command_does_not_wait_for_reading_ahead() {
+        let s = Stopper::default();
+        let reading = s.job();
+        s.make_way();
+        assert!(!s.alive(reading));
+        let task = s.begin();
+        s.make_way();
+        assert!(s.alive(task), "what runs goes on");
     }
     #[test]
     fn works_a_sum_out_in_the_calculator() {

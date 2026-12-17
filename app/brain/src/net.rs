@@ -39,6 +39,12 @@ impl Stopper {
         self.stop();
         true
     }
+    /// A command is about to come: reading the screen ahead must not keep it waiting. A running task goes on.
+    pub fn make_way(&self) {
+        if self.0.phase.load(SeqCst) == IDLE {
+            self.stop();
+        }
+    }
     pub(crate) fn begin(&self) -> u64 {
         self.0.phase.store(THINKING, SeqCst);
         self.0.job.fetch_add(1, SeqCst) + 1

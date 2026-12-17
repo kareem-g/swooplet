@@ -50,8 +50,10 @@ struct Beside {
     known: Vec<u32>,
     /// what the person works in
     person: Option<u32>,
-    /// new windows that were put behind the person's window once
-    put_back: Vec<u32>,
+    /// the window of the program that was opened for this task
+    opened: Option<u32>,
+    /// new windows that were put behind the person's window, and when that happened first
+    put_back: Vec<(u32, Instant)>,
     /// the window in front when the last task ended: until that changes, the next task goes on in the same place
     rest: Option<u32>,
 }
@@ -196,6 +198,7 @@ impl Linux {
         let last = seen.iter().flat_map(|s| &s.last).copied().find(|p| b.known.contains(p));
         b.person = x.and_then(X::front).or(last).or(still).or(w);
         b.put_back.clear();
+        b.opened = None;
         self.given.set(false);
         *self.field.borrow_mut() = None;
     }
@@ -251,13 +254,15 @@ impl Linux {
         if !b.busy || b.person == Some(now) {
             return;
         }
-        let new = !b.known.contains(&now) && !b.put_back.contains(&now);
+        // a new window takes the front by itself, on a busy computer quite late and more than once. After that it was the person
+        let first = b.put_back.iter().find(|p| p.0 == now).map(|p| p.1);
+        let new = (b.opened == Some(now) || !b.known.contains(&now)) && first.is_none_or(|t| t.elapsed() < Duration::from_millis(1500));
         if !b.chain.contains(&now) || !(ours || new) {
             b.person = Some(now); // the person went there
             return;
         }
-        if new {
-            b.put_back.push(now);
+        if new && first.is_none() {
+            b.put_back.push((now, Instant::now()));
         }
         if let Some(p) = b.person {
             x.give_back_to(p);
@@ -442,6 +447,7 @@ impl Linux {
             let mut b = self.beside.borrow_mut();
             (b.chain, b.pid) = (vec![w], x.pid(w));
             b.known = x.windows();
+            b.opened = None;
         };
         if let Some(w) = x.window_of(|n| app.is(n)) {
             here(w);
@@ -458,6 +464,7 @@ impl Linux {
                 continue;
             };
             here(w);
+            self.beside.borrow_mut().opened = Some(w);
             let calm = Instant::now() + Duration::from_millis(700);
             while Instant::now() < calm {
                 self.give_front_back(true); // most desktops put new windows in front

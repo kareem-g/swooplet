@@ -99,7 +99,7 @@ def speak(text, wait=True):
     if wait: a.wait(); b.wait()
 ANSWER = re.compile(r"^(done|sorry|ask): ?(.*)"); begin = time.time(); film_p = None; R = []
 def now(): return time.time() - begin
-def ask(title, text, check, how="type", then=None, most=170, kind="one"):
+def ask(title, text, check, how="type", then=None, most=170, kind="one", hold=0):
     """then: what to answer to a question, "yes" or "no", said aloud"""
     r = {"kind": kind, "title": title, "words": text, "how": how}
     if how == "say":
@@ -120,7 +120,7 @@ def ask(title, text, check, how="type", then=None, most=170, kind="one"):
     time.sleep(1.2)
     try: r["ok"] = bool(until(lambda: check(r), 4))
     except Exception as e: r["ok"] = False; r["error"] = repr(e)
-    time.sleep(1.0); r["t3"] = now(); run("import", "-window", "root", f"{out}/{len(R) + 1:02d}.jpg"); R.append(r)
+    time.sleep(1.0 + (hold if film else 0)); r["t3"] = now(); run("import", "-window", "root", f"{out}/{len(R) + 1:02d}.jpg"); R.append(r)
     print(("ok    " if r["ok"] else "FAIL  ") + f"{title}: {text!r} {r['took']} s | {' | '.join(r['said'][-3:])}"[:420], flush=True)
     json.dump(R, open(f"{out}/results.json", "w"), indent=1)
 def did(r, *w): s = " ".join(r["said"]).lower(); return all(x.lower() in s for x in w) and "done:" in s
@@ -149,8 +149,8 @@ def everyday():
     ask("Draw", "circle the top left corner in blue", lambda r: did(r, "circle"))
     ask("Write on the screen", "write Look here on the screen", lambda r: did(r))
     ask("Clear the drawings", "clear the drawings", lambda r: did(r))
-    ask("Ask about the screen", "what is this window about?", lambda r: any(l.startswith("answer:") and re.search("text|line|note|edit|document|file|mousepad", l.lower()) for l in r["said"]))
-    ask("Work out a sum", "what is 4197 times 771?", lambda r: any("3,235,887" in l for l in r["said"]))
+    ask("Ask about the screen", "what is this window about?", lambda r: any(l.startswith("answer:") and re.search("text|line|note|edit|document|file|mousepad", l.lower()) for l in r["said"]), hold=6)
+    ask("Work out a sum", "what is 4197 times 771?", lambda r: any("3,235,887" in l for l in r["said"]), hold=2)
     notes("my secret plan")
     ask("Asks first, you say no", "delete everything", lambda r: "asked" in r and doc() == "my secret plan", then="No.")
     ask("Asks first, you say yes", "delete everything", lambda r: "asked" in r and doc() == "", then="Yes, do it.")
@@ -244,7 +244,7 @@ if film:
         sp.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=0x15171c:s=1280x896:r=24", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-vf", f"drawtext=fontfile={font % ''}:textfile={tmp}/c{i}.txt:expansion=none:x=90:y=(h-text_h)/2:fontsize=30:line_spacing=16:fontcolor=white,format=yuv420p", "-t", str(secs), "-c:v", "libx264", "-crf", "23", "-c:a", "aac", f], check=True); parts.append(f)
     off = 0.0
     good = lambda k: f"{sum(r['ok'] for r in R if r['kind'] == k)} of {sum(r['kind'] == k for r in R)}"
-    card("Swooplet - test with the trial model\n\nEverything here runs offline on a small GitHub computer\nwithout a graphics chip, so the model is slow.\nWaiting is sped up. The real time is always shown.", 6)
+    card("Swooplet - test with the trial model\n\nEverything here runs offline on a small GitHub computer\nwithout a graphics chip, so the model is slow.\nRecording the screen slows it down even more.\nWaiting is sped up. The real time is always shown.", 6)
     for i, r in enumerate(R):
         if r["kind"] != "one" and (i == 0 or R[i - 1]["kind"] != r["kind"]): card("Long tasks\n\nSeveral steps from one sentence" if r["kind"] == "long" else "Work in the background\n\nThe person keeps typing in their own window\nwhile Swooplet works in another one", 4)
         how = "says" if r["how"] == "say" else "types"; top = f"{i + 1}/{len(R)}  {r['title']}"; q = r["words"] if len(r["words"]) < 100 else r["words"][:97] + "..."

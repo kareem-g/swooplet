@@ -40,6 +40,9 @@ enum Job {
     Clear,
     /// the popup is about to open: remember the app in front and what is behind the glass, then open
     Open(bool),
+    /// for tests: print what Swooplet reads from the app in front
+    #[cfg(debug_assertions)]
+    See,
 }
 struct App {
     jobs: Sender<Job>,
@@ -503,6 +506,13 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                 brain.mind = m.ok();
             }
             Ok(Job::Clear) => brain.clear(),
+            #[cfg(debug_assertions)]
+            Ok(Job::See) => {
+                use swooplet_brain::run::Host;
+                let Some(s) = brain.host.screen() else { continue };
+                let rows: Vec<String> = s.items.iter().map(|i| format!("{} [{}] {}", i.role, i.name, i.value)).collect();
+                log(format_args!("see: {} | permissions {:?} | {} things, {} menus | {}", s.app, host::permissions(), rows.len(), s.menus.len(), rows.join(" ; ")));
+            }
             Ok(Job::Open(talk)) => {
                 let Some(w) = window(&app, "pill") else { continue };
                 brain.host.note();
@@ -648,6 +658,21 @@ fn main() {
             if let Some(t) = _args.iter().position(|a| a == "--do").and_then(|i| _args.get(i + 1)) {
                 let _ = app.state::<App>().jobs.send(Job::Type(t.clone(), host::seen()));
                 return;
+            }
+            #[cfg(debug_assertions)]
+            for a in &_args {
+                let s = app.state::<App>();
+                match a.as_str() {
+                    "--see" => return drop(s.jobs.send(Job::See)),
+                    "--yes" | "--no" => {
+                        s.answer(a == "--yes");
+                        return;
+                    }
+                    "--clear" => return drop(s.jobs.send(Job::Clear)),
+                    "--show" => return if is_open(app) {} else { open(app, false) },
+                    "--quit" => return app.exit(0),
+                    _ => {}
+                }
             }
             // opened again, for example by a shortcut of the desktop: works like a tap on the key
             if is_open(app) { close(app) } else { open(app, app.state::<App>().set().listen) }

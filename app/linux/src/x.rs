@@ -12,7 +12,7 @@ use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xinput::{self, ChangeMode, ConnectionExt as _, HierarchyChange, HierarchyChangeData, HierarchyChangeDataAddMaster, HierarchyChangeDataRemoveMaster};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::Event;
-use x11rb::protocol::xproto::{self, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask, ImageFormat, ModMask, NotifyDetail, NotifyMode, Window};
+use x11rb::protocol::xproto::{self, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask, CreateWindowAux, ImageFormat, InputFocus, ModMask, NotifyDetail, NotifyMode, PropMode, Window, WindowClass};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
@@ -104,6 +104,8 @@ pub struct X {
     a: Atoms,
     keys: RefCell<Keys>,
     xkb: bool,
+    /// its own line, and a window that nobody sees: only for asking what time it is
+    clock: Option<(RustConnection, Window)>,
 }
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 fn say<T>(r: R<T>) -> Result<T, String> {
@@ -111,6 +113,12 @@ fn say<T>(r: R<T>) -> Result<T, String> {
 }
 const MESSAGE: EventMask = EventMask::SUBSTRUCTURE_NOTIFY;
 
+fn clock() -> R<(RustConnection, Window)> {
+    let (c, n) = RustConnection::connect(None)?;
+    let (w, root) = (c.generate_id()?, c.setup().roots[n].root);
+    c.create_window(0, w, root, -9, -9, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE))?.check()?;
+    Ok((c, w))
+}
 impl X {
     pub fn new() -> Result<X, String> {
         say((|| {
@@ -119,7 +127,7 @@ impl X {
             let a = Atoms::new(&c)?.reply()?;
             c.xtest_get_version(2, 2)?.reply()?;
             let xkb = c.xkb_use_extension(1, 0)?.reply().is_ok_and(|r| r.supported);
-            let x = X { c, second: RefCell::default(), beside: Cell::new(false), root, a, keys: RefCell::default(), xkb };
+            let x = X { c, second: RefCell::default(), beside: Cell::new(false), root, a, keys: RefCell::default(), xkb, clock: clock().ok() };
             x.learn_keys()?;
             Ok(x)
         })())
@@ -215,13 +223,28 @@ impl X {
         }
         false
     }
+    /// The time as the screen counts it. Adding nothing to a property makes it say so.
+    fn time(&self) -> Option<u32> {
+        let (c, w) = self.clock.as_ref()?;
+        c.change_property(PropMode::APPEND, *w, AtomEnum::WM_NAME, AtomEnum::STRING, 8, 0, &[]).ok()?;
+        c.flush().ok()?;
+        loop {
+            if let Event::PropertyNotify(e) = c.wait_for_event().ok()? {
+                return Some(e.time);
+            }
+        }
+    }
     /// The window that gets what the person types. The window manager can be wrong about it: it takes the second keyboard for theirs.
     pub fn typing_in(&self) -> Option<Window> {
+        self.keyboard_in().filter(|w| self.pid(*w) != Some(std::process::id()))
+    }
+    /// The same, also when it is Swooplet's popup.
+    fn keyboard_in(&self) -> Option<Window> {
         let mut w = self.c.get_input_focus().ok()?.reply().ok()?.focus;
         let all = self.numbers(self.root, self.a._NET_CLIENT_LIST_STACKING);
         for _ in 0..12 {
             if all.contains(&w) {
-                return Some(w).filter(|w| self.pid(*w) != Some(std::process::id()));
+                return Some(w);
             }
             if w <= 1 || w == self.root {
                 return None;
@@ -230,10 +253,45 @@ impl X {
         }
         None
     }
+    /// The person gave a command in the popup: their keyboard goes back to their window, unless they went to another one in the same moment.
+    pub fn leave_popup(&self, p: Window) {
+        let t = self.time(); // before looking: whatever they do from now on is newer than this, and then the screen ignores us
+        match (self.keyboard_in(), t) {
+            (Some(w), _) if self.pid(w) != Some(std::process::id()) => return,
+            (Some(_), Some(t)) if self.c.set_input_focus(InputFocus::POINTER_ROOT, p, t).is_ok_and(|r| r.check().is_ok()) => {
+                for _ in 0..30 {
+                    if self.front().is_some() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            _ => {}
+        }
+        if self.front().is_none() {
+            self.bring_back(p);
+        }
+    }
+    /// Like `activate`, but gives way as soon as the person goes to another window.
+    fn bring_back(&self, p: Window) {
+        let before = self.front();
+        for _ in 0..3 {
+            if self.tell(p, self.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]).is_err() {
+                return;
+            }
+            for _ in 0..30 {
+                let now = self.front();
+                if now == Some(p) || (now.is_some() && now != before) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
     /// Puts the person's window back in front.
     pub fn give_back_to(&self, p: Window) {
         if self.typing_in() != Some(p) {
-            self.activate(p);
+            self.bring_back(p);
             return;
         }
         // their keyboard never left it, so asking for it again changes nothing: tell the window manager where it is

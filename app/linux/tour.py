@@ -187,14 +187,14 @@ w=t.Tk();w.title("My work");w.geometry("560x420+690+340");x=t.Text(w,font=("Deja
 def keep(): open(%r,"w").write(x.get("1.0","end-1c"));w.after(100,keep)
 keep();w.mainloop()""" % f"{tmp}/mine"
 STORY = "I keep writing my own text here while Swooplet does its job in the other window. My mouse stays where I put it, and every letter has to arrive. "
-def beside(title, text, check, before=lambda: None, most=420):
+def beside(title, text, check, before=lambda: None, most=420, late=0.0):
     """Like `ask`, but the person goes on typing and moves their own mouse at the same time."""
     run("pkill", "-f", "mine.py"); time.sleep(0.3); open(f"{tmp}/mine.py", "w").write(MINE); start("/usr/bin/python3", f"{tmp}/mine.py"); until(lambda: run("xdotool", "search", "--name", "^My work$")); time.sleep(1)
     before()                                            # the window for Swooplet is in front when the command is given; then the person goes to their own
     me = run("xdotool", "search", "--name", "^My work$").split()[-1]; typed = []; lost = []; stop = []
     def person():
-        until(lambda: len([l for l in said()[n:] if l.startswith(("think", "done"))]), 60, 0.05)      # as soon as the command is given
-        run("xdotool", "mousemove", "900", "600"); run("xdotool", "windowactivate", "--sync", me)
+        until(lambda: len([l for l in said()[n:] if l.startswith(("think", "done"))]), 60, 0.05)      # as soon as the command is given, or a moment later
+        time.sleep(late); run("xdotool", "mousemove", "900", "600"); run("xdotool", "windowactivate", "--sync", me)
         while not stop:
             for c in STORY:
                 if stop: break
@@ -221,9 +221,10 @@ def online():
     ask("A question about the screen", "what does this text say?", lambda r: answer(r, "notes") and not any("Wikipedia" in l for l in r["said"]), kind="web", hold=4)
 def together():
     again(background=True)
-    beside("While you keep working", "make me a grocery list with milk, eggs and bread", lambda r: all(w in doc().lower() for w in ("milk", "egg", "bread")), lambda: (notes(""), run("xdotool", "search", "--class", "mousepad", "windowmove", "20", "40")))
-    beside("While you keep working", "open the calculator, then press 7, then press times, then press 8, then press equals", lambda r: "56" in calc(), nothing)
-    beside("While you keep working", "go to the end of the document, then press enter, then type Buy batteries, then save the file", lambda r: saved().split() == "First line Buy batteries".split(), lambda: notes("First line"))
+    for late in ((0, 0.04, 0.08, 0.15, 0.4) if only == "together" else (0,)):      # alone, it looks for trouble at many moments
+        beside("While you keep working", "make me a grocery list with milk, eggs and bread", lambda r: all(w in doc().lower() for w in ("milk", "egg", "bread")), lambda: (notes(""), run("xdotool", "search", "--class", "mousepad", "windowmove", "20", "40")), late=late)
+        beside("While you keep working", "open the calculator, then press 7, then press times, then press 8, then press equals", lambda r: "56" in calc(), nothing, late=late)
+        beside("While you keep working", "go to the end of the document, then press enter, then type Buy batteries, then save the file", lambda r: saved().split() == "First line Buy batteries".split(), lambda: notes("First line"), late=late)
     run("pkill", "-f", "mine.py"); print("second pointers:", run("xinput", "list", "--short").count("master pointer") - 1)
 
 ready = until(lambda: any(l.startswith("model: ready") for l in said()), 240, 1); print("model ready" if ready else "THE MODEL DID NOT START", [l for l in said() if l.startswith("model")], f"{now():.0f} s", flush=True)

@@ -528,7 +528,7 @@ impl Linux {
         }
         // the person typed into the popup: they get the keyboard back before anything is done
         if let Some((x, p)) = self.x.as_ref().zip(self.beside.borrow().person).filter(|(x, _)| !self.given.replace(true) && x.front().is_none()) {
-            x.activate(p);
+            x.leave_popup(p);
         }
         let r = self.do_it(a);
         self.give_front_back(true);

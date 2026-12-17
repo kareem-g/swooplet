@@ -5,6 +5,15 @@ pub mod keys;
 pub mod picture;
 pub mod portal;
 pub mod x;
+/// Tells the tests what happens with the keyboard (SWOOPLET_NOTES=1). Never what is typed.
+#[macro_export]
+macro_rules! note {
+    ($($a:tt)*) => { if $crate::notes() { eprintln!("keyboard {}: {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis() % 1_000_000), format!($($a)*)); } };
+}
+pub fn notes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SWOOPLET_NOTES").is_some())
+}
 
 use ax::{Ax, Node};
 use picture::Picture;
@@ -233,6 +242,7 @@ impl Linux {
         b.put_back.clear();
         b.opened = None;
         b.waiting = None;
+        note!("begin: person {:x} front {:x} chain {:x?} windows {:x?}", b.person.unwrap_or(0), x.and_then(X::front).unwrap_or(0), b.chain, b.known);
         self.given.set(false);
         *self.field.borrow_mut() = None;
     }
@@ -280,9 +290,15 @@ impl Linux {
     fn give_front_back(&self, ours: bool) {
         let Some((x, now)) = self.x.as_ref().and_then(|x| Some((x, x.front()?))) else { return };
         let typing = x.typing_in();
+        let was = self.beside.borrow().person;
         let back = self.beside.borrow_mut().front_is(now, typing, ours);
+        let person = self.beside.borrow().person;
+        if back.is_some() || was != person {
+            note!("front {now:x} typing {:x} person {:x} -> {:x} ours {ours} back {:x}", typing.unwrap_or(0), was.unwrap_or(0), person.unwrap_or(0), back.unwrap_or(0));
+        }
         if let Some(p) = back {
             x.give_back_to(p);
+            note!("given back: front {:x} typing {:x}", x.front().unwrap_or(0), x.typing_in().unwrap_or(0));
         }
     }
     /// Remembers which app is in front. Call it before Swooplet opens its popup.
@@ -468,6 +484,7 @@ impl Linux {
             b.waiting = None;
         };
         if let Some(w) = x.window_of(|n| app.is(n)) {
+            note!("it is open already: {w:x}");
             here(w);
             return Ok(());
         }
@@ -496,6 +513,7 @@ impl Linux {
                 continue;
             };
             here(w);
+            note!("window {w:x} came: front {:x} typing {:x} person {:x}", x.front().unwrap_or(0), x.typing_in().unwrap_or(0), self.beside.borrow().person.unwrap_or(0));
             if let Some(p) = self.beside.borrow().person {
                 x.keep_above(p);
             }
@@ -565,6 +583,7 @@ impl Linux {
         // the person typed into the popup: they get the keyboard back before anything is done
         if let Some((x, p)) = self.x.as_ref().zip(self.beside.borrow().person).filter(|(x, _)| !self.given.replace(true) && x.front().is_none()) {
             x.leave_popup(p);
+            note!("left the popup for {p:x}: front {:x} typing {:x}", x.front().unwrap_or(0), x.typing_in().unwrap_or(0));
         }
         let r = self.do_it(a);
         self.give_front_back(true);

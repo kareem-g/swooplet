@@ -83,8 +83,9 @@ def cell(x, y):
 # ---------- Swooplet ----------
 SET = os.path.expanduser("~/.config/app.swooplet.desktop/settings.json")
 def settings(**k): os.makedirs(os.path.dirname(SET), exist_ok=True); json.dump(k, open(SET, "w"))
-log = open(f"{out}/app.log", "w"); settings(); swooplet = start("swooplet", log=log)
-def said(): return [l for l in open(f"{out}/app.log", errors="replace").read().splitlines() if not l.startswith("ALSA")]
+os.environ["SWOOPLET_NOTES"] = "1"; log = open(f"{out}/app.log", "w"); settings(); swooplet = start("swooplet", log=log)
+def said(): return [l for l in open(f"{out}/app.log", errors="replace").read().splitlines() if not l.startswith(("ALSA", "keyboard "))]
+def notes_of(since): return [l for l in open(f"{out}/app.log", errors="replace").read().splitlines()[since:] if l.startswith("keyboard ")]
 def popup(): return next((w for w in run("xdotool", "search", "--onlyvisible", "--name", "^Swooplet$").split()), None)
 def show():
     if not popup(): start("swooplet").wait(); until(popup, 8)
@@ -208,9 +209,10 @@ def beside(title, text, check, before=lambda: None, most=420, late=0.0):
         stop.append(1); t.join(); time.sleep(0.5); mine = open(f"{tmp}/mine").read(); r["mine"] = [len(mine), len(typed)]; r["mouse"] = run("xdotool", "getmouselocation", "--shell").split()[:2]
         r["front"] = run("xdotool", "getactivewindow", "getwindowname"); r["not_in_front"] = len(lost); r["work"] = bool(until(lambda: check(r), 4))
         return r["work"] and mine == "".join(typed) and r["mouse"] == ["X=900", "Y=600"] and r["front"] == "My work"
-    once = []
+    once = []; begun = len(open(f"{out}/app.log", errors="replace").read().splitlines())
     ask(title, text, lambda r: once[0] if once else once.append(right(r)) or once[0], kind="beside", most=most)
     r = R[-1]; print("      the person's letters:", r.get("mine"), "mouse:", r.get("mouse"), "in front:", r.get("front"), "letters typed while another window was in front:", r.get("not_in_front"), "the task itself:", r.get("work"), flush=True)
+    if not r["ok"]: print(f"      my window is {int(me):x}. What Swooplet noted:\n        " + "\n        ".join(notes_of(begun)[:60]), flush=True)
 def again(**k):
     """Starts Swooplet with other settings."""
     global swooplet

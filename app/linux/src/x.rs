@@ -21,7 +21,7 @@ use x11rb::wrapper::ConnectionExt as _;
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
         _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST_STACKING, _NET_WM_PID, _NET_WM_NAME, _NET_WM_STATE, _NET_WM_STATE_MAXIMIZED_VERT, _NET_WM_STATE_MAXIMIZED_HORZ, _NET_CLOSE_WINDOW,
-        _NET_MOVERESIZE_WINDOW, _NET_WORKAREA, _NET_FRAME_EXTENTS, _GTK_FRAME_EXTENTS, WM_CHANGE_STATE, _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_DOCK, _NET_WM_WINDOW_TYPE_DESKTOP, _NET_WM_USER_TIME, _NET_WM_USER_TIME_WINDOW,
+        _NET_MOVERESIZE_WINDOW, _NET_WORKAREA, _NET_FRAME_EXTENTS, _GTK_FRAME_EXTENTS, WM_CHANGE_STATE, _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_DOCK, _NET_WM_WINDOW_TYPE_DESKTOP, _NET_WM_USER_TIME, _NET_WM_USER_TIME_WINDOW, _SWOOPLET_CLOCK,
     }
 }
 #[derive(Default)]
@@ -87,6 +87,7 @@ pub fn quietly(is: impl Fn(&str) -> bool + Send + 'static) -> Option<Quiet> {
                 match c.poll_for_event() {
                     Ok(Some(Event::CreateNotify(e))) if e.parent == root && !e.override_redirect && !old.contains(&(e.window & !mask)) => {
                         mark(e.window);
+                        crate::note!("marked {:x}", e.window);
                         fresh.push((e.window, None));
                     }
                     Ok(Some(Event::MapNotify(e))) => fresh.retain(|f| f.0 != e.window),
@@ -102,6 +103,7 @@ pub fn quietly(is: impl Fn(&str) -> bool + Send + 'static) -> Option<Quiet> {
                 let class = read(AtomEnum::WM_CLASS.into(), AtomEnum::STRING).map(|r| r.value).unwrap_or_default();
                 if !class.is_empty() && !class.split(|b| *b == 0).any(|n| is(&String::from_utf8_lossy(n))) {
                     // the person started another program in the same moment: that one may have the keyboard
+                    crate::note!("not marked {w:x}: {}", String::from_utf8_lossy(&class));
                     for w in [Some(*w), *time].into_iter().flatten() {
                         let _ = c.delete_property(w, a._NET_WM_USER_TIME).map(|r| r.ignore_error());
                     }
@@ -304,7 +306,10 @@ impl X {
     }
     /// The same, also when it is Swooplet's popup.
     fn keyboard_in(&self) -> Option<Window> {
-        let mut w = self.c.get_input_focus().ok()?.reply().ok()?.focus;
+        self.top(self.c.get_input_focus().ok()?.reply().ok()?.focus)
+    }
+    /// The window on the desktop to which this part belongs.
+    fn top(&self, mut w: Window) -> Option<Window> {
         let all = self.numbers(self.root, self.a._NET_CLIENT_LIST_STACKING);
         for _ in 0..12 {
             if all.contains(&w) {
@@ -323,6 +328,7 @@ impl X {
         match (self.keyboard_in(), t) {
             (Some(w), _) if self.pid(w) != Some(std::process::id()) => return,
             (Some(_), Some(t)) if self.c.set_input_focus(InputFocus::POINTER_ROOT, p, t).is_ok_and(|r| r.check().is_ok()) => {
+                self.wind(p);
                 for _ in 0..30 {
                     if self.front().is_some() {
                         return;
@@ -353,15 +359,25 @@ impl X {
         // whatever the person does after this moment is newer and wins; a click that began before still has its button down
         let Some(t) = self.time() else { return };
         let buttons = u16::from(KeyButMask::BUTTON1) | u16::from(KeyButMask::BUTTON2) | u16::from(KeyButMask::BUTTON3);
-        if self.c.query_pointer(self.root).ok().and_then(|r| r.reply().ok()).is_none_or(|r| u16::from(r.mask) & buttons != 0) || self.typing_in() != Some(p) {
+        if self.c.query_pointer(self.root).ok().and_then(|r| r.reply().ok()).is_none_or(|r| u16::from(r.mask) & buttons != 0) {
             return;
         }
-        if let Some(f) = self.c.get_input_focus().ok().and_then(|r| r.reply().ok()) {
+        // look only once: between two looks the new window could come, and then it would be held
+        let Some(f) = self.c.get_input_focus().ok().and_then(|r| r.reply().ok()) else { return };
+        if self.top(f.focus) == Some(p) {
             let _ = self.c.set_input_focus(f.revert_to, f.focus, t).map(|r| r.check());
         }
     }
+    /// Some window managers (xfwm4) read the clock only when something happens on the screen. What they ask for then carries an old time,
+    /// and the screen ignores it. This is such a something: a note on the window that is gone at once.
+    fn wind(&self, w: Window) {
+        let _ = self.c.change_property8(PropMode::REPLACE, w, self.a._SWOOPLET_CLOCK, AtomEnum::STRING, b"").map(|r| r.ignore_error());
+        let _ = self.c.delete_property(w, self.a._SWOOPLET_CLOCK).map(|r| r.ignore_error());
+        let _ = self.c.flush();
+    }
     /// Puts this window above the others, if the person is in it.
     pub fn keep_above(&self, p: Window) {
+        self.wind(p);
         if self.front() == Some(p) && self.typing_in() == Some(p) {
             let _ = self.tell(p, self.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
         }
@@ -370,6 +386,7 @@ impl X {
     fn bring_back(&self, p: Window) {
         let before = self.front();
         for _ in 0..3 {
+            self.wind(p);
             if self.tell(p, self.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]).is_err() {
                 return;
             }
@@ -398,6 +415,7 @@ impl X {
             }
             std::thread::sleep(Duration::from_millis(4));
         }
+        self.wind(p);
         let _ = self.tell(p, self.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
     }
     /// The second keyboard lets go of the window it worked in.

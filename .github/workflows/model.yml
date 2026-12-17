@@ -1,0 +1,51 @@
+# Follows the steps of the model page on Windows and Linux, exactly as written there.
+name: Model page
+on: { workflow_dispatch: }
+permissions: { contents: read }
+env:
+  SERVE: -hf kareemgameel/Swooplet-Omni-2B:Q4_K_M -c 4096 -np 1 -ngl 99 -b 1024 -ub 1024 --cache-ram 0 --image-max-tokens 600 --port 8091
+  PAGE: https://huggingface.co/kareemgameel/Swooplet-Omni-2B/resolve/main
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Engine
+        run: winget install llama.cpp --accept-source-agreements --accept-package-agreements --disable-interactivity
+      - name: Examples
+        run: |
+          $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+          llama-server --version
+          Start-Process llama-server -ArgumentList $env:SERVE -RedirectStandardError engine.log -RedirectStandardOutput engine.out -NoNewWindow
+          mkdir examples | Out-Null
+          curl.exe -fsSL -o swooplet.py "$env:PAGE/swooplet.py"
+          foreach ($f in 'command.wav','screen.png') { curl.exe -fsSL -o "examples/$f" "$env:PAGE/examples/$f" }
+          python -m pip -q install pillow
+          python .github/try_model.py; $code = $LASTEXITCODE
+          $m = Get-Process llama-server; "memory at most: {0:N2} GB" -f ($m.PeakWorkingSet64 / 1e9)
+          exit $code
+      - name: Engine log
+        if: always()
+        run: Get-Content engine.log -ErrorAction SilentlyContinue | Select-String 'mmproj|gguf|backend|device|error|download' | Select-Object -First 40
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Engine
+        run: |
+          mkdir -p llama && curl -fsSL --retry 5 https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-vulkan-x64.tar.gz | tar xz -C llama --strip-components=1
+          llama/llama-server --version
+      - name: Examples
+        run: |
+          llama/llama-server $SERVE > engine.log 2>&1 &
+          mkdir examples; curl -fsSL -o swooplet.py "$PAGE/swooplet.py"; for f in command.wav screen.png; do curl -fsSL -o examples/$f "$PAGE/examples/$f"; done
+          python3 -m venv venv && venv/bin/pip -q install pillow
+          code=0; venv/bin/python .github/try_model.py || code=$?; grep VmHWM /proc/$(pgrep -x llama-server)/status; exit $code
+      - name: Engine log
+        if: always()
+        run: grep -iE 'mmproj|gguf|backend|device|error|download' engine.log | head -40

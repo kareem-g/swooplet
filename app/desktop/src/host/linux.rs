@@ -47,7 +47,7 @@ pub struct Native {
 impl Native {
     pub fn new(app: AppHandle) -> Self {
         let folder = app.path().app_config_dir().unwrap_or_default();
-        let (a, hidden) = (app.clone(), std::cell::Cell::new(false));
+        let (a, hidden) = (app.clone(), std::cell::RefCell::new(Vec::<String>::new()));
         // Wayland gives the keyboard back to the other app only when the popup is not there
         let aside = Box::new(move |away: bool| {
             // every Swooplet window steps aside, so a picture of the screen never contains Swooplet itself
@@ -55,12 +55,16 @@ impl Native {
             if away {
                 let shown: Vec<_> = wins.iter().filter(|w| w.is_visible().unwrap_or(false)).collect();
                 if !shown.is_empty() {
+                    // remember exactly which were up: restoring every
+                    // window resurrects the hidden empty card (and
+                    // settings/draw) as a blank glass rectangle
+                    *hidden.borrow_mut() = shown.iter().map(|w| w.label().to_string()).collect();
                     shown.iter().for_each(|w| drop(w.hide()));
-                    hidden.set(true);
                     std::thread::sleep(std::time::Duration::from_millis(160));
                 }
-            } else if hidden.replace(false) {
-                wins.iter().for_each(|w| show(w, w.label() == "settings"));
+            } else {
+                let back = hidden.take();
+                wins.iter().filter(|w| back.iter().any(|l| l == w.label())).for_each(|w| show(w, w.label() == "settings"));
             }
         });
         Native { linux: Linux::new(folder, aside), app }

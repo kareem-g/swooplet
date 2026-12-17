@@ -37,6 +37,13 @@ pub fn glimpse(r: Rect) -> Option<String> {
     #[cfg(not(target_os = "linux"))]
     return Some(r).and(None);
 }
+/// Live glass picture with our own windows masked out (Linux).
+pub fn glimpse_live(r: Rect, masks: &[Rect]) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    return swooplet_linux::glimpse_live(r, masks).map(|p| format!("data:image/jpeg;base64,{p}"));
+    #[cfg(not(target_os = "linux"))]
+    return Some((r, masks)).and(None);
+}
 fn next_seq() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);

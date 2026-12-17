@@ -558,6 +558,7 @@ fn card_size(app: AppHandle, height: f64) {
     // No content, no card: an empty glass rectangle must never float
     // above the pill. The pill itself stays.
     if height < 48.0 {
+        *app.state::<App>().card_height.lock().unwrap() = 0.0;
         let _ = c.hide();
         return;
     }
@@ -1806,6 +1807,34 @@ fn build(app: &AppHandle) -> tauri::Result<()> {
         host::float(&cw);
         let _ = cw.show();
         let _ = app.emit_to(&label, "cursor-display", json!({"x": x, "y": y, "w": w, "h": h}));
+    }
+    // Live glass under the original look: while the pill/card are up,
+    // refresh what is behind them from the live stream (own windows
+    // masked out), so moving content shows through the frost.
+    #[cfg(target_os = "linux")]
+    {
+        let app = app.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(600));
+            if !is_open(&app) {
+                continue;
+            }
+            let Some((px, py, pw, ph, k)) = pill_at(&app) else { continue };
+            let pill = Rect { x: px as f64, y: py as f64, w: pw as f64, h: ph as f64 };
+            let height = *app.state::<App>().card_height.lock().unwrap();
+            let card_up = window(&app, "card").is_some_and(|c| c.is_visible().unwrap_or(false)) && height >= 48.0;
+            let (cw, ch) = ((CARD.0 + 2.0 * EDGE) * k, (height + 2.0 * EDGE) * k);
+            let card = Rect { x: px as f64 + (pw as f64 - cw) / 2.0, y: py as f64 - ch - (CARD_GAP - 2.0 * EDGE) * k, w: cw, h: ch };
+            let masks = if card_up { vec![pill, card] } else { vec![pill] };
+            if let Some(b) = host::glimpse_live(pill, &masks) {
+                let _ = app.emit_to("pill", "behind", b);
+            }
+            if card_up {
+                if let Some(b) = host::glimpse_live(card, &masks) {
+                    let _ = app.emit_to("card", "behind", b);
+                }
+            }
+        });
     }
     Ok(())
 }

@@ -20,7 +20,21 @@
   // Rust anchors the card directly above the pill from this height, so a
   // settled card always reports it again (force), even when it is the
   // same height as before: the pill may have moved since.
+  function hasContent() {
+    // Real content only: the ask bubble, visible steps with text, an
+    // answer, sources, or an update offer. Padding + the worked line
+    // alone are NOT content — that is what left a big empty glass
+    // rectangle floating above the pill (its height, ~56px+, never
+    // fell under Rust's old hide threshold).
+    if (!$("update").hidden && $("update").children.length) return true;
+    if (!$("asked").hidden && ($("ask").textContent.trim() || !$("seen").hidden)) return true;
+    if (!$("steps").hidden && steps.some((s) => (s.text || "").trim())) return true;
+    if ($("answer").children.length && $("answer").textContent.trim()) return true;
+    if (!$("sources").hidden && $("sources").children.length) return true;
+    return false;
+  }
   function fit(force = false) {
+    if (!hasContent()) { high = 0; if (T) T.core.invoke("card_size", { height: 0 }); return; }
     const h = Math.min(400, $("inside").offsetHeight); if (force || h !== high) { high = h; if (T) T.core.invoke("card_size", { height: h }); }
     $("card").scrollTop = $("card").scrollHeight;
   }

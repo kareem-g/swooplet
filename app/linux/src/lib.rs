@@ -48,6 +48,33 @@ pub fn glimpse(r: Rect) -> Option<String> {
     let part = Rect { x: left, y: top, w: (r.x + r.w).min(a.x + a.w) - left, h: (r.y + r.h).min(a.y + a.h) - top };
     Some(base64(&x.picture(&part).ok()?.jpeg().ok()?))
 }
+/// Live glass picture: the newest streamed frame, with our own windows
+/// masked out (edge pixels smeared over them) so the glass never feeds
+/// back into itself and darkens. Rects are global screen coordinates.
+pub fn glimpse_live(r: Rect, masks: &[Rect]) -> Option<String> {
+    if !wayland() || !cast::available() {
+        return None;
+    }
+    let mut p = cast::picture("")?;
+    let (vx, vy, _vw, _vh) = cast::view()?;
+    for m in masks {
+        let (x0, y0) = ((m.x as i64 - vx).max(0) as usize, (m.y as i64 - vy).max(0) as usize);
+        let (x1, y1) = (((m.x + m.w) as i64 - vx).max(0) as usize, ((m.y + m.h) as i64 - vy).max(0) as usize);
+        let (x1, y1) = (x1.min(p.w), y1.min(p.h));
+        if x0 >= x1 || y0 >= y1 || p.w == 0 {
+            continue;
+        }
+        // smear the row just above the window down over it (the glass
+        // blurs heavily, so a vertical smear reads as live content)
+        let src = if y0 > 0 { y0 - 1 } else { y1.min(p.h - 1) };
+        let row: Vec<u8> = p.rgb[src * p.w * 3..(src + 1) * p.w * 3].to_vec();
+        for y in y0..y1 {
+            p.rgb[y * p.w * 3 + x0 * 3..y * p.w * 3 + x1 * 3].copy_from_slice(&row[x0 * 3..x1 * 3]);
+        }
+    }
+    let part = p.cut((r.x as i64 - vx).max(0) as usize, (r.y as i64 - vy).max(0) as usize, r.w.max(1.0) as usize, r.h.max(1.0) as usize);
+    Some(base64(&part.jpeg().ok()?))
+}
 /// A live picture of the whole screen for the phone (JPEG), the same as the Mac sends: at most 1440 wide.
 /// X11 reads it straight; on Wayland the desktop's own screenshot door is used, so the person is asked as usual.
 pub fn glance(want: &str) -> Result<Vec<u8>, String> {

@@ -9,6 +9,13 @@
 
 > **Status: early test version.** The app runs on Linux and Mac for testing, Windows comes next. The final model is still in training. See [What works today](#what-works-today).
 
+<p align="center">
+  <a href="docs/demo.mp4"><img src="docs/demo.gif" width="800" alt="Swooplet writes a list, draws on the screen, does a sum in the calculator, looks something up, and works while the person keeps typing"></a><br>
+  <b><a href="docs/demo.mp4">Watch the whole video</a></b> (almost 6 minutes, with sound): all 42 commands of one test run, nothing left out.
+</p>
+
+This is the trial model on a small GitHub computer without a graphics chip, so it is slow. Waiting is shown faster, and the real time is always written at the top.
+
 ## What you can say
 
 | You want to | Say or type |
@@ -90,16 +97,18 @@ Good to know: it shares your clipboard, and it never clicks where your own windo
 
 ## What works today
 
-Scores of the final model after 72% of its training (17 December 2026), on tests it never saw in training:
+Scores of the final model after 96% of its training (17 December 2026), on tests it never saw in training:
 
 | Test | Score | Goal |
 |---|---|---|
-| Typed commands | 74 of 77 (96%) | 95% |
-| Spoken commands | 68 of 74 (92%) | 95% |
-| Finding easy things by looking (ScreenSpot v2, desktop) | 46 of 56 (82%) | better |
-| Finding hard things by looking (GroundCUA) | 25 of 34 (74%) | better |
+| Typed commands | 75 of 77 (97%) | 95% |
+| Spoken commands | 67 of 74 (91%) | 95% |
+| Finding easy things by looking (ScreenSpot v2, desktop) | 45 of 56 (80%) | better |
+| Finding hard things by looking (GroundCUA) | 26 of 34 (76%) | better |
 
 These are small tests, so a few points up or down mean little. Most clicks don't need looking at all: Swooplet reads the buttons and fields from the app itself and picks from that list, which is faster and surer.
+
+The app itself (Linux, X11, with the trial model) did all 42 commands of the test in the video right: 29 everyday commands, 7 long tasks, 3 with web search and 3 in the background.
 
 ## How it works
 

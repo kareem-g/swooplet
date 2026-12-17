@@ -234,6 +234,7 @@ pub fn serve(phones: Arc<Phones>, port: u16, got: impl Fn(u64, Got) + Send + Syn
         }
         phones.knocking.fetch_add(1, SeqCst);
         let (phones, got) = (phones.clone(), got.clone());
+        let look = look.clone();
         std::thread::spawn(move || {
             let known = knock(line, &key);
             phones.knocking.fetch_sub(1, SeqCst);

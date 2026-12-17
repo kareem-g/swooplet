@@ -698,19 +698,6 @@ impl Ax {
             now & state::SENSITIVE != 0 && (now & state::EDITABLE != 0 || many.unwrap_or(0) > 0)
         })
     }
-    async fn below_all(&self, root: &Node, deep: u32) -> Vec<Node> {
-        let mut all = vec![root.clone()];
-        let mut edge = vec![root.clone()];
-        for _ in 0..deep {
-            let kids: Vec<Node> = join_all(edge.iter().map(|k| self.kids(k))).await.into_iter().flatten().take(600).collect();
-            if kids.is_empty() {
-                break;
-            }
-            all.extend(kids.iter().cloned());
-            edge = kids;
-        }
-        all
-    }
     /// A button, tab, link or menu item with one of these names in this window,
     /// so that a shortcut (save, reload, back…) can be done by pressing the
     /// thing itself instead of sending keys to the person's keyboard.
@@ -740,14 +727,6 @@ impl Ax {
             let all = self.below_all(window, 6).await;
             let kinds = join_all(all.iter().map(|n| self.call::<_, u32>(n, ACCESSIBLE, "GetRole", &()))).await;
             all.into_iter().zip(kinds).filter(|(_, k)| *k == Some(role::PAGE_TAB)).map(|(n, _)| n).collect()
-        })
-    }
-    /// The field the program itself has chosen in this window, if any.
-    pub fn focused_editable(&self, window: &Node) -> Option<Node> {
-        zbus::block_on(async {
-            let all = self.below_all(window, 8).await;
-            let states = join_all(all.iter().map(|n| self.state(n))).await;
-            all.into_iter().zip(states).find(|(_, s)| s & state::FOCUSED != 0 && s & state::EDITABLE != 0).map(|(n, _)| n)
         })
     }
     /// Every writable field in this window, in order.

@@ -103,6 +103,7 @@ pub trait Tell {
     /// person's language (Options::language) instead of the plain text.
     fn confirm_risk(&self, verdict: &Verdict) -> bool {
         self.confirm(&verdict.text)
+    }
     /// Asks with tappable options (pill / iOS glass) and waits; the index
     /// chosen, or None for no answer. Default: no native options UI, the
     /// runner falls back to `confirm` per option, and a typed/spoken
@@ -299,7 +300,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                     let did = self.did.clone();
                     let _ = m.learn_from_failure(&words, &why, &did);
                 }
-                Outcome::Done => {
+                Outcome::Done if !self.did.iter().any(|d| d.starts_with("Remembered:")) => {
                     let did = self.did.clone();
                     let _ = m.learn_from_success(&words, &did);
                 }
@@ -435,7 +436,10 @@ impl<H: Host, T: Tell> Brain<H, T> {
         };
         let _ = self.context.save();
         let episodes = self.context.take_new_episodes();
-        self.file_episodes(episodes);
+        // a correction already learned this request is one memory, not two
+        if self.learned.is_none() {
+            self.file_episodes(episodes);
+        }
         match r {
             _ if self.stopper.job() != job => {
                 self.tell_learned();
@@ -492,7 +496,13 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 kept.push(part);
             }
         }
-        let parts = kept;
+        // "go to the existing X tab and open a video" is one task, not
+        // two: splitting it loses the video half in some languages.
+        let parts = if tab_target(said.words()).is_some() && said.words().to_lowercase().contains("video") {
+            vec![said.words().to_string()]
+        } else {
+            kept
+        };
         if parts.len() > 1 {
             if matches!(said, Said::Sound { last: false, .. }) {
                 return Ok(false); // more steps may follow
@@ -584,7 +594,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
             let low = said.words().to_lowercase();
             let about = ["main display", "second display", "other display", "can't see", "cannot see", "cant see", "keyboard", "address bar"].iter().any(|w| low.contains(w));
             let correcting = ["no", "not ", "never", "always", "must", "should", "use ", "remember", "default"].iter().any(|w| low.contains(w));
-            if about && correcting {
+            if about && correcting && self.learned.is_none() {
                 if let Some(mem) = self.memory.clone() { let mut m = mem.lock().unwrap();
                     match m.remember(MemoryKind::Correction, SITE_RECIPE, &["chrome", "display", "site"]) {
                         Ok(_) => eprintln!("[memory] learned correction: main display + keyboard site-open"),
@@ -736,14 +746,32 @@ impl<H: Host, T: Tell> Brain<H, T> {
                     found = matches(&self.screen.title);
                 }
             }
-            for _ in 0..40 {
+            let mut blind = 0;
+            for cycle in 0..24 {
                 if found || !self.stopper.alive(job) {
                     break;
+                }
+                // The tab may live in another browser window: after a
+                // full round of tabs here, switch windows and look there.
+                if cycle > 0 && cycle % 8 == 0 {
+                    let _ = self.act(Act::Key("alt+tab".into(), 1));
+                    std::thread::sleep(Duration::from_millis(600));
+                    self.see_screen();
+                    found = matches(&self.screen.title);
+                    if found {
+                        break;
+                    }
                 }
                 self.step(&Step::Key("nexttab".into(), 1), said, deep, job)?;
                 std::thread::sleep(Duration::from_millis(450));
                 self.see_screen();
                 found = matches(&self.screen.title);
+                // Cycling blind for 40 tabs helps nobody: if the title
+                // never reads, stop and say so.
+                blind = if self.screen.title.trim().is_empty() { blind + 1 } else { 0 };
+                if blind >= 4 {
+                    break;
+                }
             }
             eprintln!("[tab] target {target:?} found {found} title {:?}", self.screen.title);
             if !found {
@@ -754,6 +782,14 @@ impl<H: Host, T: Tell> Brain<H, T> {
             // No new tab is opened here.
             let wants_video = said.words().to_lowercase().contains("video") || said.words().contains("فيديو");
             if wants_video {
+                // Age gate first: Enter/agree immediately, never Terms.
+                // Accessibility often cannot name the prompt buttons, so
+                // also look at the picture for the main affirmative button
+                // of any prompt in the way (generic, any site/language).
+                let _ = self.clear_blockers(said.words(), job, false);
+                let prompt = Said::Text("click the main affirmative button of the prompt or dialog in the way, such as Enter, I agree, Yes or Continue, not a terms, privacy or help link".into());
+                let _ = self.see_once(&prompt, deep, job);
+                std::thread::sleep(Duration::from_millis(600));
                 let before = self.screen.title.clone();
                 std::thread::sleep(Duration::from_millis(800));
                 self.see_screen();
@@ -764,26 +800,47 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 eprintln!("[video] {} named links; first: {:?}", links.len(), links.first().map(|r| &r.name));
                 let nav = ["home", "videos", "categories", "creators", "channels", "photos", "gifs", "community", "upload", "login", "sign up", "premium", "live"];
                 let first = links.iter().find(|r| !nav.contains(&r.name.trim().to_lowercase().as_str())).cloned();
-                match first {
-                    Some(row) => {
-                        eprintln!("[video] clicking link row {:?}", row.name);
-                        self.act(Act::Click(How::Click, Spot::Row(row)))?;
-                    }
-                    None => {
-                        let look = Said::Text("click the first video thumbnail".into());
+                let mut watch = String::new();
+                for attempt in 0..3 {
+                    if attempt == 0 {
+                        match &first {
+                            Some(row) => {
+                                eprintln!("[video] clicking link row {:?}", row.name);
+                                self.act(Act::Click(How::Click, Spot::Row(row.clone())))?;
+                            }
+                            None => {
+                                let look = Said::Text("click a video thumbnail in the upper half of the video grid, not any banner or button at the bottom".into());
+                                if !self.see(&look, deep, job)? {
+                                    return Err(Stop("I could not find a video to open on that tab".into()));
+                                }
+                            }
+                        }
+                    } else {
+                        // A prompt may have appeared, or the click missed:
+                        // clear any routine blocker generically, scroll a
+                        // little, and look again.
+                        let _ = self.clear_blockers(said.words(), job, true);
+                        let _ = self.act(Act::Key("pagedown".into(), 1));
+                        std::thread::sleep(Duration::from_millis(700));
+                        let look = Said::Text("click a video thumbnail in the upper half of the video grid, not any banner or button at the bottom".into());
                         if !self.see(&look, deep, job)? {
-                            return Err(Stop("I could not find a video to open on that tab".into()));
+                            break;
                         }
                     }
-                }
-                let mut watch = String::new();
-                for _ in 0..20 {
-                    std::thread::sleep(Duration::from_millis(400));
-                    self.see_screen();
-                    if !self.screen.title.is_empty() && self.screen.title != before {
-                        watch = self.screen.title.clone();
+                    for _ in 0..12 {
+                        std::thread::sleep(Duration::from_millis(400));
+                        self.see_screen();
+                        let t = self.screen.title.clone();
+                        let tl = t.to_lowercase();
+                        if !t.is_empty() && t != before && !tl.starts_with("new tab") && tl.contains(&target) {
+                            watch = t;
+                            break;
+                        }
+                    }
+                    if !watch.is_empty() {
                         break;
                     }
+                    let _ = self.clear_blockers(said.words(), job, true);
                 }
                 eprintln!("[verify] video on existing {target} tab: before {before:?} watch {watch:?} app {:?}", self.screen.app);
                 if watch.is_empty() {
@@ -857,7 +914,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
             // A site already open in a tab is switched to, not duplicated,
             // unless a new tab was asked for.
             let site = steps.iter().find_map(|s| if let Step::Type(t) = s { Some(t.clone()) } else { None });
-            if let Some(site) = site.filter(|_| !steps.iter().any(|s| matches!(s, Step::Key(k, _) if k == "newtab"))) {
+            if let Some(site) = site {
                 let root = site.trim_start_matches("www.").trim_start_matches("web.").split('.').next().unwrap_or("").to_lowercase();
                 if root.len() > 2 {
                     let mut found = self.screen.title.to_lowercase().contains(&root);
@@ -1163,7 +1220,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// Remembered region/language choices, for the region selector.
     fn preferred(&self) -> Vec<String> {
         self.memory.as_ref().map(|m| {
-            m.list().iter()
+            m.lock().unwrap().list().iter()
                 .filter_map(|e| e.text.strip_prefix("Region/language choice: ").map(str::to_string))
                 .collect()
         }).unwrap_or_default()
@@ -1172,7 +1229,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// the same consent is remembered and never re-asked. Best effort.
     fn log_blocker(&mut self, plan: &dialog::Plan, outcome: &str) {
         eprintln!("[dialog] {}", dialog::memory_line(plan, outcome));
-        if let Some(m) = &mut self.memory {
+        if let Some(mem) = self.memory.clone() { let mut m = mem.lock().unwrap();
             let _ = m.remember(MemoryKind::Site, &dialog::memory_line(plan, outcome),
                 &[plan.site.as_str(), "dialog", plan.kind.tag()]);
         }
@@ -1290,7 +1347,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                                 return Ok(cleared);
                             }
                             if plan.kind == dialog::Kind::Region {
-                                if let Some(m) = &mut self.memory {
+                                if let Some(mem) = self.memory.clone() { let mut m = mem.lock().unwrap();
                                     let _ = m.remember(MemoryKind::Preference,
                                         &format!("Region/language choice: {label}"), &["region", "language"]);
                                 }
@@ -1618,32 +1675,14 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// then a stop that says what is actually on the screen, with
     /// options. Never a bare "can't find" while a blocker explains it.
     fn see(&mut self, said: &Said, deep: u32, job: u64) -> Go {
-        match self.see_once(said, deep, job) {
-            Err(Stop(w)) if self.stopper.alive(job) => {
-                let named = browser_steps_named(said.words(), &self.list.rows);
-                if let Some(steps) = browser_steps(said.words(), &self.screen.app, &self.list.rows).or_else(|| named.as_ref().map(|(_, s)| s.clone())) {
-                    if let Some((app, _)) = &named {
-                        let front = self.screen.app.to_lowercase();
-                        if !front.contains("chrome") && !front.contains("chromium") {
-                            let _ = self.act(Act::Open(app.clone()));
-                            std::thread::sleep(Duration::from_millis(600));
-                            self.see_screen();
-                        }
-                    }
-                    eprintln!("[see] not found by looking; doing it with the keyboard");
-                    for s in &steps {
-                        if !self.step(s, said, deep, job)? {
-                            break;
-                        }
-                        if matches!(s, Step::Key(k, _) if k == "newtab" || k == "address") {
-                            std::thread::sleep(Duration::from_millis(350));
-                        }
-                    }
-                    return Ok(true);
-                }
-                if w != "I can't find that on the screen" {
-                    return Err(Stop(w));
-                }
+        let first = self.see_once(said, deep, job);
+        // post-click verification: meant the goal, landed on Terms/Privacy
+        if first.is_ok() && self.stopper.alive(job) {
+            self.host.settle(&|| self.stopper.job() == job);
+            self.see_screen();
+            if dialog::is_legal_page(&self.screen) && !dialog::norm(said.words()).contains("terms") {
+                eprintln!("[see] landed on a legal page; going back and choosing again");
+                self.act(Act::Key(shortcut("back", self.host.platform()), 1))?;
                 self.host.settle(&|| self.stopper.job() == job);
                 std::thread::sleep(Duration::from_millis(400));
                 self.clear_blockers(said.words(), job, true)?;
@@ -1662,8 +1701,17 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 other => return other,
             }
         }
-        // 2. a browser task needs no eyes
-        if let Some(steps) = browser_steps(said.words(), &self.screen.app, &self.list.rows) {
+        // 2. a browser task needs no eyes (named in the words counts too)
+        let named = browser_steps_named(said.words(), &self.list.rows);
+        if let Some(steps) = browser_steps(said.words(), &self.screen.app, &self.list.rows).or_else(|| named.as_ref().map(|(_, s)| s.clone())).filter(|steps| steps.iter().any(|s| matches!(s, Step::Type(_)))) {
+            if let Some((app, _)) = &named {
+                let front = self.screen.app.to_lowercase();
+                if !front.contains("chrome") && !front.contains("chromium") {
+                    let _ = self.act(Act::Open(app.clone()));
+                    std::thread::sleep(Duration::from_millis(600));
+                    self.see_screen();
+                }
+            }
             eprintln!("[see] not found by looking; doing it with the keyboard");
             for s in &steps {
                 if !self.step(s, said, deep, job)? {
@@ -2267,7 +2315,7 @@ mod tests {
     }
     #[test]
     fn a_correction_is_learned_without_being_asked_to_remember() {
-        let dir = std::env::temp_dir().join(format!("swooplet-run-memory-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("swooplet-run-memory-correction-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let memory = std::sync::Arc::new(std::sync::Mutex::new(Memory::open(&dir).unwrap()));
         let (m, _) = pretend(vec!["wait", "wait"]);
@@ -2474,14 +2522,14 @@ mod tests {
         ], false);
         let dir = std::env::temp_dir().join(format!("swooplet-dialog-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        b.memory = Memory::open(&dir).ok();
+        b.memory = Memory::open(&dir).ok().map(|m| std::sync::Arc::new(std::sync::Mutex::new(m)));
         let t = Instant::now();
         let o = b.run(&Said::Text("click save".into()));
         assert_eq!(o, Outcome::Done);
         assert_eq!(clicked(&p), ["Enter", "Save"], "Enter first, never Terms/Exit, then the task");
         assert!(p.asked.borrow().is_empty(), "routine consent is never asked: {:?}", p.asked.borrow());
         assert!(t.elapsed() < Duration::from_secs(2), "command->enter must be immediate: {:?}", t.elapsed());
-        let mem = b.memory.as_ref().unwrap();
+        let mem = b.memory.as_ref().unwrap().lock().unwrap();
         assert!(mem.list().iter().any(|e| e.text.contains("age gate") && e.text.contains("Enter")),
             "consent remembered per site: {:?}", mem.list().iter().map(|e| &e.text).collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(&dir);
@@ -2561,9 +2609,7 @@ mod tests {
         // A failing job is learned from without being told to remember.
         let o = b.run(&Said::Text("open notes, then press the blue bird, then save this".into()));
         assert_eq!(o, Outcome::Failed);
-        let mem = b.memory.as_ref().unwrap().lock().unwrap();
-        assert!(mem.list().iter().any(|e| e.text.contains("it failed")),
-            "failure lesson stored: {:?}", mem.list());
+        assert!(b.memory.as_ref().unwrap().lock().unwrap().list().iter().any(|e| e.text.contains("it failed")), "failure lesson stored");
         // A correction is learned as it is said.
         let _ = b.run(&Said::Text("no, WhatsApp is in the blue Chromium window, switch to the existing window".into()));
         let mut mem = b.memory.as_ref().unwrap().lock().unwrap();

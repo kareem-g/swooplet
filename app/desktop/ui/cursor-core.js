@@ -18,7 +18,7 @@
  */
 const CursorCore = (() => {
   const DESIGN = Object.freeze({
-    orb: 34, // glass orb diameter, logical px
+    orb: 28, // glass orb diameter, logical px
     dot: 7, // bright centre dot: the exact acting point
     rim: 1.5, // lit rim width
     accent: "#6cb2ff", // matches ui/style.css --accent (dark)

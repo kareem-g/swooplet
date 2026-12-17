@@ -173,6 +173,9 @@ pub struct Linux {
     ax: RefCell<Result<Ax, String>>,
     ax_tried: Cell<Option<Instant>>,
     x: Option<X>,
+    /// XWayland connection for window titles only, even on Wayland:
+    /// Chrome tabs name themselves there when accessibility cannot.
+    xtitle: Option<X>,
     portal: RefCell<Option<Portal>>,
     memory: PathBuf,
     aside: Aside,
@@ -199,7 +202,7 @@ impl Linux {
             x::tidy_up();
             x::follow();
         }
-        Linux { wayland, beside: RefCell::default(), field: RefCell::default(), sel_all: Cell::default(), given: Cell::new(false), ax: RefCell::new(Ax::new()), ax_tried: Cell::new(Some(Instant::now())), x: if wayland { None } else { X::new().ok() }, portal: RefCell::default(), memory: folder.join("desktop-permission"), aside, front: RefCell::default(), window: RefCell::default(), places: RefCell::default(), menus: RefCell::default(), opening: RefCell::default(), place: RefCell::default(), all: apps::installed() }
+        Linux { wayland, beside: RefCell::default(), field: RefCell::default(), sel_all: Cell::default(), given: Cell::new(false), ax: RefCell::new(Ax::new()), ax_tried: Cell::new(Some(Instant::now())), x: if wayland { None } else { X::new().ok() }, xtitle: X::new().ok(), portal: RefCell::default(), memory: folder.join("desktop-permission"), aside, front: RefCell::default(), window: RefCell::default(), places: RefCell::default(), menus: RefCell::default(), opening: RefCell::default(), place: RefCell::default(), all: apps::installed() }
     }
     /// Retry the accessibility connection if it failed earlier (throttled).
     fn heal_ax(&self) {
@@ -462,7 +465,30 @@ impl Linux {
         }
         let mut s = Screen { apps: open, all_apps: self.all.iter().map(|a| a.name.clone()).collect(), size: (area.w, area.h), scale: 1.0, ..Default::default() };
         self.places.borrow_mut().clear();
-        let Some((app, window)) = self.note() else { return Some(s) };
+        let Some((app, window)) = self.note() else {
+            // Accessibility may not name the front window (Chrome after a
+            // restart); the X window title still does.
+            if let Some(x) = self.x.as_ref().or(self.xtitle.as_ref()) {
+                if let Some(w) = x.front() {
+                    s.title = x.title(w);
+                }
+                if s.title.trim().is_empty() {
+                    for w in x.windows().into_iter().rev() {
+                        let t = x.title(w);
+                        if t.contains(" - Google Chrome") || t.contains(" - Chromium") || t.contains(" - Brave") || t.contains("Mozilla Firefox") {
+                            s.title = t;
+                            break;
+                        }
+                    }
+                }
+                if s.title.contains("Google Chrome") {
+                    s.app = "Google Chrome".into();
+                } else if s.title.contains("Chromium") {
+                    s.app = "Chromium Web Browser".into();
+                }
+            }
+            return Some(s);
+        };
         let mut name = ax.names(&app);
         if name.to_lowercase().starts_with("soffice") || name.eq_ignore_ascii_case("libreoffice") {
             // one program for tables, texts and slides: only the window says which: "Budget.ods - LibreOffice Calc"
@@ -470,6 +496,24 @@ impl Linux {
             name = title.rsplit(['-', '\u{2013}', '\u{2014}']).next().map(|t| t.trim().to_string()).filter(|t| t.starts_with("LibreOffice")).unwrap_or("LibreOffice".into());
         }
         s.title = ax.names(&window);
+        if s.title.trim().is_empty() {
+            if let Some(x) = self.x.as_ref().or(self.xtitle.as_ref()) {
+                if let Some(w) = x.front() {
+                    s.title = x.title(w);
+                }
+                if s.title.trim().is_empty() {
+                    // The front app may be a native Wayland window with no
+                    // X title; a browser window behind it still names its tab.
+                    for w in x.windows().into_iter().rev() {
+                        let t = x.title(w);
+                        if t.contains(" - Google Chrome") || t.contains(" - Chromium") || t.contains(" - Brave") || t.contains("Mozilla Firefox") {
+                            s.title = t;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         s.app = self.all.iter().find(|a| a.is(&name)).map_or(name, |a| a.name.clone());
         if !s.apps.contains(&s.app) && s.all_apps.contains(&s.app) {
             s.apps.insert(0, s.app.clone());
@@ -863,7 +907,7 @@ impl Linux {
                 if ax.insert(&n, t) { Ok(()) } else { Err("This field can't be filled in the background on Wayland".into()) }
             }
             Act::Type(t, soft) => self.there(|h| h.write(t, *soft)),
-            Act::Key(k, n) if is_select_all(k) && !self.select_all_verified(ax) => {
+            Act::Key(k, n) if is_select_all(k) && ax.is_none_or(|a| !self.select_all_verified(a)) => {
                 // The keyboard is not verified to be in a text field, so
                 // this chord would select the whole page blue. Never send
                 // it; collapse any selection an earlier step left behind

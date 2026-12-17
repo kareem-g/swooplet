@@ -38,47 +38,102 @@ struct Shared {
     want: String,
     last_look: Instant,
     frame: Option<Frame>,
+    /// the same frame as pixels, for the agent's eyes (no re-encode)
+    picture: Option<Picture>,
     running: bool,
     failed_at: Option<Instant>,
+    /// bumped on every (re)start; a dying thread may only clear its own
+    generation: u64,
+    /// the streaming thread proves it is alive here, every loop turn
+    heartbeat: Instant,
+    stop_generation: u64,
 }
 fn shared() -> &'static Mutex<Shared> {
     static S: OnceLock<Mutex<Shared>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(Shared { want: String::new(), last_look: Instant::now(), frame: None, running: false, failed_at: None }))
+    S.get_or_init(|| Mutex::new(Shared { want: String::new(), last_look: Instant::now(), frame: None, picture: None, running: false, failed_at: None, generation: 0, heartbeat: Instant::now(), stop_generation: 0 }))
 }
 /// The person chose a display: the stream follows on its next frame.
 pub fn choose(want: &str) {
+    // No choice means the MAIN display, never whichever enumerates first.
+    let want = if want.is_empty() { main_display().unwrap_or_default() } else { want.to_string() };
     let mut s = shared().lock().unwrap();
     if s.want != want {
-        s.want = want.into();
+        s.want = want.clone();
         if s.frame.as_ref().is_some_and(|f| !want.is_empty() && f.display != want) {
             s.frame = None;
+            s.picture = None;
         }
     }
+}
+/// The displays Mutter knows: (id, connector, x, y, w, h, main), main first.
+/// Mutter's primary flag is the truth; XWayland/Tauri order is not.
+pub fn displays_list() -> Vec<(String, String, i64, i64, i64, i64, bool)> {
+    let Ok(c) = Connection::session() else { return vec![] };
+    let Ok(mut list) = displays(&c) else { return vec![] };
+    list.sort_by_key(|d| (!d.primary, d.x, d.y));
+    list.iter().map(|d| (d.id(), d.connector.clone(), d.x, d.y, d.w, d.h, d.primary)).collect()
 }
 /// The newest streamed frame of the chosen display, if the stream is alive.
 /// Starts the stream on first use and waits a moment for its first frame.
 /// None means the caller should fall back to a screenshot.
 pub fn glance(want: &str) -> Option<Vec<u8>> {
-    let deadline = Instant::now() + Duration::from_millis(1500);
+    glance_frame(want).map(|f| f.jpeg)
+}
+/// The newest frame as pixels, for the agent: same health checks as glance.
+pub fn picture(want: &str) -> Option<Picture> {
+    glance_frame(want)?;
+    shared().lock().unwrap().picture.clone()
+}
+fn glance_frame(want: &str) -> Option<Frame> {
+    // Empty want = main display, resolved every time so a stale second
+    // display can never become the default by accident.
+    let want_owned;
+    let want = if want.is_empty() {
+        want_owned = main_display().unwrap_or_default();
+        &want_owned
+    } else {
+        want
+    };
+    let deadline = Instant::now() + Duration::from_millis(2500);
     loop {
         {
             let mut s = shared().lock().unwrap();
-            s.want = want.into();
+            if s.want != want {
+                s.want = want.into();
+                if s.frame.as_ref().is_some_and(|f| f.display != want) {
+                    s.frame = None;
+                    s.picture = None;
+                }
+            }
             s.last_look = Instant::now();
+            // Health check: a running flag with a dead heartbeat is a
+            // panicked/hung thread (the old RefCell panic did exactly
+            // this). Kill that generation and start a fresh session.
+            if s.running && s.heartbeat.elapsed() > Duration::from_secs(3) {
+                eprintln!("[cast] health: heartbeat dead for {:?}; restarting session", s.heartbeat.elapsed());
+                s.stop_generation = s.generation;
+                s.running = false;
+                s.frame = None;
+                s.picture = None;
+                s.failed_at = None;
+            }
             if let Some(f) = &s.frame {
-                // A still screen sends no new frames; the last one is the truth
-                // for as long as the stream is alive.
-                if s.running && f.at.elapsed() < Duration::from_secs(30) && (want.is_empty() || f.display == want) {
-                    return Some(f.jpeg.clone());
+                // A still screen sends no new frames; the last one is the
+                // truth for as long as the stream thread is alive.
+                if s.running && f.display == want {
+                    return Some(f.clone());
                 }
             }
             if !s.running {
-                if s.failed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+                if s.failed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
                     return None;
                 }
                 s.running = true;
                 s.failed_at = None;
-                std::thread::spawn(run);
+                s.generation += 1;
+                s.heartbeat = Instant::now();
+                let generation = s.generation;
+                std::thread::spawn(move || run(generation));
             }
         }
         if Instant::now() >= deadline {
@@ -192,23 +247,33 @@ enum End {
     Switch,
     Failed(String),
 }
-fn run() {
+fn run(generation: u64) {
     loop {
         let want = shared().lock().unwrap().want.clone();
-        let end = session(&want);
+        // A panic in a PipeWire callback must not leave running=true
+        // forever: catch it, mark failed, let the next look respawn.
+        let end = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session(&want, generation))) {
+            Ok(end) => end,
+            Err(_) => End::Failed("capture thread panicked; session will restart".into()),
+        };
         let mut s = shared().lock().unwrap();
+        if s.generation != generation {
+            return; // a newer session owns the shared state now
+        }
         match end {
             End::Switch => continue,
             End::Idle => {
                 eprintln!("[cast] stopped: nobody looking");
                 s.running = false;
                 s.frame = None;
+                s.picture = None;
                 return;
             }
             End::Failed(e) => {
                 eprintln!("[cast] stream failed, screenshots take over: {e}");
                 s.running = false;
                 s.frame = None;
+                s.picture = None;
                 s.failed_at = Some(Instant::now());
                 return;
             }
@@ -219,7 +284,7 @@ fn opts(pairs: Vec<(&str, ZValue<'static>)>) -> HashMap<String, ZValue<'static>>
     pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
 }
 /// One streaming session for one display, until idle, a switch, or an error.
-fn session(want: &str) -> End {
+fn session(want: &str, generation: u64) -> End {
     let c = match Connection::session() {
         Ok(c) => c,
         Err(e) => return End::Failed(e.to_string()),
@@ -290,7 +355,7 @@ fn session(want: &str) -> End {
         Err(_) => return End::Failed("Mutter gave no PipeWire node".into()),
     };
     eprintln!("[cast] streaming {} ({}) node {node}", display.connector, display.id());
-    let end = pipewire(node, &display);
+    let end = pipewire(node, &display, generation);
     let _ = rd_session.call::<_, _, ()>("Stop", &());
     let _ = sc_session.call::<_, _, ()>("Stop", &());
     end
@@ -303,6 +368,8 @@ struct Incoming {
     encoded: u64,
     started: Instant,
     error: bool,
+    /// change gate: hash of sampled pixels of the last encoded frame
+    last_hash: u64,
 }
 fn serialize(obj: Object) -> Vec<u8> {
     spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(obj)).unwrap().0.into_inner()
@@ -402,7 +469,7 @@ fn convert(data: &[u8], w: u32, h: u32, stride: i32, fmt: VideoFormat) -> Option
     Some(Picture { w: out_w as usize, h: out_h as usize, rgb })
 }
 
-fn pipewire(node: u32, display: &Display) -> End {
+fn pipewire(node: u32, display: &Display, generation: u64) -> End {
     pw::init();
     let mainloop = match pw::main_loop::MainLoop::new(None) {
         Ok(m) => m,
@@ -425,14 +492,14 @@ fn pipewire(node: u32, display: &Display) -> End {
         Ok(s) => s,
         Err(e) => return End::Failed(format!("PipeWire stream: {e}")),
     };
-    let state = Rc::new(RefCell::new(Incoming { format: None, last_encode: None, frames: 0, encoded: 0, started: Instant::now(), error: false }));
+    let state = Rc::new(RefCell::new(Incoming { format: None, last_encode: None, frames: 0, encoded: 0, started: Instant::now(), error: false, last_hash: 0 }));
     let display_id = display.id();
     let listener = stream
         .add_local_listener_with_user_data(state.clone())
         .state_changed(|_, st, old, new| {
             eprintln!("[cast] pipewire {old:?} -> {new:?}");
             if matches!(new, pw::stream::StreamState::Error(_)) {
-                st.borrow_mut().error = true;
+                if let Ok(mut st) = st.try_borrow_mut() { st.error = true; }
             }
         })
         .param_changed(|stream, st, id, param| {
@@ -444,7 +511,7 @@ fn pipewire(node: u32, display: &Display) -> End {
             if info.parse(param).is_ok() {
                 let sz = info.size();
                 eprintln!("[cast] format {}x{} {:?}", sz.width, sz.height, info.format());
-                st.borrow_mut().format = Some(info);
+                if let Ok(mut st) = st.try_borrow_mut() { st.format = Some(info); } else { return; }
                 let bytes = buffers_pod(sz.width, sz.height);
                 let mut params: Vec<&Pod> = vec![Pod::from_bytes(&bytes).unwrap()];
                 let _ = stream.update_params(&mut params);
@@ -456,7 +523,7 @@ fn pipewire(node: u32, display: &Display) -> End {
             if datas.is_empty() {
                 return;
             }
-            let mut s = st.borrow_mut();
+            let Ok(mut s) = st.try_borrow_mut() else { return };
             s.frames += 1;
             if s.last_encode.is_some_and(|t| t.elapsed() < FRAME_EVERY) {
                 return;
@@ -467,15 +534,36 @@ fn pipewire(node: u32, display: &Display) -> End {
             let Some(raw) = d.data() else { return };
             let raw = &raw[offset.min(raw.len())..];
             let sz = info.size();
+            // Change gate: sample the raw pixels; an unchanged screen is
+            // not re-encoded (it only refreshes the frame's freshness).
+            let mut hash: u64 = 0xcbf29ce484222325;
+            for b in raw.iter().step_by(4093) {
+                hash ^= *b as u64;
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            if hash == s.last_hash && s.encoded > 0 {
+                if let Ok(mut shared) = shared().try_lock() {
+                    if let Some(f) = &mut shared.frame {
+                        f.at = Instant::now();
+                    }
+                }
+                return;
+            }
             if let Some(picture) = convert(raw, sz.width, sz.height, stride, info.format()) {
+                if picture.looks_black() {
+                    eprintln!("[cast] black frame ignored ({}x{})", picture.w, picture.h);
+                    return;
+                }
                 if let Ok(jpeg) = picture.jpeg_at(60) {
                     s.last_encode = Some(Instant::now());
+                    s.last_hash = hash;
                     s.encoded += 1;
                     let seq = s.encoded;
                     if seq == 1 {
                         eprintln!("[cast] first frame {} bytes {}x{}", jpeg.len(), picture.w, picture.h);
                     }
                     let mut shared = shared().lock().unwrap();
+                    shared.picture = Some(picture);
                     shared.frame = Some(Frame { jpeg, at: Instant::now(), display: display_id.clone(), seq });
                 }
             }
@@ -498,7 +586,13 @@ fn pipewire(node: u32, display: &Display) -> End {
     loop {
         mainloop.loop_().iterate(Duration::from_millis(50));
         let (want, last_look) = {
-            let s = shared().lock().unwrap();
+            let mut s = shared().lock().unwrap();
+            if s.generation == generation {
+                s.heartbeat = Instant::now();
+            }
+            if s.stop_generation == generation {
+                return End::Failed("session restarted by health check".into());
+            }
             (s.want.clone(), s.last_look)
         };
         if last_look.elapsed() > IDLE {

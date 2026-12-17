@@ -295,10 +295,10 @@ fn close(app: &AppHandle) {
     let s = app.state::<App>();
     s.stop_all();
     talk_now(app, false);
-    for name in ["pill", "card"] {
-        if let Some(w) = window(app, name) {
-            let _ = w.hide();
-        }
+    // The pill stays on until the person explicitly hides it; closing
+    // a task only puts the card away.
+    if let Some(w) = window(app, "card") {
+        let _ = w.hide();
     }
     let _ = app.emit_to("pill", "panel", false);
 }
@@ -485,7 +485,11 @@ fn reply(s: State<App>, yes: bool) {
 }
 #[tauri::command]
 fn hide(app: AppHandle) {
+    // Explicit hide: pill and card both go.
     close(&app);
+    if let Some(w) = window(&app, "pill") {
+        let _ = w.hide();
+    }
 }
 /// A result was shown long enough.
 #[tauri::command]
@@ -551,7 +555,13 @@ fn place_card_sized(app: &AppHandle, height: f64, resize: bool) {
 #[tauri::command]
 fn card_size(app: AppHandle, height: f64) {
     let Some(c) = window(&app, "card") else { return };
-    let height = height.clamp(40.0, CARD.1);
+    // No content, no card: an empty glass rectangle must never float
+    // above the pill. The pill itself stays.
+    if height < 48.0 {
+        let _ = c.hide();
+        return;
+    }
+    let height = height.clamp(48.0, CARD.1);
     *app.state::<App>().card_height.lock().unwrap() = height;
     log(format_args!("card height {height}"));
     if !c.is_visible().unwrap_or(false) {
@@ -721,7 +731,7 @@ fn update_json(app: &AppHandle) -> Value {
         "offers": st.offers.iter().map(|o| o.json()).collect::<Vec<_>>(),
         "last_check": st.last_check, "last_error": st.last_error,
         "busy": s.updating.load(SeqCst),
-        "backups": ["app", "model", "voice"].iter().filter(|k| update::Kind::of(k).is_some_and(|kind| st.backup(kind).is_some())).collect::<Vec<_>>(),
+        "backups": (["app", "model", "voice"].iter().filter(|k| update::Kind::of(k).is_some_and(|kind| st.backup(kind).is_some())).collect::<Vec<_>>()),
     })
 }
 fn tell_updates(app: &AppHandle) {
@@ -1728,6 +1738,7 @@ fn from_phone(app: &AppHandle, id: u64, g: phone::Got) {
         Got::MemoryEdit(id, kind, text, tags) => {
             let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
             phone_memory(app, &s, memory_kind(&kind).and_then(|k| with_memory(&s, |m| m.edit(id, k, &text, &tags).map(|_| ()))))
+        }
         Got::Update(action, kind) => {
             let act = match action.as_str() { "update" => update::Action::Update, "later" => update::Action::Later, _ => update::Action::Skip };
             update_answer(app, act, &kind);
@@ -1920,6 +1931,7 @@ fn main() {
                 host::choose_display(&chosen);
             }
             build(&h)?;
+            open(&h, false); // pill always on from startup
             let item = |id: &str, name: &str, keys: Option<&str>| MenuItem::with_id(app, id, name, true, keys);
             let line = PredefinedMenuItem::separator(app)?;
             let menu = Menu::with_items(app, &[&item("open", "Open Swooplet", None)?, &item("clear", "Clear drawings", None)?, &line, &item("settings", "Settings\u{2026}", Some("CmdOrCtrl+,"))?, &line, &item("quit", "Quit", None)?])?;

@@ -51,12 +51,20 @@ svg.i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-widt
 
 #time { flex: none; color: var(--soft); font-size: 13px; font-variant-numeric: tabular-nums; }
 /* one round button: talk, send or stop */
-#go { width: 36px; height: 36px; flex: none; background: var(--solid); color: var(--on-solid); transition: transform 0.12s, background 0.2s; }
+#go { width: 38px; height: 38px; flex: none; color: #fff; transition: transform 0.12s, background 0.2s;
+  background: radial-gradient(circle at 32% 26%, rgb(255 255 255 / 0.85), rgb(255 255 255 / 0) 42%), linear-gradient(145deg, #6cb2ff, #0a6cff 55%, #7a5cff);
+  box-shadow: inset 0 1px 1px rgb(255 255 255 / 0.65), inset 0 -6px 10px rgb(0 20 80 / 0.28), 0 4px 14px rgb(10 108 255 / 0.38);
+  animation: orb-breathe 3.2s ease-in-out infinite; }
+@keyframes orb-breathe { 0%,100% { transform: scale(1); } 50% { transform: scale(1.045); } }
+[data-state="listen"] #go, [data-state="hear"] #go { animation: orb-listen 0.9s ease-in-out infinite; }
+@keyframes orb-listen { 0%,100% { transform: scale(1); box-shadow: inset 0 1px 1px rgb(255 255 255 / 0.65), 0 0 0 0 rgb(10 108 255 / 0.45), 0 4px 14px rgb(10 108 255 / 0.38); } 50% { transform: scale(1.1); box-shadow: inset 0 1px 1px rgb(255 255 255 / 0.65), 0 0 0 7px rgb(10 108 255 / 0), 0 4px 14px rgb(10 108 255 / 0.38); } }
+.busy #go { animation: orb-work 1.4s linear infinite; }
+@keyframes orb-work { from { filter: hue-rotate(0deg) brightness(1); } 50% { filter: hue-rotate(28deg) brightness(1.14); } to { filter: hue-rotate(0deg) brightness(1); } }
 #go:hover { transform: scale(1.05); }
 #go:active { transform: scale(0.94); }
 #go > * { grid-area: 1 / 1; opacity: 0; transform: scale(0.6); transition: opacity 0.15s, transform 0.15s; }
 [data-go="talk"] .g-talk, [data-go="send"] .g-send, [data-go="stop"] .g-stop, [data-go="live"] .g-live { opacity: 1 !important; transform: none !important; }
-[data-go="live"] #go { background: var(--accent); color: light-dark(#fff, #06264d); }
+[data-go="live"] #go { color: #fff; }
 .g-live { display: flex; align-items: center; gap: 2.5px; height: 18px; }
 .g-live i { width: 2.5px; height: 18px; border-radius: 3px; background: currentColor; transform: scaleY(var(--h, 0.2)); transition: transform 90ms linear; }
 .g-stop { width: 12px; height: 12px; border-radius: 3.5px; background: currentColor; }

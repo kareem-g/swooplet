@@ -110,7 +110,7 @@ pub fn for_act(a: &Act, seq: u64, resolve: impl Fn(&Spot) -> Option<((f64, f64),
             // One event per drag in the executor; the renderer swoops to the
             // start, then trails to the end. dragMove events only exist if a
             // host streams intermediate points (remote control does).
-            let mut e = spot_event("dragStart", from, &resolve);
+            let mut e = spot_event("dragStart", from, &resolve)?;
             if let Some(((x, y), _)) = resolve(to) {
                 e.rect = Some(Rect { x, y, w: 0.0, h: 0.0 }); // drag end rides in rect
             }
@@ -126,11 +126,12 @@ pub fn for_act(a: &Act, seq: u64, resolve: impl Fn(&Spot) -> Option<((f64, f64),
         Act::Open(name) => named("open", name, seq),
         Act::Menu(path) => named("menu", path.rsplit(" > ").next().unwrap_or(path), seq),
         Act::Set(row, _) => {
-            let mut e = spot_event("set", &Spot::Row(row.clone()), &resolve);
+            let mut e = spot_event("set", &Spot::Row(row.clone()), &resolve)?;
             e.name = row.name.clone();
             Some(e)
         }
         Act::Window(_) => Some(CursorEvent::new("window", seq)),
+        Act::Move(s) => spot_event("move", s, &resolve),
     }?;
     e.seq = seq;
     Some(e)

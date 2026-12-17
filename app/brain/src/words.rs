@@ -956,6 +956,7 @@ pub fn reflex(said: &str, rows: &[Row], all_apps: &[String]) -> Option<Reflex> {
     }
     if ["ايه اللي علي الشاشه", "ايه اللي علي الشاشه دي", "شايف ايه", "ايه ده", "ايه اللي قدامي", "اوصف الشاشه", "قوللي شايف ايه", "ماذا علي الشاشه", "ماذا تري"].contains(&ar.trim_end_matches('؟').trim()) {
         return Some(Reflex::Do(Step::Tell));
+    }
     // The same reflexes in Turkish, matched folded. The verb comes last:
     // "yeni sekme aç", "ana ekrana geç", "hesap makinesini aç".
     let mut tr = normalize_turkish(t).replace(['\'', '\u{2019}'], " ");
@@ -1087,7 +1088,7 @@ fn arabic_site(name: &str) -> &'static str {
         "جوجل مابس" | "خرايط جوجل" => "maps.google.com",
         "ترجمه جوجل" => "translate.google.com",
         "كلود" | "claude" => "claude.ai",
-        "مثال" | "مثال" | "example" => "example.com",
+        "مثال" | "مثال" | "مثال" | "مثال" | "example" => "example.com",
         _ => "",
     }
 }
@@ -1289,8 +1290,8 @@ pub fn wants_fullscreen(said: &str) -> bool {
     let p = plain_words(said);
     low.contains("fullscreen") || low.contains("full screen")
         || p.contains(" tam ekran")
-        || p.contains("ملء الشاشه") || p.contains(" الشاشه الكامله ")
-        || (arabic_stem(&p, &["كبر", "صغر"]) && (p.contains(" الشاشه ") || p.contains(" الفيديو ")))
+        || p.contains("ملء الشاشه") || p.contains(" الشاشه الكامله ") || p.contains(" فول سكرين ") || p.contains(" شاشه كامله ")
+        || (arabic_stem(&p, &["كبر", "صغر", "خلي"]) && (p.contains(" الشاشه ") || p.contains(" الفيديو ") || p.contains("ها ")))
 }
 /// "bir video aç" after switching tabs: a video is to be opened there.
 pub fn wants_video_open(said: &str) -> bool {
@@ -1462,9 +1463,9 @@ pub fn browser_steps(said: &str, app: &str, rows: &[Row]) -> Option<Vec<Step>> {
                 from = i + v.len();
                 let mut q = s[i + v.len()..].trim();
                 let mut site = false;
-                for end in [" and open the site", " and open it", " and go to it", " and open that", " in a new tab", " in chrome", " in the browser", " please", " site", " website"] {
+                for end in [" and open the site", " and open it", " and go to it", " and open that", " in a new chrome tab", " in a new chromium tab", " in a new browser tab", " in a new tab", " in chrome", " in the browser", " please", " site", " website"] {
                     if q.to_lowercase().ends_with(end) {
-                        site |= end.contains("site");
+                        site |= end.contains("site") || end.contains("tab");
                         q = q[..q.len() - end.len()].trim();
                     }
                 }
@@ -1559,9 +1560,9 @@ pub fn browser_steps(said: &str, app: &str, rows: &[Row]) -> Option<Vec<Step>> {
             // address bar and selects its text itself, so typing replaces
             // it. Neither path ever needs Ctrl+A — sent while the page body
             // has focus, that selects the whole page blue.
-            if !new_tab {
-                steps.push(Step::Key("address".into(), 1));
-            }
+            // Ctrl+L even in a fresh tab: proven live, and it selects
+            // only the address bar's own text, never the page.
+            steps.push(Step::Key("address".into(), 1));
             steps.push(Step::Type(q));
             steps.push(Step::Key("enter".into(), 1));
             // "... and send mesut a short story about a cat" is the next step, once the page is there
@@ -1753,7 +1754,7 @@ mod tests {
         let b = |s: &str| browser_steps(s, "Google Chrome", &[]);
         assert_eq!(b("open new chrome browser tab"), Some(vec![Step::Key("newtab".into(), 1)]));
         assert_eq!(b("search for example.com and open the site"), Some(vec![Step::Key("address".into(), 1), Step::Type("example.com".into()), Step::Key("enter".into(), 1)]));
-        assert_eq!(b("open a new tab and search for wikipedia"), Some(vec![Step::Key("newtab".into(), 1), Step::Type("wikipedia.org".into()), Step::Key("enter".into(), 1)]));
+        assert_eq!(b("open a new tab and search for wikipedia"), Some(vec![Step::Key("newtab".into(), 1), Step::Key("address".into(), 1), Step::Type("wikipedia.org".into()), Step::Key("enter".into(), 1)]));
         assert_eq!(b("open example.com"), Some(vec![Step::Key("address".into(), 1), Step::Type("example.com".into()), Step::Key("enter".into(), 1)]));
         assert_eq!(browser_steps("search for example.com", "Calculator", &[]), None);
         assert_eq!(b("open the calculator"), None);
@@ -1779,14 +1780,12 @@ mod tests {
             Some(vec![Step::Click(How::Click, To::Row(1)), Step::Key("f".into(), 1)]));
         // Regression: opening or searching for a site must never select
         // all. Ctrl+A with the page body focused paints the whole page
-        // blue; a new tab is typed into directly and Ctrl+L on an
-        // existing tab selects the address itself.
+        // blue; Ctrl+L (new tab too, proven live) selects only the
+        // address bar's own text.
         for said in ["open youtube.com", "search for cats", "open a new tab and open youtube.com", "open a new tab and search for cats"] {
             let steps = b(said).unwrap();
             assert!(!steps.iter().any(|s| matches!(s, Step::Key(k, _) if k == "selectall")), "{said}: {steps:?}");
-            if said.contains("new tab") {
-                assert!(!steps.iter().any(|s| matches!(s, Step::Key(k, _) if k == "address")), "{said}: {steps:?}");
-            }
+            assert!(steps.iter().any(|s| matches!(s, Step::Key(k, _) if k == "address")), "{said}: {steps:?}");
         }
         assert!(r("Delete everything.") == Some(Reflex::Empty) && r("delete everything after the title").is_none());
     }
@@ -1857,7 +1856,7 @@ mod tests {
         assert_eq!(b("ابحث عن افضل مطاعم في القاهرة"), go("افضل مطاعم في القاهرة"));
         assert_eq!(b("دور على القطط"), go("القطط"));
         assert_eq!(b("ابحث في جوجل عن الطقس"), go("الطقس"));
-        assert_eq!(b("افتح تبويب جديد وابحث عن ويكيبيديا"), Some(vec![Step::Key("newtab".into(), 1), Step::Type("wikipedia.org".into()), Step::Key("enter".into(), 1)]));
+        assert_eq!(b("افتح تبويب جديد وابحث عن ويكيبيديا"), Some(vec![Step::Key("newtab".into(), 1), Step::Key("address".into(), 1), Step::Type("wikipedia.org".into()), Step::Key("enter".into(), 1)]));
         assert_eq!(b("بدل التبويب"), key("nexttab"));
         assert_eq!(b("التبويب اللي بعده"), key("nexttab"));
         assert_eq!(b("غير التاب"), key("nexttab"));

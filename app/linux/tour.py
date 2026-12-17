@@ -182,9 +182,12 @@ def long():
     ask("In your own words", "open the calculator and work out 12 plus 30", lambda r: "42" in calc(), **L)
 
 MINE = """
-import tkinter as t
+import os,tkinter as t
+p=%r
 w=t.Tk();w.title("My work");w.geometry("560x420+690+340");x=t.Text(w,font=("DejaVu Sans",15),wrap="word");x.pack(fill="both",expand=True);x.focus_set()
-def keep(): open(%r,"w").write(x.get("1.0","end-1c"));w.after(100,keep)
+def keep():
+    with open(p+"~","w") as f: f.write(x.get("1.0","end-1c"))
+    os.replace(p+"~",p);w.after(100,keep)      # never half written
 keep();w.mainloop()""" % f"{tmp}/mine"
 STORY = "I keep writing my own text here while Swooplet does its job in the other window. My mouse stays where I put it, and every letter has to arrive. "
 def beside(title, text, check, before=lambda: None, most=420, late=0.0):
@@ -225,6 +228,8 @@ def together():
         beside("While you keep working", "make me a grocery list with milk, eggs and bread", lambda r: all(w in doc().lower() for w in ("milk", "egg", "bread")), lambda: (notes(""), run("xdotool", "search", "--class", "mousepad", "windowmove", "20", "40")), late=late)
         beside("While you keep working", "open the calculator, then press 7, then press times, then press 8, then press equals", lambda r: "56" in calc(), nothing, late=late)
         beside("While you keep working", "go to the end of the document, then press enter, then type Buy batteries, then save the file", lambda r: saved().split() == "First line Buy batteries".split(), lambda: notes("First line"), late=late)
+    for late in ((0, 0.02, 0.06, 0.1, 0.12, 0.2, 0.25, 0.3, 0.5, 0.7) if only == "together" else ()):      # a program that opens is the hardest part
+        beside("While you keep working", "open the calculator, then press 7, then press times, then press 8, then press equals", lambda r: "56" in calc(), nothing, late=late)
     run("pkill", "-f", "mine.py"); print("second pointers:", run("xinput", "list", "--short").count("master pointer") - 1)
 
 ready = until(lambda: any(l.startswith("model: ready") for l in said()), 240, 1); print("model ready" if ready else "THE MODEL DID NOT START", [l for l in said() if l.startswith("model")], f"{now():.0f} s", flush=True)

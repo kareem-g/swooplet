@@ -3,7 +3,8 @@ use crate::keys;
 use crate::picture::Picture;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::{Mutex, Once};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 use swooplet_brain::run::Rect;
 use x11rb::connection::Connection;
@@ -15,11 +16,12 @@ use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{self, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask, CreateWindowAux, ImageFormat, InputFocus, KeyButMask, MapState, ModMask, NotifyDetail, NotifyMode, PropMode, Window, WindowClass};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
         _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST_STACKING, _NET_WM_PID, _NET_WM_NAME, _NET_WM_STATE, _NET_WM_STATE_MAXIMIZED_VERT, _NET_WM_STATE_MAXIMIZED_HORZ, _NET_CLOSE_WINDOW,
-        _NET_MOVERESIZE_WINDOW, _NET_WORKAREA, _NET_FRAME_EXTENTS, _GTK_FRAME_EXTENTS, WM_CHANGE_STATE, _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_DOCK, _NET_WM_WINDOW_TYPE_DESKTOP,
+        _NET_MOVERESIZE_WINDOW, _NET_WORKAREA, _NET_FRAME_EXTENTS, _GTK_FRAME_EXTENTS, WM_CHANGE_STATE, _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_DOCK, _NET_WM_WINDOW_TYPE_DESKTOP, _NET_WM_USER_TIME, _NET_WM_USER_TIME_WINDOW,
     }
 }
 #[derive(Default)]
@@ -54,6 +56,68 @@ pub fn tidy_up() {
 fn seconds(c: &RustConnection) -> R<Vec<(u16, u16)>> {
     let all = c.xinput_xi_query_device(xinput::Device::ALL_MASTER)?.reply()?.infos;
     Ok(all.into_iter().filter(|d| d.type_ == xinput::DeviceType::MASTER_POINTER && d.name.starts_with(SECOND.as_bytes())).map(|d| (d.deviceid, d.attachment)).collect())
+}
+/// Keeps a program that is just starting from taking the keyboard, until this is dropped.
+pub struct Quiet(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+        let _ = self.1.take().map(|t| t.join());
+    }
+}
+/// Marks the windows of the program that calls itself like this in the moment they are made, before they are shown.
+/// The rules for Linux desktops say: a new window with the user time 0 does not get the keyboard.
+pub fn quietly(is: impl Fn(&str) -> bool + Send + 'static) -> Option<Quiet> {
+    let (c, n) = RustConnection::connect(None).ok()?;
+    let (root, mask) = (c.setup().roots[n].root, c.setup().resource_id_mask);
+    let a = Atoms::new(&c).ok()?.reply().ok()?;
+    c.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY)).ok()?.check().ok()?;
+    // a program that starts now is new to the screen: whoever has a window already is not meant
+    let old: Vec<u32> = c.query_tree(root).ok()?.reply().ok()?.children.into_iter().map(|w| w & !mask).collect();
+    let stop = Arc::new(AtomicBool::new(false));
+    let end = stop.clone();
+    let work = std::thread::spawn(move || {
+        let mark = |w: Window| {
+            let _ = c.change_property32(PropMode::REPLACE, w, a._NET_WM_USER_TIME, AtomEnum::CARDINAL, &[0]).map(|r| r.ignore_error());
+            let _ = c.flush();
+        };
+        let mut fresh: Vec<(Window, Option<Window>)> = vec![]; // not shown yet, and the second window in which some programs keep their time
+        while !end.load(Ordering::Relaxed) {
+            loop {
+                match c.poll_for_event() {
+                    Ok(Some(Event::CreateNotify(e))) if e.parent == root && !e.override_redirect && !old.contains(&(e.window & !mask)) => {
+                        mark(e.window);
+                        fresh.push((e.window, None));
+                    }
+                    Ok(Some(Event::MapNotify(e))) => fresh.retain(|f| f.0 != e.window),
+                    Ok(Some(Event::ReparentNotify(e))) => fresh.retain(|f| f.0 != e.window),
+                    Ok(Some(Event::DestroyNotify(e))) => fresh.retain(|f| f.0 != e.window),
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => return,
+                }
+            }
+            fresh.retain_mut(|(w, time)| {
+                let read = |p: u32, kind: AtomEnum| c.get_property(false, *w, p, kind, 0, 256).ok().and_then(|r| r.reply().ok());
+                let class = read(AtomEnum::WM_CLASS.into(), AtomEnum::STRING).map(|r| r.value).unwrap_or_default();
+                if !class.is_empty() && !class.split(|b| *b == 0).any(|n| is(&String::from_utf8_lossy(n))) {
+                    // the person started another program in the same moment: that one may have the keyboard
+                    for w in [Some(*w), *time].into_iter().flatten() {
+                        let _ = c.delete_property(w, a._NET_WM_USER_TIME).map(|r| r.ignore_error());
+                    }
+                    let _ = c.flush();
+                    return false;
+                }
+                if time.is_none() {
+                    *time = read(a._NET_WM_USER_TIME_WINDOW, AtomEnum::WINDOW).and_then(|r| r.value32().and_then(|mut v| v.next()));
+                    time.iter().for_each(|t| mark(*t));
+                }
+                true
+            });
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    Some(Quiet(stop, Some(work)))
 }
 /// Where the person is.
 #[derive(Clone, Debug, Default, PartialEq)]

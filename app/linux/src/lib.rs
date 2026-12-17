@@ -473,6 +473,8 @@ impl Linux {
         }
         let (before, old) = (x.windows(), x.children());
         let mut soon: Option<Instant> = None; // since when its window is there, but not shown
+        let name = app.clone();
+        let _quiet = x::quietly(move |n| name.is(n));
         self.beside.borrow_mut().waiting = Some(before.clone());
         app.start_behind().inspect_err(|_| self.beside.borrow_mut().waiting = None)?;
         let until = Instant::now() + Duration::from_secs(20);

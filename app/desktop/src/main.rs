@@ -68,6 +68,9 @@ struct App {
     round: AtomicU64,
     /// when the person stopped everything
     halted: Mutex<Option<Instant>>,
+    /// when the person last made a pause, and how many sounds were asked for
+    still: Mutex<Option<Instant>>,
+    chimes: AtomicU64,
     mic: Sender<mic::Order>,
     engine: Sender<()>,
     stopper: Stopper,
@@ -117,6 +120,25 @@ impl App {
     }
 }
 
+/// Plays a sound once the person has really stopped talking. The microphone does not listen to Swooplet's own sounds, so one in a
+/// short pause, as in "press enter, then write ...", would cost the next words.
+fn chime(app: &AppHandle, c: Cue) {
+    let s = app.state::<App>();
+    let mine = s.chimes.fetch_add(1, SeqCst) + 1;
+    let left = s.still.lock().unwrap().map_or(Duration::ZERO, |t| Duration::from_millis(550).saturating_sub(t.elapsed()));
+    if left.is_zero() {
+        return s.cue(c);
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(left);
+        let s = app.state::<App>();
+        // a newer sound takes its place, and when the person went on talking there is one at the end
+        if s.chimes.load(SeqCst) == mine && !s.speaking.load(SeqCst) && !s.stopper.busy() {
+            s.cue(c);
+        }
+    });
+}
 /// For tests: with SWOOPLET_LOG set, everything the popup shows is also printed.
 fn log(what: std::fmt::Arguments) {
     if cfg!(debug_assertions) || std::env::var_os("SWOOPLET_LOG").is_some() {
@@ -265,15 +287,7 @@ fn halt(app: &AppHandle) {
     s.speaking.store(false, SeqCst);
     s.stop_all();
     say(app, "done", "Stopped");
-    // the microphone does not listen to Swooplet's own sounds, so it only makes this one when nothing follows, as in "no wait, open ..."
-    let app = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
-        let s = app.state::<App>();
-        if !s.speaking.load(SeqCst) && !s.stopper.busy() {
-            s.cue(Cue::No);
-        }
-    });
+    chime(app, Cue::No);
 }
 #[tauri::command]
 fn reply(s: State<App>, yes: bool) {
@@ -455,7 +469,7 @@ impl Tell for Popup {
         say(&self.0, match kind { Kind::Think => "think", Kind::Look => "look", Kind::Write => "write", Kind::Sorry => "sorry" }, text);
         if kind == Kind::Sorry {
             self.panel_ends();
-            self.0.state::<App>().cue(Cue::Sorry);
+            chime(&self.0, Cue::Sorry);
         }
     }
     /// The answer comes from the buttons, the keyboard or the voice. No answer means no.
@@ -508,7 +522,7 @@ impl Tell for Popup {
         self.panel_ends();
         log(format_args!("done: {} ({seconds:.3} s)", did.join(", ")));
         let _ = self.0.emit_to("pill", "pill", json!({"state": "done", "text": did.join(", "), "seconds": seconds}));
-        self.0.state::<App>().cue(Cue::Done);
+        chime(&self.0, Cue::Done);
     }
 }
 
@@ -721,6 +735,7 @@ fn hear(app: &AppHandle, news: mic::News) {
         }
         mic::News::Heard(Heard::Pause(h)) => {
             s.speaking.store(false, SeqCst);
+            *s.still.lock().unwrap() = Some(Instant::now());
             if s.asked.lock().unwrap().is_none() {
                 let _ = s.talk.send(Talking::Pause(h, host::seen()));
                 return;
@@ -876,7 +891,7 @@ fn main() {
                     let _ = pill.emit_to("pill", "pill", json!({"state": "hear", "text": w.text, "guess": w.guess}));
                 }
             });
-            app.manage(App { live, talk, round: AtomicU64::new(0), halted: Mutex::default(), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), panel: AtomicBool::new(false), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, mind: Mutex::new(Err("The model is starting".into())) });
+            app.manage(App { live, talk, round: AtomicU64::new(0), halted: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), panel: AtomicBool::new(false), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, mind: Mutex::new(Err("The model is starting".into())) });
             let h = app.handle().clone();
             build(&h)?;
             let item = |id: &str, name: &str, keys: Option<&str>| MenuItem::with_id(app, id, name, true, keys);

@@ -390,6 +390,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
         if top {
             match &ok {
                 Err(Stop(why)) => self.tell.step(i, Progress::Wrong, why),
+                Ok(_) if self.stopper.job() != job => self.tell.step(i, Progress::Wrong, "Stopped"), // perhaps half done
                 Ok(_) if self.did.len() > before => self.tell.step(i, Progress::Done, &self.did[before..].join(", ")),
                 Ok(_) => {}
             }

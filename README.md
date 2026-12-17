@@ -153,7 +153,9 @@ The times count from when it has read the buttons of the app. Most clicks don't 
 The app itself:
 
 - **Mac** (M1, 8 GB, final model): 15 of 15 typed tasks right on a real desktop, with real clicks and typing. Spoken commands were tried with computer voices only, not yet with real people.
-- **Linux** (X11, earlier trial model): all 42 commands of a test run right: 29 everyday commands, 7 long tasks, 3 with web search and 3 in the background.
+- **Linux** (Ubuntu 22.04, X11, no graphics chip, final model): 40 of 42 tasks right: 28 of 29 everyday commands, 7 of 7 long tasks, 2 of 3 with web search and 3 of 3 in the background. Half of the everyday commands took 0.1 seconds or less, because simple ones need no model. A long task took about 4 seconds, and finding something by looking about 15.
+  - What went wrong: it could not find the menu entry for "turn on the line numbers" and said so, and right after a question about a book it answered "what does this text say?" with that book.
+- **Windows:** the app can't control anything there yet. The model gave the right answer to all 6 example commands.
 
 ## How it works
 

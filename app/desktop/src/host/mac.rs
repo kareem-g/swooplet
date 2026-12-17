@@ -639,6 +639,7 @@ impl Native {
         e.set("AXManualAccessibility", &CFBoolean::true_value().as_CFType()); // Electron apps only show their content when asked
         s.menus = self.menus_of(pid, &e);
         if let Some(w) = window_of(&e) {
+            s.title = w.text("AXTitle");
             let found = read_window(&w, Instant::now() + Duration::from_millis(700));
             s.items = found.items;
             *self.places.borrow_mut() = found.places;
@@ -706,6 +707,10 @@ impl Native {
                 }
                 let (x, y) = self.spot(spot)?;
                 click(*how, x, y)
+            }
+            Act::Move(spot) => {
+                let (x, y) = self.spot(spot)?;
+                mouse(CGEventType::MouseMoved, x, y, CGMouseButton::Left, 0)
             }
             Act::Drag(from, to) => {
                 use CGEventType::*;

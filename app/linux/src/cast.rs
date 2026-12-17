@@ -168,6 +168,24 @@ pub fn main_display() -> Option<String> {
     let c = Connection::session().ok()?;
     chosen(&c, "").ok().map(|d| d.id())
 }
+/// Where the chosen display sits and how big it is: (x, y, w, h). The agent
+/// looks at this one display, never at every display squeezed together.
+/// Cached a few seconds; the screen is asked about often.
+pub fn view() -> Option<(i64, i64, i64, i64)> {
+    static CACHE: Mutex<Option<(Instant, String, Option<(i64, i64, i64, i64)>)>> = Mutex::new(None);
+    let want = shared().lock().unwrap().want.clone();
+    {
+        let cache = CACHE.lock().unwrap();
+        if let Some((at, w, v)) = &*cache {
+            if *w == want && at.elapsed() < Duration::from_secs(5) {
+                return *v;
+            }
+        }
+    }
+    let v = Connection::session().ok().and_then(|c| chosen(&c, &want).ok()).map(|d| (d.x, d.y, d.w, d.h));
+    *CACHE.lock().unwrap() = Some((Instant::now(), want, v));
+    v
+}
 
 enum End {
     Idle,

@@ -63,6 +63,8 @@ pub struct Item {
 #[derive(Clone, Debug, Default)]
 pub struct Screen {
     pub app: String,
+    /// the front window title, for finding a tab by name
+    pub title: String,
     pub items: Vec<Item>,
     /// "File > New Window"
     pub menus: Vec<String>,
@@ -292,7 +294,19 @@ pub fn shortcut(key: &str, platform: Platform) -> String {
         "selectall" => ("cmd+a", "ctrl+a"),
         "find" => ("cmd+f", "ctrl+f"),
         "newtab" => ("cmd+t", "ctrl+t"),
+        "address" => ("cmd+l", "ctrl+l"),
         "closetab" => ("cmd+w", "ctrl+w"),
+        "tab1" => ("cmd+1", "ctrl+1"),
+        "tab2" => ("cmd+2", "ctrl+2"),
+        "tab3" => ("cmd+3", "ctrl+3"),
+        "tab4" => ("cmd+4", "ctrl+4"),
+        "tab5" => ("cmd+5", "ctrl+5"),
+        "tab6" => ("cmd+6", "ctrl+6"),
+        "tab7" => ("cmd+7", "ctrl+7"),
+        "tab8" => ("cmd+8", "ctrl+8"),
+        "tab9" => ("cmd+9", "ctrl+9"),
+        "nexttab" => ("ctrl+tab", "ctrl+tab"),
+        "prevtab" => ("ctrl+shift+tab", "ctrl+shift+tab"),
         "back" => ("cmd+[", "alt+left"),
         "forward" => ("cmd+]", "alt+right"),
         "reload" => ("cmd+r", "ctrl+r"),
@@ -388,9 +402,32 @@ pub(crate) fn steps_at(said: &str) -> Vec<(usize, String)> {
     out.retain(|p| !p.1.is_empty());
     out
 }
+/// Arabic as people type and say it, made one way for matching only (never shown):
+/// no diacritics or tatweel, Arabic-Indic digits as ASCII, إ/أ/آ as ا, ة as ه, ى as ي.
+fn normalize_arabic(s: &str) -> String {
+    s.chars().filter_map(|c| match c {
+        '\u{640}' | '\u{64b}'..='\u{65f}' | '\u{670}' | '\u{6d6}'..='\u{6dc}' | '\u{6df}'..='\u{6e4}' | '\u{6e7}' | '\u{6e8}' | '\u{6ea}'..='\u{6ed}' => None,
+        '\u{660}'..='\u{669}' => char::from_digit(c as u32 - 0x660, 10),
+        '\u{6f0}'..='\u{6f9}' => char::from_digit(c as u32 - 0x6f0, 10),
+        'إ' | 'أ' | 'آ' | 'ٱ' => Some('ا'),
+        'ة' => Some('ه'),
+        'ى' | 'ئ' => Some('ي'),
+        'ؤ' => Some('و'),
+        _ => Some(c),
+    }).collect()
+}
 fn plain_words(s: &str) -> String {
-    let s: String = s.to_lowercase().chars().filter(|c| !matches!(c, '\'' | '\u{2019}')).map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    let s: String = normalize_arabic(&s.to_lowercase()).chars().filter(|c| !matches!(c, '\'' | '\u{2019}')).map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
     format!(" {} ", s.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+/// A word of `s` (from plain_words) is one of these Arabic stems, with what Arabic
+/// sticks on: و/ف in front ("واحذف"), a pronoun or ي/وا behind ("احذفها", "ابعتي").
+/// The suffix list keeps look-alikes out: "انشراح" is not "انشر", "اقفال" is not "اقفل".
+fn arabic_stem(s: &str, stems: &[&str]) -> bool {
+    s.split_whitespace().any(|w| {
+        let w = w.strip_prefix(['و', 'ف']).filter(|r| stems.iter().any(|st| r.starts_with(st))).unwrap_or(w);
+        stems.iter().any(|st| w.strip_prefix(st).is_some_and(|r| ["", "ه", "ها", "هم", "ي", "يه", "وه", "يها", "وا", "ني", "نا", "ك", "كم"].contains(&r)))
+    })
 }
 /// Does this delete, send, buy or publish something?
 pub fn risky(s: &str) -> bool {
@@ -399,25 +436,58 @@ pub fn risky(s: &str) -> bool {
         "place order", "place your order", "place the order", "order now", "transfer", "subscribe", "unsubscribe", "log out", "sign out", "logout", "shut down", "restart", "uninstall", "submit", "publish", "dont save",
     ];
     let s = plain_words(s);
+    // Arabic, normalized as in plain_words: delete, wipe, send, pay, buy, publish,
+    // close, switch off, restart, empty, and the phrases that mean the same
+    // (log out, cancel a subscription, confirm the order, factory reset, don't save).
+    const RISKY_AR: [&str; 21] = [
+        "احذف", "حذف", "امسح", "شيل", "ابعت", "ارسل", "ارسال", "ادفع", "دفع", "اشتري", "اشتر", "انشر",
+        "اقفل", "اغلق", "اطفي", "ريستارت", "اشترك", "تحويل", "فورمات", "افرغ", "فضي",
+    ];
+    const RISKY_AR_PHRASES: [&str; 22] = [
+        "سجل خروج", "تسجيل خروج", "تسجيل الخروج", "اعد تشغيل", "اعاده تشغيل", "اعد التشغيل", "اعاده التشغيل",
+        "ايقاف التشغيل", "ايقاف تشغيل", "الغاء الاشتراك", "الغي الاشتراك", "الغي التثبيت", "ازاله التطبيق",
+        "تاكيد الطلب", "اطلب الان", "اكمل الشراء", "اتمام الشراء", "حول المبلغ", "حول الفلوس",
+        "اعاده ضبط المصنع", "ضبط المصنع", "لا تحفظ",
+    ];
     RISKY.iter().any(|r| s.contains(&format!(" {r} "))) || s == " post "
+        || arabic_stem(&s, &RISKY_AR) || RISKY_AR_PHRASES.iter().any(|r| s.contains(&format!(" {r} ")))
 }
 /// Would this name or these keys end a program, a window or the person's session?
 pub fn ends(s: &str) -> bool {
     let s = s.to_lowercase();
-    ["cmd+q", "ctrl+q", "cmd+w", "ctrl+w", "alt+f4", "cmd+shift+w", "ctrl+shift+w", "ctrl+f4"].contains(&s.as_str()) || ["quit", "exit", "close", "log off", "shutdown"].iter().any(|e| s.strip_prefix(e).is_some_and(|r| !r.starts_with(char::is_alphanumeric)))
+    if ["cmd+q", "ctrl+q", "cmd+w", "ctrl+w", "alt+f4", "cmd+shift+w", "ctrl+shift+w", "ctrl+f4"].contains(&s.as_str()) || ["quit", "exit", "close", "log off", "shutdown"].iter().any(|e| s.strip_prefix(e).is_some_and(|r| !r.starts_with(char::is_alphanumeric))) {
+        return true;
+    }
+    // Arabic first word: اقفل/اغلق (close), اخرج/خروج (exit), انهي/انهاء (end/quit), log out, shut down.
+    let p = plain_words(&s);
+    ["اقفل", "اغلق", "اغلاق", "الاغلاق", "اخرج", "خروج", "الخروج", "انهي", "انهاء", "الانهاء"].iter().any(|st| {
+        p.starts_with(&format!(" {st} ")) || ["ه", "ها", "ي", "وا"].iter().any(|r| p.starts_with(&format!(" {st}{r} ")))
+    }) || ["سجل خروج", "تسجيل خروج", "تسجيل الخروج", "ايقاف التشغيل"].iter().any(|e| p.starts_with(&format!(" {e} ")))
 }
 /// Did the person speak about ending something?
 pub fn wants_to_end(said: &str) -> bool {
     let s = plain_words(said);
-    ["quit", "exit", "close", "leave", "shut", "get rid", "done with", "finished with", "get out", "kill", "log off", "end it", "end this", "end the program", "end the app"].iter().any(|w| s.contains(&format!(" {w} "))) || ["cmd q", "ctrl q", "cmd w", "ctrl w", "alt f4", "control w", "control q", "command w", "command q"].iter().any(|k| s.contains(k))
+    ["quit", "exit", "close", "leave", "shut", "get rid", "done with", "finished with", "get out", "kill", "log off", "end it", "end this", "end the program", "end the app"].iter().any(|w| s.contains(&format!(" {w} ")))
+        || ["cmd q", "ctrl q", "cmd w", "ctrl w", "alt f4", "control w", "control q", "command w", "command q"].iter().any(|k| s.contains(k))
+        || arabic_stem(&s, &["اقفل", "اغلق", "اخرج", "خروج", "انهي", "انهاء", "اطفي"])
+        || ["سجل خروج", "تسجيل خروج", "تسجيل الخروج"].iter().any(|w| s.contains(&format!(" {w} ")))
 }
 pub fn yes(s: &str) -> bool {
     let s = plain_words(s);
     [" yes ", " yeah ", " yep ", " yup ", " sure ", " ok ", " okay ", " do it ", " go ahead ", " confirm ", " please do "].iter().any(|y| s.starts_with(y))
+        // ايوه/ايوا/اه, نعم, ماشي, تمام, حاضر, اكيد, موافق, صح, يلا, اعملها, اوكي
+        || [" ايوه ", " ايوا ", " اه ", " نعم ", " ماشي ", " تمام ", " حاضر ", " اكيد ", " موافق ", " صح ", " يلا ", " اعملها ", " اعمل كده ", " اوكي "].iter().any(|y| s.starts_with(y))
 }
 pub fn no(s: &str) -> bool {
     let s = plain_words(s);
+    if s.starts_with(" لا شيء ") {
+        return false; // "nothing", not a refusal
+    }
+    // لا/لأ, مش عايز/عاوز, وقف, الغاء/الغي, خلاص, بلاش, استنى, كفاية, متعملش, سيبه
+    let first = s.split_whitespace().next().unwrap_or("");
     [" no ", " nope ", " stop ", " cancel ", " dont ", " never mind ", " nevermind "].iter().any(|n| s.starts_with(n))
+        || [" لا ", " مش عايز ", " مش عاوز ", " الغاء ", " خلاص ", " بلاش ", " استني ", " كفايه ", " متعملش ", " ما تعملش ", " سيبه ", " سيبها "].iter().any(|n| s.starts_with(n))
+        || arabic_stem(first, &["وقف", "الغي"])
 }
 
 // ---------- is it really there? ----------
@@ -557,6 +627,77 @@ pub fn reflex(said: &str, rows: &[Row], all_apps: &[String]) -> Option<Reflex> {
     if !line.is_empty() {
         return Some(Reflex::Do(parse_line(line)));
     }
+    // The same reflexes in Arabic (MSA and Egyptian), matched normalized.
+    let mut ar = normalize_arabic(t).replace('،', " ");
+    ar = ar.split_whitespace().collect::<Vec<_>>().join(" ");
+    ar = ar.trim_end_matches(['.', '!', ',', '؟']).trim().to_string();
+    for p in ["لو سمحت ", "من فضلك ", "يلا "] {
+        ar = ar.strip_prefix(p).unwrap_or(&ar).trim_start().to_string();
+    }
+    for p in [" لو سمحت", " من فضلك"] {
+        ar = ar.strip_suffix(p).unwrap_or(&ar).trim_end().to_string();
+    }
+    let ar_line = match ar.as_str() {
+        "افتح تبويب جديد" | "افتح تاب جديد" | "اعمل تبويب جديد" | "اعمل تاب جديد" | "تبويب جديد" | "تاب جديد" => "key newtab",
+        "اقفل التبويب" | "اقفل التاب" | "اغلق التبويب" | "اقفل التبويب ده" | "اقفل التاب ده" => "key closetab",
+        "ارجع" | "ارجع لورا" | "رجوع" => "key back",
+        "روح لقدام" | "لقدام" => "key forward",
+        "حدث الصفحه" | "ريفريش" | "اعمل ريفريش" | "حدثها" => "key reload",
+        "انسخ" | "انسخها" | "انسخه" => "key copy",
+        "الصق" | "الصقها" | "الصقه" => "key paste",
+        "تراجع" => "key undo",
+        "احفظ" | "احفظها" | "احفظ الملف" => "key save",
+        "حدد الكل" | "حدد كل حاجه" => "key selectall",
+        "انزل" | "انزل تحت" => "scroll down 5",
+        "اطلع" | "اطلع فوق" => "scroll up 5",
+        "انتر" | "دوس انتر" | "اضغط انتر" => "key enter",
+        "قصها" | "اقصها" | "اقص" => "key cut",
+        _ => "",
+    };
+    if !ar_line.is_empty() {
+        return Some(Reflex::Do(parse_line(ar_line)));
+    }
+    if ["امسح كل حاجه", "احذف كل حاجه", "امسح الكل", "احذف الكل", "امسح كل شيء", "احذف كل شيء"].contains(&ar.as_str()) {
+        return Some(Reflex::Empty);
+    }
+    // "افتح الحاسبة" / "شغل سبوتيفاي": an app named in Arabic, if it is installed.
+    if let Some(name) = ["افتح ", "شغل "].iter().find_map(|v| ar.strip_prefix(v)) {
+        let name = name.strip_suffix(" ابلكيشن").or(name.strip_suffix(" تطبيق")).unwrap_or(name);
+        let apps: &[&str] = match name {
+            "الحاسبه" | "حاسبه" => &["Calculator"],
+            "الملاحظات" | "ملاحظات" => &["Notes"],
+            "الاعدادات" | "اعدادات" => &["Settings", "System Settings"],
+            "الصور" => &["Photos"],
+            "الرسايل" | "رسايل" => &["Messages"],
+            "التقويم" => &["Calendar"],
+            "البريد" | "الايميل" => &["Mail"],
+            "الملفات" => &["Files", "Finder"],
+            "الموسيقي" => &["Music"],
+            "الخرايط" => &["Maps"],
+            "الساعه" => &["Clock"],
+            "الطقس" => &["Weather"],
+            "الكاميرا" => &["Camera"],
+            "المتصفح" | "كروم" => &["Google Chrome", "Chromium", "Firefox", "Safari"],
+            "فايرفوكس" => &["Firefox"],
+            "سفاري" => &["Safari"],
+            "سبوتيفاي" => &["Spotify"],
+            "واتساب" => &["WhatsApp"],
+            "تيليجرام" | "تلجرام" => &["Telegram"],
+            "يوتيوب" => &["YouTube"],
+            "فيسبوك" => &["Facebook"],
+            "انستجرام" | "انستغرام" => &["Instagram"],
+            "ديسكورد" => &["Discord"],
+            "زوم" => &["Zoom"],
+            "وورد" | "ورد" => &["Microsoft Word"],
+            "اكسل" => &["Microsoft Excel"],
+            _ => &[],
+        };
+        if let Some(a) = apps.iter().find_map(|c| all_apps.iter().find(|a| a.eq_ignore_ascii_case(c))) {
+            if !rows.iter().any(|r| r.role != "app" && r.name.eq_ignore_ascii_case(a)) {
+                return Some(Reflex::Open(a.clone()));
+            }
+        }
+    }
     if ["what do you see", "what can you see", "what is on the screen", "what's on the screen", "what is on my screen", "what's on my screen", "what am i looking at", "describe the screen", "describe my screen"].contains(&t.trim_end_matches('?').strip_suffix(" here").unwrap_or(t.trim_end_matches('?'))) {
         return Some(Reflex::Do(Step::Tell));
     }
@@ -597,6 +738,310 @@ pub fn reflex(said: &str, rows: &[Row], all_apps: &[String]) -> Option<Reflex> {
         break;
     }
     None
+}
+
+/// A browser task done with the keyboard alone: a new tab, the address bar,
+/// the words, enter. No looking at the picture, so it cannot fail to find
+/// the search box. Only when a browser is in front (or the person named one
+/// and it is in front); anything else is left to the model.
+/// Sites people name in Arabic (normalized), as the address bar wants them.
+fn arabic_site(name: &str) -> &'static str {
+    match name.strip_prefix("ال").unwrap_or(name) {
+        "يوتيوب" | "youtube" => "youtube.com",
+        "واتساب" | "واتس اب" | "whatsapp" => "web.whatsapp.com",
+        "جوجل" | "google" => "google.com",
+        "جيت هب" | "جيثب" | "github" => "github.com",
+        "فيسبوك" | "facebook" => "facebook.com",
+        "انستجرام" | "انستغرام" | "instagram" => "instagram.com",
+        "تيليجرام" | "تلجرام" | "telegram" => "web.telegram.org",
+        "ويكيبيديا" | "wikipedia" => "wikipedia.org",
+        "جيميل" | "gmail" => "mail.google.com",
+        "ريديت" | "reddit" => "reddit.com",
+        "نتفليكس" | "netflix" => "netflix.com",
+        "سبوتيفاي" | "spotify" => "open.spotify.com",
+        "تويتر" | "twitter" => "twitter.com",
+        "امازون" | "amazon" => "amazon.com",
+        "لينكدان" | "linkedin" => "linkedin.com",
+        "تيك توك" | "tiktok" => "tiktok.com",
+        "شات جي بي تي" | "chatgpt" => "chatgpt.com",
+        "كلود" | "claude" => "claude.ai",
+        _ => "",
+    }
+}
+/// The words as said, and the same words normalized for matching.
+fn arabic_tokens(said: &str) -> (Vec<String>, Vec<String>) {
+    let orig: Vec<String> = said.split_whitespace().map(|t| t.trim_matches(|c: char| !c.is_alphanumeric() && c != '.').trim_end_matches('.').to_string()).filter(|t| !t.is_empty()).collect();
+    let norm = orig.iter().map(|t| normalize_arabic(&t.to_lowercase())).collect();
+    (orig, norm)
+}
+/// What an Arabic "افتح/روح ل/ابحث عن/دور على ..." asks the address bar for,
+/// and what is left to do after it ("روح لواتساب وابعت لمسعود ...").
+fn arabic_query(said: &str) -> Option<(String, Option<String>)> {
+    let (orig, norm) = arabic_tokens(said);
+    let verb = |t: &str, stem: &str| t.strip_prefix(stem).is_some_and(|r| ["", "ي", "وا"].contains(&r));
+    for i in 0..norm.len() {
+        let w = norm[i].strip_prefix('و').filter(|r| ["ابحث", "دور", "افتح", "روح", "اذهب", "ادخل", "شغل", "فتش"].iter().any(|v| verb(r, v))).unwrap_or(&norm[i]);
+        let (kind, mut j) = if verb(w, "ابحث") || verb(w, "فتش") {
+            ("search", i + 1 + usize::from(norm.get(i + 1).is_some_and(|t| t == "عن")))
+        } else if verb(w, "دور") && norm.get(i + 1).is_some_and(|t| t == "علي" || t == "عن") {
+            ("search", i + 2)
+        } else if verb(w, "افتح") || verb(w, "شغل") {
+            ("open", i + 1 + usize::from(norm.get(i + 1).is_some_and(|t| t == "لي")))
+        } else if verb(w, "روح") || verb(w, "اذهب") || verb(w, "ادخل") {
+            let mut j = i + 1 + usize::from(norm.get(i + 1).is_some_and(|t| t == "بينا"));
+            if norm.get(j).is_some_and(|t| ["الي", "علي", "ل"].contains(&t.as_str())) {
+                j += 1;
+            }
+            ("open", j)
+        } else {
+            continue;
+        };
+        if kind == "search" && norm.get(j).is_some_and(|t| t == "في") && norm.get(j + 1).is_some_and(|t| !arabic_site(t).is_empty()) && norm.get(j + 2).is_some_and(|t| t == "عن") {
+            j += 3; // "ابحث في جوجل عن ..."
+        }
+        // where the ask ends: "... وابعت لمسعود ..." is the next step, "... وكبر الشاشة" is a key
+        let (mut end, mut next) = (norm.len(), None);
+        for k in j + 1..norm.len() {
+            let t = &norm[k];
+            if ["وابعت", "وارسل", "وقول", "وكلم"].iter().any(|v| verb(t, v)) {
+                end = k;
+                let mut rest = orig[k..].to_vec();
+                rest[0] = rest[0].strip_prefix('و').unwrap_or(&rest[0]).to_string();
+                next = Some(rest.join(" "));
+                break;
+            }
+            if ["كبر", "وكبر", "ملء", "وملء"].contains(&t.as_str()) {
+                end = k;
+                break;
+            }
+        }
+        let (mut qn, mut qo) = (norm[j..end].to_vec(), orig[j..end].to_vec());
+        // "روح ليوتيوب": the ل of "to" stuck to the name
+        if kind == "open" {
+            let stripped = qn.first().and_then(|f| f.strip_prefix('ل')).filter(|r| !arabic_site(r).is_empty() || r.contains('.')).map(str::to_string);
+            if let Some(r) = stripped {
+                qn[0] = r.clone();
+                qo[0] = r;
+            }
+        }
+        loop {
+            let n = qn.len();
+            if n >= 3 && qn[n - 3] == "في" && (qn[n - 2] == "تبويب" || qn[n - 2] == "تاب") && qn[n - 1] == "جديد" {
+                qn.truncate(n - 3);
+                qo.truncate(n - 3);
+            } else if n >= 2 && ((qn[n - 2] == "في" && (qn[n - 1] == "المتصفح" || qn[n - 1] == "كروم")) || (qn[n - 2] == "لو" && qn[n - 1] == "سمحت") || (qn[n - 2] == "من" && qn[n - 1] == "فضلك")) {
+                qn.truncate(n - 2);
+                qo.truncate(n - 2);
+            } else {
+                break;
+            }
+        }
+        let site_word = qn.first().is_some_and(|t| t == "موقع" || t == "الموقع");
+        if site_word {
+            qn.remove(0);
+            qo.remove(0);
+        }
+        if qn.is_empty() || qn == ["تبويب", "جديد"] || qn == ["تاب", "جديد"] {
+            continue;
+        }
+        let known = arabic_site(&qn.join(" "));
+        if !known.is_empty() {
+            return Some((known.to_string(), next));
+        }
+        if kind == "search" {
+            return Some((qo.join(" "), next));
+        }
+        if qn.len() == 1 && qn[0].contains('.') {
+            return Some((qo[0].clone(), next));
+        }
+        if site_word && qn.len() == 1 {
+            // "افتح موقع example" is example.com; an Arabic name is typed as-is
+            // and the address bar searches for it.
+            return Some((if qn[0].is_ascii() { format!("{}.com", qo[0]) } else { qo[0].clone() }, next));
+        }
+        // "افتح الحاسبة" is an app, not a page: leave it to the reflexes and the
+        // model, but a later "وابحث عن ..." in the same breath still counts.
+    }
+    None
+}
+/// The tab named in "go to the existing YouTube tab", if any.
+pub fn tab_target(said: &str) -> Option<String> {
+    // "روح لتبويب يوتيوب" / "افتح التاب بتاع واتساب": the tab named in Arabic.
+    let (_, norm) = arabic_tokens(said);
+    for i in 0..norm.len() {
+        let t = norm[i].trim_start_matches("لل").trim_start_matches('ل').trim_start_matches("ال");
+        if t != "تبويب" && t != "تاب" {
+            continue;
+        }
+        let j = i + 1 + usize::from(norm.get(i + 1).is_some_and(|t| t == "بتاع" || t == "بتاعت"));
+        let Some(name) = norm.get(j) else { continue };
+        if ["جديد", "اللي", "التالي", "السابق", "ده", "دي"].contains(&name.as_str()) {
+            return None;
+        }
+        let site = arabic_site(name);
+        if site == "mail.google.com" {
+            return Some("gmail".into());
+        }
+        if !site.is_empty() {
+            // web.whatsapp.com -> whatsapp, youtube.com -> youtube: how the tab title reads
+            return Some(site.split('.').find(|l| !["web", "www", "open"].contains(l)).unwrap_or(site).to_string());
+        }
+        return name.is_ascii().then(|| name.clone());
+    }
+    let low = said.to_lowercase();
+    if !low.contains(" tab") || (low.contains("new") && low.contains("tab") && !low.contains("existing")) {
+        return None;
+    }
+    ["go to the ", "go to ", "switch to the ", "switch to ", "open the existing ", "open the ", "find the "]
+        .iter()
+        .find_map(|v| low.find(v).map(|i| &low[i + v.len()..]))
+        .and_then(|r| r.split(" tab").next())
+        .map(|t| t.trim().trim_start_matches("existing ").trim_start_matches("active ").trim_start_matches("open ").trim().to_string())
+        .filter(|t| !t.is_empty() && t.len() < 40 && !["next", "previous", "prev", "last", "first", "second", "third"].contains(&t.as_str()))
+}
+pub fn browser_steps(said: &str, app: &str, rows: &[Row]) -> Option<Vec<Step>> {
+    let app = app.to_lowercase();
+    if !["chrome", "chromium", "firefox", "brave", "edge", "arc", "safari", "opera", "vivaldi"].iter().any(|b| app.contains(b)) {
+        return None;
+    }
+    let lower = said.to_lowercase();
+    if lower.len() != said.len() {
+        return None;
+    }
+    let mut t = lower.trim().trim_end_matches(['.', '!', '?']).trim();
+    for p in ["and ", "then ", "also ", "hey ", "okay ", "ok ", "so ", "now ", "please ", "can you ", "could you "] {
+        t = t.strip_prefix(p).unwrap_or(t).trim_start_matches([',', ' ']);
+    }
+    let rest = said.trim().trim_end_matches(['.', '!', '?']).trim();
+    let low = t;
+    // Arabic, normalized and padded: "افتح تبويب/تاب جديد" is a new tab too.
+    let arp = plain_words(said);
+    let ar_new_tab = ((arp.contains(" تبويب جديد ") || arp.contains(" تاب جديد ")) && arabic_stem(&arp, &["افتح", "اعمل", "انشي", "هات"])) || arp == " تبويب جديد " || arp == " تاب جديد ";
+    let new_tab = (low.contains("new") && low.contains("tab") && ["open", "create", "make", "start"].iter().any(|v| low.starts_with(v) || low.contains(&format!(" {v} ")))) || ar_new_tab;
+    // what to search for or open, if the person said it in the same breath:
+    // "open new chrome tab and open example site", "search for x and open the site"
+    let query = |s: &str| -> Option<String> {
+        let l = s.to_lowercase();
+        for v in ["search for ", "search ", "google ", "look up ", "go to ", "visit ", "open "] {
+            let mut from = 0;
+            while let Some(i) = l[from..].find(v).map(|i| i + from) {
+                from = i + v.len();
+                let mut q = s[i + v.len()..].trim();
+                let mut site = false;
+                for end in [" and open the site", " and open it", " and go to it", " and open that", " in a new tab", " in chrome", " in the browser", " please", " site", " website"] {
+                    if q.to_lowercase().ends_with(end) {
+                        site |= end.contains("site");
+                        q = q[..q.len() - end.len()].trim();
+                    }
+                }
+                let q = q.trim_end_matches(['.', '!', '?', ',']).trim();
+                // "open the site" alone names nothing; "open spotify" is an app, not a page
+                if q.is_empty() || q.contains("tab") || ["the site", "it", "that", "the page"].contains(&q.to_lowercase().as_str()) {
+                    continue;
+                }
+                if v == "open " && !site && !q.contains('.') {
+                    continue;
+                }
+                // "open example site" and "search for example and open the site" mean the site itself
+                if site && !q.contains('.') && !q.contains(' ') {
+                    return Some(format!("{q}.com"));
+                }
+                // "go to whatsapp and send mesut ..." goes to WhatsApp; the rest is the next step
+                let q = if v.starts_with("search") || v.starts_with("google") || v.starts_with("look") { q } else { q.split(" and ").next().unwrap_or(q).trim() };
+                let known = match q.to_lowercase().as_str() {
+                    "whatsapp" => "web.whatsapp.com",
+                    "youtube" => "youtube.com",
+                    "github" => "github.com",
+                    "wikipedia" => "wikipedia.org",
+                    "gmail" => "mail.google.com",
+                    "telegram" => "web.telegram.org",
+                    "messenger" => "messenger.com",
+                    "instagram" => "instagram.com",
+                    "facebook" => "facebook.com",
+                    "reddit" => "reddit.com",
+                    "netflix" => "netflix.com",
+                    "spotify" => "open.spotify.com",
+                    _ => "",
+                };
+                if !known.is_empty() {
+                    return Some(known.to_string());
+                }
+                if !v.starts_with("search") && q.split_whitespace().count() > 4 {
+                    continue;
+                }
+                return Some(q.to_string());
+            }
+        }
+        None
+    };
+    let mut steps = vec![];
+    // an already-open tab by name: "go to the existing YouTube tab"
+    if !new_tab {
+        let target = tab_target(said);
+        if let Some(t) = target {
+            if let Some(i) = rows.iter().position(|r| r.role == "tab" && r.name.to_lowercase().contains(&t)) {
+                steps.push(Step::Click(How::Click, To::Row(i + 1)));
+            }
+        }
+    }
+    // "بدل/غير التبويب", "التبويب اللي بعده/التالي" and the one before it.
+    let phrase = |w: &str| arp.contains(&format!(" {w} ")) || arp.contains(&format!(" و{w} "));
+    let ar_next = ["بدل التبويب", "بدل التاب", "غير التبويب", "غير التاب", "التبويب اللي بعده", "التاب اللي بعده", "التبويب التالي", "التاب التالي"].iter().any(|w| phrase(w));
+    let ar_prev = ["التبويب اللي قبله", "التاب اللي قبله", "التبويب السابق", "التاب السابق"].iter().any(|w| phrase(w));
+    if steps.is_empty() && (low.contains("next tab") || low.contains("switch tab") || low.contains("change tab") || ar_next) {
+        steps.push(Step::Key("nexttab".into(), 1));
+    }
+    if steps.is_empty() && (low.contains("previous tab") || low.contains("prev tab") || low.contains("last tab") || ar_prev) {
+        steps.push(Step::Key("prevtab".into(), 1));
+    }
+    if steps.is_empty() {
+        for (word, n) in [("first", 1), ("second", 2), ("third", 3), ("fourth", 4), ("fifth", 5), ("sixth", 6), ("seventh", 7), ("eighth", 8), ("ninth", 9)] {
+            if low.contains(&format!("{word} tab")) || low.contains(&format!("tab {n}")) {
+                steps.push(Step::Key(format!("tab{n}"), 1));
+                break;
+            }
+        }
+    }
+    if new_tab {
+        steps.push(Step::Key("newtab".into(), 1));
+    }
+    // a video fullscreen is one key, once the right tab is in front:
+    // "كبر الشاشة", "ملء الشاشة", "الشاشة الكاملة", and "صغر الشاشة" on the way out
+    let ar_full = arp.contains("ملء الشاشه") || arp.contains(" الشاشه الكامله ") || (arabic_stem(&arp, &["كبر", "صغر"]) && (arp.contains(" الشاشه ") || arp.contains(" الفيديو ")));
+    let fullscreen = low.contains("fullscreen") || low.contains("full screen") || ar_full;
+    let (ar_query, ar_next_step) = match arabic_query(rest) {
+        Some((q, n)) => (Some(q), n),
+        None => (None, None),
+    };
+    match query(rest).or(ar_query) {
+        Some(q) if steps.is_empty() || new_tab => {
+            // a bare name with no dot is a search; the address bar does both
+            steps.push(Step::Key("address".into(), 1));
+            steps.push(Step::Type(q));
+            steps.push(Step::Key("enter".into(), 1));
+            // "... and send mesut a short story about a cat" is the next step, once the page is there
+            if let Some(n) = ar_next_step {
+                steps.push(Step::Next(n));
+            } else {
+                let l = rest.to_lowercase();
+                for v in [" and send ", " and tell ", " and message ", " and write "] {
+                    if let Some(i) = l.find(v) {
+                        steps.push(Step::Next(rest[i + 5..].trim().to_string()));
+                        break;
+                    }
+                }
+            }
+            Some(steps)
+        }
+        _ if fullscreen => {
+            // "اخرج من ملء الشاشة" / "الغي ملء الشاشة" / "صغر الشاشة" leaves it
+            let out = ["exit", "leave", "close", "stop"].iter().any(|v| low.contains(v)) || (ar_full && arabic_stem(&arp, &["اخرج", "الغي", "صغر"]));
+            steps.push(Step::Key(if out { "escape".into() } else { "f".into() }, 1));
+            Some(steps)
+        }
+        _ if !steps.is_empty() => Some(steps),
+        _ => None,
+    }
 }
 
 // ---------- writing: leaves out blanks such as [Your Name] ----------
@@ -753,6 +1198,24 @@ mod tests {
         }
         assert_eq!(named("File > New Note", &l.rows), Some(1));
         assert!(r("What do you see?") == Some(Reflex::Do(Step::Tell)) && r("what do you see here") == Some(Reflex::Do(Step::Tell)) && r("what do you see in the first row").is_none());
+        let b = |s: &str| browser_steps(s, "Google Chrome", &[]);
+        assert_eq!(b("open new chrome browser tab"), Some(vec![Step::Key("newtab".into(), 1)]));
+        assert_eq!(b("search for example.com and open the site"), Some(vec![Step::Key("address".into(), 1), Step::Type("example.com".into()), Step::Key("enter".into(), 1)]));
+        assert_eq!(b("open a new tab and search for wikipedia"), Some(vec![Step::Key("newtab".into(), 1), Step::Key("address".into(), 1), Step::Type("wikipedia.org".into()), Step::Key("enter".into(), 1)]));
+        assert_eq!(b("open example.com"), Some(vec![Step::Key("address".into(), 1), Step::Type("example.com".into()), Step::Key("enter".into(), 1)]));
+        assert_eq!(browser_steps("search for example.com", "Calculator", &[]), None);
+        assert_eq!(b("open the calculator"), None);
+        assert_eq!(b("open new chrome tab and open example site"), Some(vec![Step::Key("newtab".into(), 1), Step::Key("address".into(), 1), Step::Type("example.com".into()), Step::Key("enter".into(), 1)]));
+        assert_eq!(b("search for example and open the site"), Some(vec![Step::Key("address".into(), 1), Step::Type("example.com".into()), Step::Key("enter".into(), 1)]));
+        assert_eq!(b("switch tabs"), Some(vec![Step::Key("nexttab".into(), 1)]));
+        assert_eq!(b("go to the third tab"), Some(vec![Step::Key("tab3".into(), 1)]));
+        assert_eq!(b("fullscreen the video"), Some(vec![Step::Key("f".into(), 1)]));
+        assert_eq!(b("exit fullscreen"), Some(vec![Step::Key("escape".into(), 1)]));
+        assert_eq!(b("go to whatsapp and send mesut a short story about a cat"),
+            Some(vec![Step::Key("address".into(), 1), Step::Type("web.whatsapp.com".into()), Step::Key("enter".into(), 1), Step::Next("send mesut a short story about a cat".into())]));
+        let tabs = vec![Row { role: "tab", name: "YouTube".into(), ..Default::default() }];
+        assert_eq!(browser_steps("go to the existing YouTube tab and fullscreen the video that exists", "Google Chrome", &tabs),
+            Some(vec![Step::Click(How::Click, To::Row(1)), Step::Key("f".into(), 1)]));
         assert!(r("Delete everything.") == Some(Reflex::Empty) && r("delete everything after the title").is_none());
     }
     #[test]
@@ -781,6 +1244,74 @@ mod tests {
         assert_eq!(s("scroll down"), ["scroll down"]);
         assert_eq!(s(" \u{645}\u{631}\u{62d}\u{628}\u{627}, then open notes"), ["\u{645}\u{631}\u{62d}\u{628}\u{627}", "open notes"]);
         assert_eq!(s(""), Vec::<String>::new());
+    }
+    #[test]
+    fn arabic_safety_words() {
+        // normalization: diacritics, tatweel, digits, hamza/ة/ى forms
+        assert_eq!(normalize_arabic("اِحْذِف"), "احذف");
+        assert_eq!(normalize_arabic("احــذف ١٢٣"), "احذف 123");
+        assert_eq!(normalize_arabic("إرسال الشاشة على"), "ارسال الشاشه علي");
+        for s in ["احذف الملف", "احذفها", "واحذف ده", "امسح الكل", "ابعت الرسالة", "ابعتيه لمسعود", "ارسل الإيميل", "إرسال", "ادفع دلوقتي", "اشتري ده", "انشر البوست", "سجل خروج", "تسجيل الخروج", "اقفل الجهاز", "اطفي الكمبيوتر", "أطفئ الجهاز", "أعد تشغيل الجهاز", "إعادة التشغيل", "إيقاف التشغيل", "الغي الاشتراك", "تأكيد الطلب", "شيل الصورة", "افرغ سلة المهملات", "لا تحفظ"] {
+            assert!(risky(s), "{s}");
+        }
+        for s in ["احفظ الملف", "افتح يوتيوب", "اقرا الرسالة", "امشي حول البيت", "انشراح الصدر", "مسح ضوئي", "اكتب قصة"] {
+            assert!(!risky(s), "{s}");
+        }
+        assert!(ends("اقفل") && ends("أغلق النافذة") && ends("اخرج") && ends("إنهاء البرنامج") && ends("تسجيل خروج") && ends("إيقاف التشغيل"));
+        assert!(!ends("احفظ") && !ends("افتح"));
+        assert!(wants_to_end("اقفل التبويب ده") && wants_to_end("انهي البرنامج") && wants_to_end("سجل خروج") && !wants_to_end("افتح يوتيوب"));
+        for s in ["ايوه", "أيوه، اعمل كده", "نعم", "ماشي", "تمام", "حاضر", "أكيد"] {
+            assert!(yes(s), "{s}");
+        }
+        assert!(!yes("امبارح"));
+        for s in ["لا", "لأ", "مش عايز", "مش عاوز كده", "وقف", "وقفي", "إلغاء", "الغي ده", "خلاص", "بلاش", "استنى", "كفاية"] {
+            assert!(no(s), "{s}");
+        }
+        assert!(!no("لا شيء") && !no("كمل"));
+    }
+    #[test]
+    fn arabic_router() {
+        let b = |s: &str| browser_steps(s, "Google Chrome", &[]);
+        let key = |k: &str| Some(vec![Step::Key(k.into(), 1)]);
+        let go = |q: &str| Some(vec![Step::Key("address".into(), 1), Step::Type(q.into()), Step::Key("enter".into(), 1)]);
+        assert_eq!(b("افتح تبويب جديد"), key("newtab"));
+        assert_eq!(b("افتح تاب جديد"), key("newtab"));
+        assert_eq!(b("افتح يوتيوب"), go("youtube.com"));
+        assert_eq!(b("روح ليوتيوب"), go("youtube.com"));
+        assert_eq!(b("روح على واتساب"), go("web.whatsapp.com"));
+        assert_eq!(b("روح إلى جيت هب"), go("github.com"));
+        assert_eq!(b("افتح موقع example.com"), go("example.com"));
+        assert_eq!(b("افتح example.com"), go("example.com"));
+        assert_eq!(b("ابحث عن افضل مطاعم في القاهرة"), go("افضل مطاعم في القاهرة"));
+        assert_eq!(b("دور على القطط"), go("القطط"));
+        assert_eq!(b("ابحث في جوجل عن الطقس"), go("الطقس"));
+        assert_eq!(b("افتح تبويب جديد وابحث عن ويكيبيديا"), Some(vec![Step::Key("newtab".into(), 1), Step::Key("address".into(), 1), Step::Type("wikipedia.org".into()), Step::Key("enter".into(), 1)]));
+        assert_eq!(b("بدل التبويب"), key("nexttab"));
+        assert_eq!(b("التبويب اللي بعده"), key("nexttab"));
+        assert_eq!(b("غير التاب"), key("nexttab"));
+        assert_eq!(b("التبويب اللي قبله"), key("prevtab"));
+        assert_eq!(b("كبر الشاشة"), key("f"));
+        assert_eq!(b("ملء الشاشة"), key("f"));
+        assert_eq!(b("اخرج من ملء الشاشة"), key("escape"));
+        assert_eq!(b("صغر الشاشة"), key("escape"));
+        assert_eq!(b("روح لواتساب وابعت لمسعود قصة عن قطة"),
+            Some(vec![Step::Key("address".into(), 1), Step::Type("web.whatsapp.com".into()), Step::Key("enter".into(), 1), Step::Next("ابعت لمسعود قصة عن قطة".into())]));
+        assert_eq!(b("افتح الحاسبة"), None, "an app, not a page");
+        assert_eq!(browser_steps("افتح يوتيوب", "Calculator", &[]), None);
+        assert_eq!(tab_target("روح لتبويب يوتيوب"), Some("youtube".into()));
+        assert_eq!(tab_target("افتح تبويب جديد"), None);
+        let tabs = vec![Row { role: "tab", name: "YouTube".into(), ..Default::default() }];
+        assert_eq!(browser_steps("روح لتبويب يوتيوب وكبر الشاشة", "Google Chrome", &tabs),
+            Some(vec![Step::Click(How::Click, To::Row(1)), Step::Key("f".into(), 1)]));
+        let apps: Vec<String> = ["Calculator", "Spotify", "Google Chrome"].map(String::from).to_vec();
+        let r = |s: &str| reflex(s, &[], &apps);
+        assert_eq!(r("افتح تاب جديد"), Some(Reflex::Do(Step::Key("newtab".into(), 1))));
+        assert_eq!(r("اقفل التبويب"), Some(Reflex::Do(Step::Key("closetab".into(), 1))));
+        assert_eq!(r("احفظ"), Some(Reflex::Do(Step::Key("save".into(), 1))));
+        assert_eq!(r("انسخ"), Some(Reflex::Do(Step::Key("copy".into(), 1))));
+        assert_eq!(r("لو سمحت، افتح الحاسبة"), Some(Reflex::Open("Calculator".into())));
+        assert_eq!(r("شغل سبوتيفاي"), Some(Reflex::Open("Spotify".into())));
+        assert_eq!(r("امسح كل حاجة"), Some(Reflex::Empty));
     }
     #[test]
     fn blanks_are_left_out() {

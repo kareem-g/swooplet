@@ -202,6 +202,22 @@ impl Ax {
             Some((app, windows[i].clone()))
         })
     }
+    /// A running program and its first window, by name. For switching to it
+    /// without launching it again (a browser would open a new tab).
+    pub fn app_window(&self, want: &str) -> Option<(Node, Node)> {
+        let root = Node { bus: "org.a11y.atspi.Registry".into(), path: "/org/a11y/atspi/accessible/root".into() };
+        let want = want.to_lowercase();
+        zbus::block_on(async {
+            let apps = self.kids(&root).await;
+            let names = join_all(apps.iter().map(|a| self.name(a))).await;
+            let i = names.iter().position(|n| {
+                let n = n.to_lowercase();
+                !n.is_empty() && (n.contains(&want) || want.contains(&n))
+            })?;
+            let windows = self.kids(&apps[i]).await;
+            windows.into_iter().next().map(|w| (apps[i].clone(), w))
+        })
+    }
     /// Adds text where the cursor of a field is, without the keyboard.
     pub fn insert(&self, n: &Node, t: &str) -> bool {
         zbus::block_on(async {

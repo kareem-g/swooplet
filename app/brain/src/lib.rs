@@ -5,6 +5,7 @@ pub mod bird;
 pub mod ears;
 pub mod flow;
 pub mod ink;
+pub mod memory;
 pub mod mind;
 pub mod net;
 pub mod run;

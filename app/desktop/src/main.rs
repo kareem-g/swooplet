@@ -21,7 +21,8 @@ use swooplet_brain::flow::{self, Do, Line, Talk};
 use swooplet_brain::mind::{Ask, Mind, VENDORS};
 use swooplet_brain::net::Stopper;
 use swooplet_brain::web::{Page, Web};
-use swooplet_brain::run::{Brain, Kind, Options, Outcome, Progress, Rect, Said, Tell};
+use swooplet_brain::run::{Act, Brain, Host, Kind, Options, Outcome, Progress, Rect, Said, Spot, Tell};
+use swooplet_brain::words::How;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, RunEvent, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
@@ -42,6 +43,8 @@ enum Job {
     /// the model, or the reason why there is none
     Mind(Result<Mind, String>),
     Clear,
+    /// the phone is driving directly: a tap, typing, a key, a scroll
+    Control(Act),
     /// the popup is about to open: remember the app in front and what is behind the glass, then open
     Open(bool),
     /// for tests: print what Swooplet reads from the app in front
@@ -627,6 +630,10 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
     let s = app.state::<App>();
     let mut brain = Brain::new(host::Computer::new(app.clone()), Popup(app.clone()), None);
     brain.stopper = s.stopper.clone();
+    if let Ok(dir) = app.path().app_config_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        brain.memory = swooplet_brain::memory::Memory::open(&dir).ok();
+    }
     web_search(&s);
     let mut done = (0, 0); // the sentence and how much of it was done
     loop {
@@ -686,6 +693,17 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                 brain.mind = m.ok();
             }
             Ok(Job::Clear) => brain.clear(),
+            Ok(Job::Control(a)) => {
+                // the person on the phone did this themselves; no model, no asking.
+                // begin/end so the popup steps aside and the keys land in the app in front
+                brain.host.begin();
+                let r = brain.host.act(&a);
+                brain.host.end();
+                match r {
+                    Ok(()) => eprintln!("[phone] control {}", match &a { Act::Click(..) => "tap", Act::Move(_) => "move", Act::Type(..) => "type", Act::Key(..) => "key", Act::Scroll(..) => "scroll", _ => "other" }),
+                    Err(e) => eprintln!("[phone] control failed: {e}"),
+                }
+            }
             #[cfg(all(debug_assertions, target_os = "macos"))]
             Ok(Job::Film(Some(file))) => log(format_args!("film: {}", host::film::start(&file).map_or_else(|e| e, |_| "on".into()))),
             #[cfg(all(debug_assertions, target_os = "macos"))]
@@ -929,6 +947,22 @@ fn phone_door(s: &App) {
     s.phones.door(if on { secret(false).map_err(|e| eprintln!("phone: {e}")).ok() } else { None });
     phone::advertise(&computer_name(), on);
 }
+/// Where a tap on the phone picture lands on this computer. The picture is
+/// the chosen display; fractions count from its top left. On Linux clicks
+/// count from that display's corner, on the Mac from the main display's.
+fn tap_point(app: &AppHandle, x: f64, y: f64) -> (f64, f64) {
+    let want = chosen_display(app, &app.state::<App>().set().display);
+    let list = displays(app);
+    let d = list.iter().find(|d| d["id"] == want).or_else(|| list.first());
+    let (dx, dy, w, h) = d.map_or((0.0, 0.0, 1920.0, 1080.0), |d| {
+        (d["x"].as_f64().unwrap_or(0.0), d["y"].as_f64().unwrap_or(0.0), d["w"].as_f64().unwrap_or(1920.0), d["h"].as_f64().unwrap_or(1080.0))
+    });
+    if cfg!(target_os = "linux") {
+        (x * w, y * h)
+    } else {
+        (dx + x * w, dy + y * h)
+    }
+}
 /// A phone wants something.
 fn from_phone(app: &AppHandle, id: u64, g: phone::Got) {
     use phone::Got;
@@ -976,6 +1010,24 @@ fn from_phone(app: &AppHandle, id: u64, g: phone::Got) {
             if s.phones.talking.load(SeqCst) == id {
                 let _ = s.mic.send(mic::Order::Sound(x));
             }
+        }
+        Got::Tap(x, y) => {
+            let (px, py) = tap_point(app, x, y);
+            let _ = s.jobs.send(Job::Control(Act::Click(How::Click, Spot::At(px, py))));
+        }
+        Got::Type(t) => {
+            let _ = s.jobs.send(Job::Control(Act::Type(t, false)));
+        }
+        Got::Key(k) => {
+            let k = swooplet_brain::words::shortcut(&k.to_lowercase(), if cfg!(target_os = "macos") { swooplet_brain::words::Platform::Mac } else { swooplet_brain::words::Platform::Linux });
+            let _ = s.jobs.send(Job::Control(Act::Key(k, 1)));
+        }
+        Got::Scroll(x, y, lines) => {
+            // move to the place first, then scroll there
+            let (px, py) = tap_point(app, x, y);
+            let _ = s.jobs.send(Job::Control(Act::Move(Spot::At(px, py))));
+            let (way, by) = if lines > 0 { ("down", lines as u32) } else { ("up", (-lines) as u32) };
+            let _ = s.jobs.send(Job::Control(Act::Scroll(way.into(), by)));
         }
         Got::Stop => {
             s.stop_all();

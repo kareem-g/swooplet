@@ -27,6 +27,14 @@ pub enum Got {
     Display(String),
     /// send the display list again
     Displays,
+    /// a tap on the picture, as fractions of the chosen display
+    Tap(f64, f64),
+    /// words typed on the phone, to type on the computer
+    Type(String),
+    /// a key on the phone keyboard: "enter", "ctrl+l", ...
+    Key(String),
+    /// a scroll on the picture: fractions, and lines (down is positive)
+    Scroll(f64, f64, i32),
     Text(String),
     /// listening begins, or ends; `true` at the end: do what was said so far
     Talk(bool, bool),
@@ -322,6 +330,31 @@ fn meet(phones: &Arc<Phones>, key: &Key, line: TcpStream, mut from: Seal, mut to
             "look" => drop(ask.try_send(())),
             "display" => got(id, Got::Display(v["id"].as_str().unwrap_or_default().into())),
             "displays" => got(id, Got::Displays),
+            "tap" => {
+                let (x, y) = (v["x"].as_f64().unwrap_or(-1.0), v["y"].as_f64().unwrap_or(-1.0));
+                if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
+                    got(id, Got::Tap(x, y));
+                }
+            }
+            "type" => {
+                let t: String = v["text"].as_str().unwrap_or_default().chars().take(2000).collect();
+                if !t.is_empty() {
+                    got(id, Got::Type(t));
+                }
+            }
+            "key" => {
+                let k: String = v["key"].as_str().unwrap_or_default().chars().take(32).collect();
+                if !k.is_empty() {
+                    got(id, Got::Key(k));
+                }
+            }
+            "scroll" => {
+                let (x, y) = (v["x"].as_f64().unwrap_or(0.5), v["y"].as_f64().unwrap_or(0.5));
+                let lines = v["lines"].as_i64().unwrap_or(0).clamp(-20, 20) as i32;
+                if lines != 0 && (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
+                    got(id, Got::Scroll(x, y, lines));
+                }
+            }
             _ => {}
         }
     }

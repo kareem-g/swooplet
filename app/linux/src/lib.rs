@@ -360,6 +360,20 @@ impl Linux {
     fn corner(&self) -> (f64, f64) {
         self.x.as_ref().map(|x| x.area()).map_or((0.0, 0.0), |a| (a.x, a.y))
     }
+    /// The one display the agent looks at and clicks on: the primary on X11,
+    /// the chosen (or main) one on GNOME Wayland. Never every display at
+    /// once: squeezed into one small picture, nothing can be found in it.
+    fn view_area(&self) -> Rect {
+        if let Some(x) = &self.x {
+            return x.area();
+        }
+        if cast::available() {
+            if let Some((x, y, w, h)) = cast::view() {
+                return Rect { x: x as f64, y: y as f64, w: w as f64, h: h as f64 };
+            }
+        }
+        Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }
+    }
     /// What has to be added to places that are counted from the window.
     fn start(&self, app: &Node) -> Option<(f64, f64)> {
         let w = (*self.window.borrow())?;
@@ -371,7 +385,7 @@ impl Linux {
     }
     pub fn screen(&self) -> Option<Screen> {
         let ax = self.ax.as_ref().ok()?;
-        let area = self.x.as_ref().map(X::area).unwrap_or(Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 });
+        let area = self.view_area();
         let mut open = vec![];
         for n in ax.open_apps() {
             if let Some(a) = self.all.iter().find(|a| a.is(&n)).filter(|a| !open.contains(&a.name)) {
@@ -392,6 +406,7 @@ impl Linux {
             let title = ax.names(&window);
             name = title.rsplit(['-', '\u{2013}', '\u{2014}']).next().map(|t| t.trim().to_string()).filter(|t| t.starts_with("LibreOffice")).unwrap_or("LibreOffice".into());
         }
+        s.title = ax.names(&window);
         s.app = self.all.iter().find(|a| a.is(&name)).map_or(name, |a| a.name.clone());
         if !s.apps.contains(&s.app) && s.all_apps.contains(&s.app) {
             s.apps.insert(0, s.app.clone());
@@ -416,8 +431,8 @@ impl Linux {
     }
     /// Where a thing from the list is now. Wayland does not tell where windows are, so there it is not known.
     pub fn rect(&self, id: u64) -> Option<Rect> {
-        let x = self.x.as_ref()?;
         let (n, old) = self.node(id)?;
+        let Some(x) = &self.x else { return old };
         let app = self.front.borrow().as_ref().map(|f| f.0.clone())?;
         let a = x.area();
         self.ax.as_ref().ok()?.rect(&n, self.start(&app)).map(|r| Rect { x: r.x - a.x, y: r.y - a.y, ..r }).or(old)
@@ -435,7 +450,11 @@ impl Linux {
         self.x.as_ref().and_then(X::pointer).map_or((0.0, 0.0), |p| (p.0 - x, p.1 - y))
     }
     /// The whole screen or a part of it; `own`: where Swooplet's own windows are.
+    /// `part` counts from the top left of every display together.
     pub fn picture(&self, part: Option<[f64; 4]>, own: &[Rect]) -> Result<Picture, String> {
+        self.picture_of(part, own, false)
+    }
+    fn picture_of(&self, part: Option<[f64; 4]>, own: &[Rect], view: bool) -> Result<Picture, String> {
         let mut p = match &self.x {
             Some(x) => x.picture(&x.area())?,
             None => {
@@ -450,14 +469,19 @@ impl Linux {
             if let Some(w) = self.window.borrow().filter(|_| self.is_beside()) {
                 x.on_top(&mut p, w);
             }
+        } else if view {
+            // one display only, the chosen one; `part` counts from its corner
+            let a = self.view_area();
+            p = p.cut(a.x.max(0.0) as usize, a.y.max(0.0) as usize, a.w as usize, a.h as usize);
         }
         Ok(match part {
             Some([x, y, w, h]) => p.cut(x.max(0.0) as usize, y.max(0.0) as usize, w as usize, h as usize),
             None => p,
         })
     }
+    /// A picture for the model: the one chosen display, or a part of it.
     pub fn shot(&self, part: Option<[f64; 4]>, w: u32, h: u32, own: &[Rect]) -> Result<String, String> {
-        Ok(base64(&self.picture(part, own)?.resize(w as usize, h as usize).jpeg()?))
+        Ok(base64(&self.picture_of(part, own, true)?.resize(w as usize, h as usize).jpeg()?))
     }
 
     // ---------- doing ----------
@@ -490,7 +514,9 @@ impl Linux {
             *p = Some(Portal::new(&self.memory)?);
         }
         (self.aside)(true);
-        let r = f(Hands::Portal(p.as_ref().unwrap()));
+        let a = self.view_area();
+        let at = p.as_ref().unwrap().at();
+        let r = f(Hands::Portal(p.as_ref().unwrap(), (a.x - at.0, a.y - at.1)));
         (self.aside)(false);
         if r.is_err() {
             *p = None; // the desktop may have ended it: ask again next time
@@ -639,6 +665,17 @@ impl Linux {
                     x.activate(w);
                     return Ok(());
                 }
+                // Already running on Wayland: focus its window, never launch it
+                // again (Chromium would open a new tab instead of switching).
+                if self.x.is_none() {
+                    if let Some((a, w)) = ax.app_window(&app.name) {
+                        eprintln!("[open] {} already running; focusing its window", app.name);
+                        ax.focus(&w);
+                        *self.front.borrow_mut() = Some((a, w));
+                        std::thread::sleep(Duration::from_millis(400));
+                        return Ok(());
+                    }
+                }
                 let x = self.x.as_ref();
                 let before = Opening { at: Instant::now(), windows: x.map(X::windows).unwrap_or_default(), front: x.and_then(X::front), ahead: self.ahead(ax).map(|f| f.0) };
                 app.start()?;
@@ -671,6 +708,10 @@ impl Linux {
                 let p = self.place(spot)?;
                 self.free(p)?;
                 self.there(|h| h.click(*how, p))
+            }
+            Act::Move(spot) => {
+                let p = self.place(spot)?;
+                self.there(|h| h.go(p))
             }
             Act::Drag(from, to) => {
                 let (a, b) = (self.place(from)?, self.place(to)?);
@@ -781,19 +822,19 @@ impl Linux {
 #[derive(Clone, Copy)]
 enum Hands<'a> {
     X(&'a X, (f64, f64)),
-    Portal(&'a Portal),
+    Portal(&'a Portal, (f64, f64)),
 }
 impl Hands<'_> {
     fn go(self, (x, y): (f64, f64)) -> Result<(), String> {
         match self {
             Hands::X(h, at) => h.go(x + at.0, y + at.1),
-            Hands::Portal(h) => h.go(x, y),
+            Hands::Portal(h, at) => h.go(x + at.0, y + at.1),
         }
     }
     fn button(self, right: bool, down: bool) -> Result<(), String> {
         match self {
             Hands::X(h, _) => h.button(if right { 3 } else { 1 }, down),
-            Hands::Portal(h) => h.button(right, down),
+            Hands::Portal(h, _) => h.button(right, down),
         }
     }
     fn click(self, how: How, p: (f64, f64)) -> Result<(), String> {
@@ -839,20 +880,20 @@ impl Hands<'_> {
                 }
                 back.map_or(Ok(()), |(x, y)| h.go(x, y))
             }
-            Hands::Portal(h) => h.wheel(matches!(way, "left" | "right"), if matches!(way, "up" | "left") { -(by as i32) } else { by as i32 }),
+            Hands::Portal(h, _) => h.wheel(matches!(way, "left" | "right"), if matches!(way, "up" | "left") { -(by as i32) } else { by as i32 }),
         }
     }
     fn press(self, k: &str) -> Result<(), String> {
         let (hold, main) = keys::combination(k).ok_or(format!("I don't know the key {k}"))?;
         match self {
             Hands::X(h, _) => h.press(&hold, main),
-            Hands::Portal(h) => h.press(&hold, main),
+            Hands::Portal(h, _) => h.press(&hold, main),
         }
     }
     fn write(self, t: &str, soft: bool) -> Result<(), String> {
         match self {
             Hands::X(h, _) => h.write(t, soft),
-            Hands::Portal(h) => t.chars().try_for_each(|c| h.press(if c == '\n' && soft { &[keys::SHIFT] } else { &[] }, keys::of_char(c))),
+            Hands::Portal(h, _) => t.chars().try_for_each(|c| h.press(if c == '\n' && soft { &[keys::SHIFT] } else { &[] }, keys::of_char(c))),
         }
     }
 }

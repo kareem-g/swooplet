@@ -1,5 +1,6 @@
 //! Turns what the person said into actions.
 use crate::ink::{Drawing, Ink, Shape, Target, ink};
+use crate::memory::{Kind as MemoryKind, Memory};
 use crate::mind::{Ask, Mind};
 use crate::flow::{Line, Next};
 use crate::net::{Hint, Stopper};
@@ -35,6 +36,8 @@ pub enum Act {
     Open(String),
     Menu(String),
     Click(How, Spot),
+    /// move the pointer there, without pressing
+    Move(Spot),
     Drag(Spot, Spot),
     Scroll(String, u32),
     /// the text; true when a new line must not send the message (shift+enter)
@@ -153,6 +156,8 @@ pub struct Brain<H: Host, T: Tell> {
     pub options: Options,
     /// only there when the person switched web search on
     pub web: Option<Web>,
+    /// long-term memory, when the app gave it a folder
+    pub memory: Option<Memory>,
     pub stopper: Stopper,
     screen: Screen,
     list: List,
@@ -186,7 +191,7 @@ type Go = Result<bool, Stop>;
 
 impl<H: Host, T: Tell> Brain<H, T> {
     pub fn new(host: H, tell: T, mind: Option<Mind>) -> Self {
-        Brain { host, tell, mind, options: Options::default(), web: None, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), did: vec![], drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0 }
+        Brain { host, tell, mind, options: Options::default(), web: None, memory: None, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), did: vec![], drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0 }
     }
     fn see_screen(&mut self) {
         if let Some(s) = self.host.screen() {
@@ -263,8 +268,86 @@ impl<H: Host, T: Tell> Brain<H, T> {
             self.alone = false;
             return self.each(&parts, deep, job);
         }
+        // "remember that ..." goes straight into long-term memory
+        {
+            let w = said.words().trim();
+            let low = w.to_lowercase();
+            for pre in ["remember that ", "remember ", "افتكر ان ", "افتكر "] {
+                if let Some(rest) = low.strip_prefix(pre) {
+                    let text = &w[w.len() - rest.len()..];
+                    if let Some(m) = &mut self.memory {
+                        match m.remember(MemoryKind::Preference, text.trim(), &[]) {
+                            Ok(_) => {
+                                self.did.push(format!("Remembered: {}", text.trim()));
+                                return Ok(true);
+                            }
+                            Err(e) => return Err(Stop(e)),
+                        }
+                    }
+                }
+            }
+        }
         self.see_screen();
         self.list = make_list_for(&self.screen, said.words());
+        if let Some(m) = &mut self.memory {
+            let recalled = m.recall(said.words(), crate::memory::DEFAULT_RECALL_CHARS);
+            if !recalled.is_empty() {
+                self.list.text.push_str("\nRemembered about this person and computer:\n");
+                self.list.text.push_str(&recalled);
+            }
+        }
+        // "send <person> ..." in a messaging page: open that chat first,
+        // then write into its message box and send. Never guess the person.
+        {
+            let w = said.words().trim().to_string();
+            let low = w.to_lowercase();
+            if let Some(rest) = low.strip_prefix("send ") {
+                let mut it = rest.splitn(2, ' ');
+                if let (Some(person), Some(what)) = (it.next(), it.next()) {
+                    let title = self.screen.title.to_lowercase();
+                    let messaging = ["whatsapp", "telegram", "messenger"].iter().any(|m| title.contains(m));
+                    if messaging && !person.is_empty() {
+                        let hits: Vec<Row> = self.list.rows.iter().filter(|r| {
+                            let n = r.name.to_lowercase();
+                            n == person || n.starts_with(&format!("{person} "))
+                        }).cloned().collect();
+                        if hits.len() > 1 {
+                            return Err(Stop(format!("I found {} chats called {person}; I did not send anything", hits.len())));
+                        }
+                        if hits.len() == 1 {
+                            self.act(Act::Click(How::Click, Spot::Row(hits[0].clone())))?;
+                        } else {
+                            // chat list names are not always in the accessibility
+                            // tree (WhatsApp Web): find the name by looking
+                            let look = Said::Text(format!("click the {person} chat"));
+                            if !self.see(&look, deep, job)? {
+                                return Err(Stop(format!("I could not find the {person} chat; I did not send anything")));
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(900));
+                        self.see_screen();
+                        self.list = make_list_for(&self.screen, said.words());
+                        if let Some(boxrow) = self.list.rows.iter().find(|r| {
+                            let n = r.name.to_lowercase();
+                            (r.role.contains("text") || r.role.contains("entry")) && (n.contains("message") || n.contains("type"))
+                        }).cloned() {
+                            self.act(Act::Click(How::Click, Spot::Row(boxrow)))?;
+                            std::thread::sleep(Duration::from_millis(300));
+                        }
+                        let write = Said::Text(format!("write {what}"));
+                        if !self.compose(&write, job)? {
+                            return Ok(false);
+                        }
+                        if !self.sure(&format!("send this to {person}")) {
+                            return Ok(false);
+                        }
+                        self.act(Act::Key("enter".into(), 1))?;
+                        self.did.push(format!("Sent to {person}"));
+                        return Ok(true);
+                    }
+                }
+            }
+        }
         match ink(said.words()) {
             Some(i) if i != Ink::Clear || !self.drawn.is_empty() || self.penned => return self.ink(i, deep, job),
             _ => {}
@@ -290,6 +373,94 @@ impl<H: Host, T: Tell> Brain<H, T> {
             }
             self.before = Some((said.words().into(), text.clone(), Instant::now()));
             self.did.push(text);
+            return Ok(true);
+        }
+        // An already-open tab by name, when the list does not name the tabs:
+        // walk the tabs with the keyboard until the window title matches.
+        if let Some(target) = tab_target(said.words()).filter(|_| browser_steps("switch tabs", &self.screen.app, &[]).is_some()) {
+            if matches!(said, Said::Sound { last: false, .. }) || (deep == 0 && !self.stopper.acting(job)) {
+                return Ok(false);
+            }
+            let fullscreen = said.words().to_lowercase().contains("fullscreen") || said.words().to_lowercase().contains("full screen");
+            let matches = |title: &str| {
+                let t = title.to_lowercase();
+                // "(33) YouTube - Google Chrome" is the home page, not a video
+                let bare = t.trim().trim_start_matches(|c: char| c.is_ascii_digit() || "() ".contains(c)).split(" - google chrome").next().unwrap_or("").trim();
+                t.contains(&target) && (!fullscreen || bare != target)
+            };
+            let mut found = matches(&self.screen.title);
+            for _ in 0..16 {
+                if found || !self.stopper.alive(job) {
+                    break;
+                }
+                self.step(&Step::Key("nexttab".into(), 1), said, deep, job)?;
+                std::thread::sleep(Duration::from_millis(450));
+                self.see_screen();
+                found = matches(&self.screen.title);
+            }
+            eprintln!("[tab] target {target:?} found {found} title {:?}", self.screen.title);
+            if !found {
+                return Err(Stop(format!("I could not find the {target} tab")));
+            }
+            if fullscreen {
+                std::thread::sleep(Duration::from_millis(400));
+                self.step(&Step::Key("f".into(), 1), said, deep, job)?;
+            }
+            return Ok(true);
+        }
+        // A browser task needs no eyes: new tab, address bar, words, enter.
+        // Looking for the search box in a picture is how this used to fail.
+        if let Some(mut steps) = browser_steps(said.words(), &self.screen.app, &self.list.rows) {
+            if matches!(said, Said::Sound { last: false, .. }) || (deep == 0 && !self.stopper.acting(job)) {
+                return Ok(false);
+            }
+            // A site already open in a tab is switched to, not duplicated,
+            // unless a new tab was asked for.
+            let site = steps.iter().find_map(|s| if let Step::Type(t) = s { Some(t.clone()) } else { None });
+            if let Some(site) = site.filter(|_| !steps.iter().any(|s| matches!(s, Step::Key(k, _) if k == "newtab"))) {
+                let root = site.trim_start_matches("www.").trim_start_matches("web.").split('.').next().unwrap_or("").to_lowercase();
+                if root.len() > 2 {
+                    let mut found = self.screen.title.to_lowercase().contains(&root);
+                    for _ in 0..16 {
+                        if found || !self.stopper.alive(job) {
+                            break;
+                        }
+                        self.step(&Step::Key("nexttab".into(), 1), said, deep, job)?;
+                        std::thread::sleep(Duration::from_millis(400));
+                        self.see_screen();
+                        found = self.screen.title.to_lowercase().contains(&root);
+                    }
+                    eprintln!("[tab] site {root:?} already open: {found}");
+                    if found {
+                        steps.retain(|s| matches!(s, Step::Next(_)));
+                    }
+                }
+            }
+            for s in &steps {
+                if !self.stopper.alive(job) {
+                    break;
+                }
+                // Keys and typing here are navigation, not the risky part of
+                // the sentence ("...and send ..."): no confirmation for Enter
+                // in the address bar. The send itself still asks later.
+                let done = match s {
+                    Step::Key(k, n) => {
+                        self.act(Act::Key(shortcut(k, self.host.platform()), *n))?;
+                        true
+                    }
+                    Step::Type(t) => {
+                        self.act(Act::Type(t.clone(), false))?;
+                        true
+                    }
+                    other => self.step(other, said, deep, job)?,
+                };
+                if !done {
+                    break;
+                }
+                if matches!(s, Step::Key(k, _) if k == "newtab" || k == "address") || matches!(s, Step::Click(..)) {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
             return Ok(true);
         }
         if let Some(what) = self.web.as_ref().and_then(|_| asks_to_search(said.words())) {
@@ -562,12 +733,80 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         Ok(true)
     }
-    /// It is not on the list: look at a picture of the screen, then at a close-up around the first answer.
+    /// Look, and if that fails, try another way before giving up: the
+    /// keyboard for a browser task, a second look once the screen has
+    /// settled, then a close look at the top of the screen, where tabs and
+    /// address bars live.
     fn see(&mut self, said: &Said, deep: u32, job: u64) -> Go {
+        match self.see_once(said, deep, job) {
+            Err(Stop(w)) if w == "I can't find that on the screen" && self.stopper.alive(job) => {
+                if let Some(steps) = browser_steps(said.words(), &self.screen.app, &self.list.rows) {
+                    eprintln!("[see] not found by looking; doing it with the keyboard");
+                    for s in &steps {
+                        if !self.step(s, said, deep, job)? {
+                            break;
+                        }
+                        if matches!(s, Step::Key(k, _) if k == "newtab" || k == "address") {
+                            std::thread::sleep(Duration::from_millis(350));
+                        }
+                    }
+                    return Ok(true);
+                }
+                self.host.settle(&|| self.stopper.job() == job);
+                self.see_screen();
+                match self.see_once(said, deep, job) {
+                    Err(Stop(w)) if w == "I can't find that on the screen" && self.stopper.alive(job) => self.see_top(said, deep, job),
+                    other => other,
+                }
+            }
+            other => other,
+        }
+    }
+    /// A close look at the top strip of the screen only.
+    fn see_top(&mut self, said: &Said, deep: u32, job: u64) -> Go {
+        let ((sw, sh), k) = (self.screen.size, self.screen.scale.max(1.0));
+        let (cw, ch) = (sw, sh * 0.3);
+        let (steps, sure) = self.ask_picture(&said.ask(), Some([0.0, 0.0, cw, ch]), fit(cw * k, ch * k, LOOK, 1.0))?;
+        eprintln!("[see] top strip {:.0}x{:.0}: {:?}", cw, ch, steps.first());
+        let Some(Step::Click(how, To::Point(a, b))) = steps.first().cloned() else {
+            return Err(Stop("I can't find that on the screen".into()));
+        };
+        let (x, y, sure) = self.closer(&said.ask(), a * cw, b * ch, sure)?;
+        if sure == Sure::No || !self.stopper.alive(job) {
+            return Err(Stop("I can't find that on the screen".into()));
+        }
+        if how == How::Show {
+            self.did.push("Here".into());
+            self.point(Spot::At(x, y), "");
+            return Ok(true);
+        }
+        if sure == Sure::Maybe && !self.options.practice {
+            self.point(Spot::At(x, y), "");
+            let yes = self.ask("Is it this?");
+            self.host.draw(&self.drawn);
+            self.pointing = false;
+            if !yes {
+                self.did.push(LEFT.into());
+                return Ok(false);
+            }
+        } else if !self.sure(said.words()) {
+            return Ok(false);
+        }
+        self.act(Act::Click(how, Spot::At(x, y)))?;
+        for s in &steps[1..] {
+            if matches!(s, Step::Type(_) | Step::Key(..) | Step::Scroll(..)) && self.stopper.alive(job) {
+                self.step(s, said, deep, job)?;
+            }
+        }
+        Ok(true)
+    }
+    /// It is not on the list: look at a picture of the screen, then at a close-up around the first answer.
+    fn see_once(&mut self, said: &Said, deep: u32, job: u64) -> Go {
         self.tell.status(Kind::Look, "Looking");
         self.read.clear();
         let (sw, sh) = self.screen.size;
         let (steps, sure) = self.look_for(&said.ask())?;
+        eprintln!("[see] app {:?} screen {:.0}x{:.0}: {:?} hint {:?}", self.screen.app, sw, sh, steps.first(), sure.map(|h| (h.other, h.numbers)));
         let Some(first) = steps.first().cloned() else { return Err(Stop("I can't find that on the screen".into())) };
         let (how, x, y) = match first {
             Step::Click(how, To::Point(x, y)) => (how, x * sw, y * sh),
@@ -816,6 +1055,7 @@ pub fn in_words(a: &Act) -> String {
         Act::Click(How::Double, s) => format!("Double-clicked{}", of(s)),
         Act::Click(How::Right, s) => format!("Right-clicked{}", of(s)),
         Act::Click(_, s) => format!("Clicked{}", of(s)),
+        Act::Move(_) => "Moved the pointer".into(),
         Act::Drag(a, b) => match (a, b) {
             (Spot::Row(a), Spot::Row(b)) => format!("Moved {} to {}", a.name, b.name),
             _ => "Moved it".into(),

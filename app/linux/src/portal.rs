@@ -20,6 +20,8 @@ pub struct Portal {
     c: Connection,
     session: OwnedObjectPath,
     stream: Option<u32>,
+    /// where the shared display sits among all displays
+    at: (f64, f64),
 }
 fn name() -> String {
     static N: AtomicU32 = AtomicU32::new(0);
@@ -72,7 +74,15 @@ impl Portal {
                 let _ = std::fs::write(memory, new);
             }
             let streams: Vec<(u32, Answer)> = a.get("streams").and_then(|v| v.try_clone().ok()).and_then(|v| v.try_into().ok()).unwrap_or_default();
-            Ok(Portal { c, session: s, stream: streams.first().map(|s| s.0) })
+            // the shared display's place: pointer positions count from its corner
+            let at = streams
+                .first()
+                .and_then(|s| s.1.get("position"))
+                .and_then(|v| v.try_clone().ok())
+                .and_then(|v| <(i32, i32)>::try_from(v).ok())
+                .map_or((0.0, 0.0), |(x, y)| (x as f64, y as f64));
+            eprintln!("[portal] shared display at {at:?}");
+            Ok(Portal { c, session: s, stream: streams.first().map(|s| s.0), at })
         })
     }
     fn send<B: serde::Serialize + DynamicType>(&self, what: &str, with: &B) -> Result<(), String> {
@@ -92,6 +102,10 @@ impl Portal {
         }
         std::thread::sleep(Duration::from_millis(3));
         Ok(())
+    }
+    /// Where the shared display sits among all displays.
+    pub fn at(&self) -> (f64, f64) {
+        self.at
     }
     pub fn go(&self, x: f64, y: f64) -> Result<(), String> {
         let s = self.stream.ok_or("The desktop did not share the screen, so I can't move the mouse")?;

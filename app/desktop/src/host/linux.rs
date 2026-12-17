@@ -50,13 +50,17 @@ impl Native {
         let (a, hidden) = (app.clone(), std::cell::Cell::new(false));
         // Wayland gives the keyboard back to the other app only when the popup is not there
         let aside = Box::new(move |away: bool| {
-            let Some(w) = a.get_webview_window("pill") else { return };
-            if away && w.is_visible().unwrap_or(false) {
-                let _ = w.hide();
-                hidden.set(true);
-                std::thread::sleep(std::time::Duration::from_millis(160));
-            } else if !away && hidden.replace(false) {
-                show(&w, false);
+            // every Swooplet window steps aside, so a picture of the screen never contains Swooplet itself
+            let wins: Vec<_> = ["pill", "card", "settings"].iter().filter_map(|n| a.get_webview_window(n)).collect();
+            if away {
+                let shown: Vec<_> = wins.iter().filter(|w| w.is_visible().unwrap_or(false)).collect();
+                if !shown.is_empty() {
+                    shown.iter().for_each(|w| drop(w.hide()));
+                    hidden.set(true);
+                    std::thread::sleep(std::time::Duration::from_millis(160));
+                }
+            } else if hidden.replace(false) {
+                wins.iter().for_each(|w| show(w, w.label() == "settings"));
             }
         });
         Native { linux: Linux::new(folder, aside), app }
@@ -81,16 +85,14 @@ impl Native {
     }
     /// Where Swooplet's own windows are.
     fn own(&self) -> Vec<Rect> {
-        ["pill", "card"].iter().filter_map(|n| self.app.get_webview_window(n)).filter(|w| w.is_visible().unwrap_or(false)).filter_map(|w| w.outer_position().ok().zip(w.outer_size().ok())).map(|(p, s)| Rect { x: p.x as f64, y: p.y as f64, w: s.width as f64, h: s.height as f64 }).collect()
+        ["pill", "card", "settings"].iter().filter_map(|n| self.app.get_webview_window(n)).filter(|w| w.is_visible().unwrap_or(false)).filter_map(|w| w.outer_position().ok().zip(w.outer_size().ok())).map(|(p, s)| Rect { x: p.x as f64, y: p.y as f64, w: s.width as f64, h: s.height as f64 }).collect()
     }
     pub fn shot(&self, part: Option<[f64; 4]>, w: u32, h: u32) -> Result<String, String> {
         self.linux.shot(part, w, h, &self.own())
     }
-    /// What is behind a place on the screen, for the glass. Only X11 can tell it without asking the person.
+    /// What is behind a place on the screen, for the glass. On Wayland the picture comes through
+    /// the desktop's screenshot door (or the live stream, when it is running) with Swooplet stepped aside.
     pub fn behind(&self, r: Rect) -> Option<String> {
-        if self.linux.wayland {
-            return None;
-        }
         let p = self.linux.picture(Some([r.x, r.y, r.w, r.h]), &self.own()).ok()?;
         Some(format!("data:image/jpeg;base64,{}", base64(&p.jpeg().ok()?)))
     }
@@ -125,7 +127,10 @@ impl Native {
         self.linux.settle(go)
     }
 }
-/// For the phone: a live picture of the screen, the same JPEG the Mac sends.
-pub fn glance() -> Result<Vec<u8>, String> {
-    swooplet_linux::glance()
+pub fn choose_display(want: &str) {
+    swooplet_linux::choose_display(want);
+}
+/// For the phone: a live picture of the chosen display, the same JPEG the Mac sends.
+pub fn glance(want: &str) -> Result<Vec<u8>, String> {
+    swooplet_linux::glance(want)
 }

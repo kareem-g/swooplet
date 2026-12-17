@@ -23,6 +23,10 @@ const PHONES: usize = 4;
 
 pub enum Got {
     Here,
+    /// show only this display (empty: the main one)
+    Display(String),
+    /// send the display list again
+    Displays,
     Text(String),
     /// listening begins, or ends; `true` at the end: do what was said so far
     Talk(bool, bool),
@@ -206,8 +210,9 @@ impl Phones {
 }
 
 /// Waits for phones for as long as the app runs. `look` takes a picture of the screen, `port` 0 is for tests.
-pub fn serve(phones: Arc<Phones>, port: u16, got: impl Fn(u64, Got) + Send + Sync + 'static, look: fn() -> Result<Vec<u8>, String>, at: impl Fn(u16)) {
+pub fn serve(phones: Arc<Phones>, port: u16, got: impl Fn(u64, Got) + Send + Sync + 'static, look: impl Fn() -> Result<Vec<u8>, String> + Send + Sync + 'static, at: impl Fn(u16)) {
     let got = Arc::new(got);
+    let look: Arc<dyn Fn() -> Result<Vec<u8>, String> + Send + Sync> = Arc::new(look);
     let mut door: Option<TcpListener> = None;
     loop {
         let key = *phones.key.lock().unwrap();
@@ -233,6 +238,7 @@ pub fn serve(phones: Arc<Phones>, port: u16, got: impl Fn(u64, Got) + Send + Syn
             let known = knock(line, &key);
             phones.knocking.fetch_sub(1, SeqCst);
             if let Some((line, from, to)) = known {
+                let look = look.clone();
                 meet(&phones, &key, line, from, to, &*got, look);
             }
         });
@@ -255,7 +261,7 @@ fn knock(mut line: TcpStream, key: &Key) -> Option<(TcpStream, Seal, Seal)> {
     line.set_read_timeout(Some(Duration::from_secs(25))).ok()?;
     Some((line, from, to))
 }
-fn meet(phones: &Arc<Phones>, key: &Key, line: TcpStream, mut from: Seal, mut to: Seal, got: &(impl Fn(u64, Got) + Send + Sync), look: fn() -> Result<Vec<u8>, String>) {
+fn meet(phones: &Arc<Phones>, key: &Key, line: TcpStream, mut from: Seal, mut to: Seal, got: &(impl Fn(u64, Got) + Send + Sync), look: Arc<dyn Fn() -> Result<Vec<u8>, String> + Send + Sync>) {
     let id = phones.next.fetch_add(1, SeqCst) + 1;
     let (out, mail) = sync_channel::<Vec<u8>>(400);
     let (Ok(mut pen), Ok(mut ear)) = (line.try_clone(), line.try_clone()) else { return };
@@ -313,6 +319,8 @@ fn meet(phones: &Arc<Phones>, key: &Key, line: TcpStream, mut from: Seal, mut to
             "stop" => got(id, Got::Stop),
             "reply" => got(id, Got::Reply(yes("yes"))),
             "look" => drop(ask.try_send(())),
+            "display" => got(id, Got::Display(v["id"].as_str().unwrap_or_default().into())),
+            "displays" => got(id, Got::Displays),
             _ => {}
         }
     }

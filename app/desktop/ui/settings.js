@@ -7,7 +7,9 @@ let s, vendors;
 
 async function load() {
   const d = await call("settings"); s = d.settings; vendors = d.vendors;
-  document.documentElement.classList.toggle("solid", !d.mac || !T);
+  document.documentElement.classList.toggle("solid", !T);
+  $("close").hidden = !!d.mac;
+  displays(d);
   $("status").textContent = d.status; $("permissions").hidden = !d.mac || (d.accessibility && d.screen);
   for (const b of all(".ask")) { const ok = d[b.dataset.permission]; b.disabled = ok; b.textContent = ok ? "Allowed" : "Allow"; }
   for (const f of all("[data-file]")) f.textContent = d.files[f.dataset.file];
@@ -45,3 +47,21 @@ $("key").onclick = () => { $("key").textContent = "Press the new keys"; const ta
   const mods = [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.metaKey && "Super"].filter(Boolean); if (!mods.length) return; removeEventListener("keydown", take); save({ key: [...mods, e.code.replace(/^(Key|Digit)/, "")].join("+") });
 }; addEventListener("keydown", take); };
 addEventListener("focus", load); if (T) T.event.listen("changed", load); load();
+
+/** The displays the phone can be shown; only the chosen one is streamed. */
+function displays(d) {
+  const sel = $("display"), list = d.displays || [];
+  $("display_row").hidden = !s.phone || list.length < 2;
+  const sig = list.map((x) => x.id).join(",");
+  if (sel.dataset.sig !== sig) {
+    sel.dataset.sig = sig;
+    sel.replaceChildren(...list.map((x) => new Option(x.label, x.id)));
+  }
+  sel.value = s.display || (list.find((x) => x.primary) || list[0] || {}).id || "";
+}
+$("display").onchange = () => save({ display: $("display").value });
+$("close").onclick = () => call("settings_hide");
+if (T) {
+  call("ready").then((own) => own && Glass.use({ radius: 18, margin: 0 }));
+  T.event.listen("behind", (e) => { const i = new Image(); i.onload = () => Glass.behind(i); i.src = e.payload; });
+}

@@ -6,6 +6,10 @@ const bars = [...document.querySelectorAll(".g-live i")], SHAPE = [0.45, 0.8, 1,
 const BUSY = ["think", "look", "write"], LIVE = ["listen", "hear"], NAMES = { talk: "Talk", send: "Send", stop: "Stop", live: "Stop listening" };
 let state = "idle", back = 0, panel = false;
 
+/** The placeholder shows only while the field is empty, like the Mac. WebKitGTK does not hide it by itself. */
+function hint() {
+  $("text").placeholder = $("text").value ? "" : state === "listen" ? "Listening. Say or type what to do" : panel ? "Ask a follow-up" : "Type or say what to do";
+}
 /** What the round button does now */
 function button() {
   const go = BUSY.includes(state) ? "stop" : !$("text").hidden && $("text").value.trim() ? "send" : LIVE.includes(state) ? "live" : "talk";
@@ -15,20 +19,23 @@ function button() {
 function show(s) {
   clearTimeout(back); state = s.state; $("pill").dataset.state = state; $("pill").classList.toggle("busy", BUSY.includes(state));
   const words = s.text || "", typing = state === "idle" || (state === "listen" && !words);
+  // exactly one layer at a time: WebKitGTK keeps painting a hidden input's placeholder over the status words
   $("text").hidden = !typing; $("said").hidden = typing;
+  $("text").style.visibility = typing ? "visible" : "hidden";
+  $("said").style.visibility = typing ? "hidden" : "visible";
   $("said").replaceChildren(...[[state === "ask" ? `${words}?` : words, ""], [s.guess ? " " + s.guess : "", "guess"]].filter(([t]) => t).map(([t, c]) => Object.assign(document.createElement("span"), { textContent: t.replace(/\s*\n\s*/g, "  "), className: c })));
   $("time").hidden = !(state === "done" && s.seconds !== undefined); $("time").textContent = s.seconds === undefined ? "" : `${s.seconds < 0.095 ? s.seconds.toFixed(2) : s.seconds.toFixed(1)} s`;
   $("choice").hidden = state !== "ask"; $("go").hidden = state === "ask";
   $("said").classList.toggle("long", [...$("said").children].reduce((n, x) => n + x.offsetWidth, 0) > $("line").clientWidth);
-  $("text").placeholder = state === "listen" ? "Listening. Say or type what to do" : panel ? "Ask a follow-up" : "Type or say what to do";
+  hint();
   if (state === "ask") $("no").focus(); else if (typing) $("text").focus();
   if (state === "done" || state === "sorry") back = setTimeout(() => call("rest"), state === "done" ? 1800 : 4000);
   button();
 }
 function level(v) { bars.forEach((b, i) => b.style.setProperty("--h", Math.max(0.2, Math.min(1, v * SHAPE[i] * (0.8 + Math.random() * 0.4))).toFixed(2))); }
-function send() { const t = $("text").value.trim(); if (!t) return; $("text").value = ""; show({ state: "think", text: t }); call("submit", { text: t }); }
+function send() { const t = $("text").value.trim(); if (!t) return; $("text").value = ""; hint(); show({ state: "think", text: t }); call("submit", { text: t }); }
 
-$("text").addEventListener("input", () => { if (state === "listen") { state = "idle"; $("pill").dataset.state = "idle"; call("talk", { on: false }); } button(); });
+$("text").addEventListener("input", () => { hint(); if (state === "listen") { state = "idle"; $("pill").dataset.state = "idle"; call("talk", { on: false }); } button(); });
 $("text").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) send(); });
 addEventListener("keydown", (e) => {
   if (e.key === "," && (e.metaKey || e.ctrlKey)) { e.preventDefault(); return call("settings_window"); }

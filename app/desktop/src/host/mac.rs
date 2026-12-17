@@ -487,8 +487,32 @@ unsafe extern "C" {
     fn CGRequestScreenCaptureAccess() -> bool;
 }
 
+/// The displays this Mac has, main one first.
+pub fn displays() -> Vec<serde_json::Value> {
+    let main = CGDisplay::main().id;
+    let mut list: Vec<(bool, i32, i32, u32, u32, u32)> = CGDisplay::active_displays().unwrap_or_default().iter().map(|id| {
+        let b = CGDisplay::new(*id).bounds();
+        (*id == main, b.origin.x as i32, b.origin.y as i32, b.size.width as u32, b.size.height as u32, *id)
+    }).collect();
+    list.sort_by_key(|d| (!d.0, d.1, d.2));
+    let main_at = list.iter().find(|d| d.0).map(|d| (d.1, d.2));
+    list.iter().enumerate().map(|(i, d)| {
+        let hint = match (d.0, main_at) {
+            (true, _) => String::new(),
+            (false, Some((mx, my))) if (d.1 - mx).abs() >= (d.2 - my).abs() => if d.1 < mx { " · left".into() } else { " · right".into() },
+            (false, Some((_, my))) => if d.2 < my { " · above".into() } else { " · below".into() },
+            _ => String::new(),
+        };
+        let label = if d.0 { format!("Main display · {}×{}", d.3, d.4) } else { format!("Display {} · {}×{}{}", i + 1, d.3, d.4, hint) };
+        serde_json::json!({"id": d.5.to_string(), "label": label, "w": d.3, "h": d.4, "x": d.1, "y": d.2, "main": d.0})
+    }).collect()
+}
+pub fn choose_display(_: &str) {}
 /// A picture without Swooplet's own popup on it.
 pub fn picture(part: Option<[f64; 4]>, w: u32, h: u32, good: f64) -> Result<Vec<u8>, String> {
+    picture_of(CGDisplay::main().id, part, w, h, good)
+}
+fn picture_of(display: u32, part: Option<[f64; 4]>, w: u32, h: u32, good: f64) -> Result<Vec<u8>, String> {
     use block2::RcBlock;
     use objc2_foundation::NSError;
     use objc2_screen_capture_kit::*;
@@ -497,7 +521,7 @@ pub fn picture(part: Option<[f64; 4]>, w: u32, h: u32, good: f64) -> Result<Vec<
     }
     let (tx, rx) = channel::<Result<Vec<u8>, String>>();
     let me = std::process::id() as i32;
-    let main = CGDisplay::main().id;
+    let main = display;
     let shared = RcBlock::new(move |c: *mut SCShareableContent, _: *mut NSError| {
         let Some(c) = (unsafe { c.as_ref() }) else { return drop(tx.send(Err("The screen is not reachable".into()))) };
         unsafe {
@@ -526,10 +550,11 @@ pub fn picture(part: Option<[f64; 4]>, w: u32, h: u32, good: f64) -> Result<Vec<
     unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&shared) };
     rx.recv_timeout(Duration::from_secs(4)).map_err(|_| "The picture of the screen took too long".to_string())?
 }
-/// The whole screen as a small JPEG, for the phone.
-pub fn glance() -> Result<Vec<u8>, String> {
-    let b = CGDisplay::main().bounds();
-    picture(None, 1440, (1440.0 * b.size.height / b.size.width.max(1.0)).round() as u32, 0.6)
+/// The chosen display as a small JPEG, for the phone. Only that one display is sent.
+pub fn glance(want: &str) -> Result<Vec<u8>, String> {
+    let id = want.parse::<u32>().ok().filter(|id| CGDisplay::active_displays().is_ok_and(|all| all.contains(id))).unwrap_or_else(|| CGDisplay::main().id);
+    let b = CGDisplay::new(id).bounds();
+    picture_of(id, None, 1440, (1440.0 * b.size.height / b.size.width.max(1.0)).round() as u32, 0.6)
 }
 
 impl Native {

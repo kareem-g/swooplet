@@ -1,67 +1,134 @@
 "use strict";
-// Liquid glass for Windows and Linux, drawn on the graphics chip: bends, splits and blurs what is behind the window.
+// Liquid glass for Windows and Linux: the picture behind the window, really blurred, with a tint and a lit rim.
+// Drawn with a plain 2D canvas: WebGL2 in WebKitGTK on NVIDIA/Xwayland presents as fully transparent
+// (the pill showed no background at all), while 2D canvas composites reliably in a transparent window.
 // (On the Mac the window is Apple's own Liquid Glass, so this stays off.)
 const Glass = (() => {
-  const VERT = `#version 300 es
-in vec2 at; void main() { gl_Position = vec4(at, 0., 1.); }`;
-  const FRAG = `#version 300 es
-precision highp float;
-uniform sampler2D back; uniform vec2 size; uniform float radius, margin, dpr, dark; out vec4 o;
-float box(vec2 p, vec2 b, float r) { vec2 q = abs(p) - b + r; return length(max(q, 0.)) + min(max(q.x, q.y), 0.) - r; }
-vec3 soft(vec2 p, float wide) {                    // a smooth blur: rings of samples on a smaller copy of the picture
-  float lod = log2(max(1., wide * dpr * .30)); vec3 c = textureLod(back, p / size, lod).rgb; float n = 1.;
-  for (int i = 0; i < 40; i++) { float q = (float(i) + .5) / 40., a = float(i) * 2.399963, r = wide * 1.5 * sqrt(q), g = exp(-2. * q); c += g * textureLod(back, (p + r * vec2(cos(a), sin(a))) / size, lod).rgb; n += g; }
-  return c / n;
-}
-void main() {
-  vec2 px = gl_FragCoord.xy / dpr; px.y = size.y - px.y;
-  vec2 mid = size * .5, half_ = mid - margin, p = px - mid, e = vec2(.5, 0.);
-  float d = box(p, half_, radius);
-  float shade = .30 * exp(-pow(max(box(p - vec2(0., 5.), half_, radius), 0.) / 9., 2.));
-  if (d > 1.) { o = vec4(0., 0., 0., shade * smoothstep(0., 8., margin)); return; }
-  vec2 n = normalize(vec2(box(p + e.xy, half_, radius) - box(p - e.xy, half_, radius), box(p + e.yx, half_, radius) - box(p - e.yx, half_, radius)) + 1e-5);
-  float bevel = min(17., half_.y * .72), t = clamp(1. + d / bevel, 0., 1.), lens = 1. - sqrt(max(0., 1. - t * t));
-  vec2 bend = -n * lens * 34.; float wide = mix(7., 1.2, smoothstep(.15, .95, t));
-  vec3 c = vec3(soft(px + bend * .90, wide).r, soft(px + bend, wide).g, soft(px + bend * 1.10, wide).b);    // colours split at the rim
-  c = mix(vec3(dot(c, vec3(.299, .587, .114))), c, 1.35);
-  c = mix(c, dark > .5 ? vec3(.07, .075, .09) : vec3(1.), dark > .5 ? mix(.46, .16, t * t) : mix(.50, .14, t * t));      // keeps words readable, clear at the rim
-  float rim = smoothstep(1.7, .2, -d), lit = pow(abs(dot(n, normalize(vec2(-.55, -.84)))), 3.);
-  c += rim * (.16 + .80 * lit) + .10 * lens * lit; c -= .10 * smoothstep(.55, 1., t) * (1. - lit) * (1. - rim);
-  float a = smoothstep(.6, -.6, d);
-  o = vec4(clamp(c, 0., 1.) * a, a + (1. - a) * shade);
-}`;
-  let gl, canvas, uni = {}, radius = 26, margin = 0, dark = 0, has = false;
-  function start(c, opts = {}) {
-    canvas = c; ({ radius = 26, margin = 0 } = opts);
-    gl = canvas.getContext("webgl2", { premultipliedAlpha: true, alpha: true, antialias: false, powerPreference: "low-power" }); if (!gl) return false;
-    const prog = gl.createProgram();
-    for (const [kind, text] of [[gl.VERTEX_SHADER, VERT], [gl.FRAGMENT_SHADER, FRAG]]) { const s = gl.createShader(kind); gl.shaderSource(s, text); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) { console.error(gl.getShaderInfoLog(s)); return false; } gl.attachShader(prog, s); }
-    gl.linkProgram(prog); gl.useProgram(prog);
-    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-    const at = gl.getAttribLocation(prog, "at"); gl.enableVertexAttribArray(at); gl.vertexAttribPointer(at, 2, gl.FLOAT, false, 0, 0);
-    for (const u of ["size", "radius", "margin", "dpr", "dark"]) uni[u] = gl.getUniformLocation(prog, u);
-    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
-    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.MIRRORED_REPEAT], [gl.TEXTURE_WRAP_T, gl.MIRRORED_REPEAT]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
-    addEventListener("resize", paint); return true;
+  let canvas, ctx, radius = 26, margin = 0, dark = 0, picture = null, filterOk = null;
+
+  function rounded(x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
   }
-  /** picture: what is behind the whole window. The words turn light or dark to stay readable on it. */
-  function behind(picture) {
-    if (!gl) return;
-    const s = document.createElement("canvas"); s.width = s.height = 8; const x = s.getContext("2d", { willReadFrequently: true }); x.drawImage(picture, 0, 0, 8, 8);
-    const d = x.getImageData(0, 0, 8, 8).data; let l = 0; for (let i = 0; i < d.length; i += 4) l += (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 64;
-    dark = l < (dark ? 155 : 138) ? 1 : 0; document.documentElement.style.colorScheme = dark ? "dark" : "light";
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, picture); gl.generateMipmap(gl.TEXTURE_2D); has = true; paint();
+
+  /** The behind-picture, blurred. ctx.filter where it works; a downscale/upscale blur where it does not. */
+  function blurred(pic, x, y, w, h, blur) {
+    if (filterOk === null) {
+      ctx.filter = "blur(2px)";
+      filterOk = ctx.filter !== "none" && ctx.filter !== "";
+      ctx.filter = "none";
+    }
+    if (filterOk) {
+      ctx.filter = `blur(${blur}px) saturate(1.45) brightness(${dark ? 0.94 : 1.03})`;
+      ctx.drawImage(pic, x - blur * 2, y - blur * 2, w + blur * 4, h + blur * 4);
+      ctx.filter = "none";
+      return;
+    }
+    const small = document.createElement("canvas");
+    small.width = Math.max(2, Math.round(w / 14));
+    small.height = Math.max(2, Math.round(h / 14));
+    const sx = small.getContext("2d");
+    sx.imageSmoothingEnabled = true;
+    sx.drawImage(pic, 0, 0, small.width, small.height);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    for (let i = 0; i < 3; i++) ctx.drawImage(small, x - blur, y - blur, w + blur * 2, h + blur * 2);
   }
+
   function paint() {
-    if (!has) return; const k = devicePixelRatio || 1, w = innerWidth, h = innerHeight; canvas.width = w * k; canvas.height = h * k; gl.viewport(0, 0, w * k, h * k);
-    gl.uniform2f(uni.size, w, h); gl.uniform1f(uni.radius, Math.min(radius, (h - 2 * margin) / 2)); gl.uniform1f(uni.margin, margin); gl.uniform1f(uni.dpr, k); gl.uniform1f(uni.dark, dark); gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (!ctx || !picture) return;
+    const k = Math.min(devicePixelRatio || 1, 2), w = innerWidth, h = innerHeight;
+    if (canvas.width !== Math.round(w * k) || canvas.height !== Math.round(h * k)) {
+      canvas.width = Math.round(w * k);
+      canvas.height = Math.round(h * k);
+    }
+    ctx.setTransform(k, 0, 0, k, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    const x = margin, y = margin, gw = w - margin * 2, gh = h - margin * 2;
+    if (gw <= 0 || gh <= 0) return;
+    if (margin > 0) {
+      ctx.save();
+      ctx.shadowColor = "rgba(0,0,0,0.38)";
+      ctx.shadowBlur = margin * 1.1;
+      ctx.shadowOffsetY = 6;
+      rounded(x, y, gw, gh, radius);
+      ctx.fillStyle = dark ? "rgba(16,17,22,0.9)" : "rgba(240,242,246,0.9)";
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.save();
+    rounded(x, y, gw, gh, radius);
+    ctx.clip();
+    blurred(picture, x, y, gw, gh, 17);
+    ctx.fillStyle = dark ? "rgba(17,18,24,0.44)" : "rgba(255,255,255,0.44)";
+    ctx.fillRect(x, y, gw, gh);
+    const sheen = ctx.createLinearGradient(0, y, 0, y + gh);
+    sheen.addColorStop(0, dark ? "rgba(255,255,255,0.10)" : "rgba(255,255,255,0.28)");
+    sheen.addColorStop(0.45, "rgba(255,255,255,0)");
+    sheen.addColorStop(1, dark ? "rgba(0,0,0,0.16)" : "rgba(0,0,0,0.05)");
+    ctx.fillStyle = sheen;
+    ctx.fillRect(x, y, gw, gh);
+    ctx.restore();
+    rounded(x + 0.5, y + 0.5, gw - 1, gh - 1, radius);
+    ctx.strokeStyle = dark ? "rgba(255,255,255,0.28)" : "rgba(255,255,255,0.75)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    rounded(x + 1.5, y + 1.5, gw - 3, gh - 3, Math.max(0, radius - 1));
+    ctx.strokeStyle = dark ? "rgba(0,0,0,0.25)" : "rgba(0,0,0,0.08)";
+    ctx.stroke();
   }
-  /** Until a picture comes (Wayland never gives one): frosted glass over soft light. */
+
+  /** picture: what is behind the whole window. The words turn light or dark to stay readable on it. */
+  function behind(pic) {
+    if (!ctx) return;
+    const s = document.createElement("canvas");
+    s.width = s.height = 8;
+    const x = s.getContext("2d", { willReadFrequently: true });
+    x.drawImage(pic, 0, 0, 8, 8);
+    const d = x.getImageData(0, 0, 8, 8).data;
+    let l = 0;
+    for (let i = 0; i < d.length; i += 4) l += (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 64;
+    dark = l < (dark ? 155 : 138) ? 1 : 0;
+    document.documentElement.style.colorScheme = dark ? "dark" : "light";
+    picture = pic;
+    paint();
+  }
+
+  /** Until a picture comes: frosted glass over soft light. */
   function calm() {
-    const c = document.createElement("canvas"); c.width = 96; c.height = 32; const x = c.getContext("2d"), night = matchMedia("(prefers-color-scheme: dark)").matches, g = x.createLinearGradient(0, 0, 96, 32);
-    (night ? ["#39435c", "#22262f", "#3f3a55"] : ["#cfe0f7", "#f4f6fa", "#e3dcf3"]).forEach((k, i) => g.addColorStop(i / 2, k)); x.fillStyle = g; x.fillRect(0, 0, 96, 32); behind(c);
+    const c = document.createElement("canvas");
+    c.width = 96; c.height = 32;
+    const x = c.getContext("2d"), night = matchMedia("(prefers-color-scheme: dark)").matches, g = x.createLinearGradient(0, 0, 96, 32);
+    (night ? ["#39435c", "#22262f", "#3f3a55"] : ["#cfe0f7", "#f4f6fa", "#e3dcf3"]).forEach((col, i) => g.addColorStop(i / 2, col));
+    x.fillStyle = g;
+    x.fillRect(0, 0, 96, 32);
+    behind(c);
   }
+
   /** Turns the page into liquid glass. Afterwards Rust (or the demo page) sends pictures. */
-  function use(opts) { const c = document.createElement("canvas"); c.id = "glass"; c.setAttribute("aria-hidden", "true"); document.body.prepend(c); const ok = start(c, opts); document.documentElement.classList.add(ok ? "liquid" : "flat"); if (ok) calm(); else c.remove(); return ok; }
-  return { use, behind };
+  function use(opts = {}) {
+    ({ radius = 26, margin = 0 } = opts);
+    canvas = document.createElement("canvas");
+    canvas.id = "glass";
+    canvas.setAttribute("aria-hidden", "true");
+    document.body.prepend(canvas);
+    ctx = canvas.getContext("2d");
+    const ok = !!ctx;
+    document.documentElement.classList.add(ok ? "liquid" : "flat");
+    if (ok) {
+      addEventListener("resize", paint);
+      calm();
+      requestAnimationFrame(paint);
+    } else {
+      canvas.remove();
+    }
+    return ok;
+  }
+  return { use, behind, paint };
 })();

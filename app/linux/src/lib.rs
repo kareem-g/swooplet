@@ -27,10 +27,13 @@ use swooplet_brain::words::{How, Item, Row, Screen, tidy};
 use x::X;
 pub use x::{Seen, seen};
 
-/// A picture (JPEG in base64) of a part of the screen, cut to what is visible at its top. Only on X11, where nobody has to be asked.
+/// A picture (JPEG in base64) of a part of the screen, for the glass behind a window.
+/// X11 reads it straight; on Wayland the desktop's screenshot door gives the whole screen and the part is cut out.
 pub fn glimpse(r: Rect) -> Option<String> {
     if wayland() {
-        return None;
+        let p = portal::picture().ok()?;
+        let part = p.cut(r.x.max(0.0) as usize, r.y.max(0.0) as usize, r.w.max(1.0) as usize, r.h.max(1.0) as usize);
+        return Some(base64(&part.jpeg().ok()?));
     }
     let x = X::new().ok()?;
     let a = x.area();
@@ -40,17 +43,27 @@ pub fn glimpse(r: Rect) -> Option<String> {
 }
 /// A live picture of the whole screen for the phone (JPEG), the same as the Mac sends: at most 1440 wide.
 /// X11 reads it straight; on Wayland the desktop's own screenshot door is used, so the person is asked as usual.
-pub fn glance() -> Result<Vec<u8>, String> {
+pub fn glance(want: &str) -> Result<Vec<u8>, String> {
     let p = if wayland() {
         portal::picture()?
     } else {
         let x = X::new()?;
         x.picture(&x.area())?
     };
+    let p = match parse_display(want) {
+        Some([x, y, w, h]) => p.cut(x.max(0) as usize, y.max(0) as usize, w as usize, h as usize),
+        None => p,
+    };
     let w = p.w.min(1440);
     let h = (p.h * w / p.w.max(1)).max(1);
     p.resize(w, h).jpeg_at(60)
 }
+/// A display id is where it sits and how big it is: "1920,0,2560,1440".
+pub fn parse_display(id: &str) -> Option<[i64; 4]> {
+    let v: Vec<i64> = id.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+    (v.len() == 4 && v[2] > 0 && v[3] > 0).then(|| [v[0], v[1], v[2], v[3]])
+}
+pub fn choose_display(_: &str) {}
 /// Gets Swooplet's own popup out of the way before something is typed or clicked (true), and shows it again (false).
 pub type Aside = Box<dyn Fn(bool)>;
 struct Menus {

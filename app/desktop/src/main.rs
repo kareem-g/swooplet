@@ -250,21 +250,87 @@ fn key(app: &AppHandle, down: bool) {
         }
     }
 }
-fn open_settings(app: &AppHandle) {
-    if let Some(w) = window(app, "settings") {
-        let _ = w.show();
-        let _ = w.set_focus();
+fn displays(app: &AppHandle) -> Vec<Value> {
+    host::displays(app)
+}
+/// The display that is really shown: the chosen one if it is still here, else the main one.
+fn chosen_display(app: &AppHandle, want: &str) -> String {
+    let list = displays(app);
+    if list.iter().any(|d| d["id"] == want) { return want.into(); }
+    list.iter().find(|d| d["main"] == true).or_else(|| list.first()).and_then(|d| d["id"].as_str()).unwrap_or_default().into()
+}
+fn displays_payload(app: &AppHandle) -> Value {
+    json!({"list": displays(app), "chosen": chosen_display(app, &app.state::<App>().set().display)})
+}
+/// The person chose a display (in Settings or on the phone): remember it, stream only it, tell everyone.
+fn choose_display(app: &AppHandle, id: &str) {
+    let s = app.state::<App>();
+    if !id.is_empty() && !displays(app).iter().any(|d| d["id"] == id) {
         return;
     }
-    let mut b = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into())).title("Swooplet settings").inner_size(600.0, 700.0).min_inner_size(520.0, 420.0);
+    let mut set = s.set();
+    if set.display != id {
+        set.display = id.into();
+        let _ = set.save(&s.file);
+        *s.settings.lock().unwrap() = set;
+    }
+    host::choose_display(id);
+    s.phones.tell("displays", displays_payload(app));
+    let _ = app.emit_to("settings", "changed", ());
+}
+fn open_settings(app: &AppHandle) {
+    if let Some(w) = window(app, "settings") {
+        if w.is_visible().unwrap_or(false) {
+            let _ = w.set_focus();
+            return;
+        }
+        // capture what is behind it before it shows, so the glass blurs the real desktop
+        glass_behind(app, &w, true);
+        return;
+    }
+    let mut b = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into())).title("Swooplet settings").inner_size(600.0, 700.0).min_inner_size(520.0, 420.0).visible(false);
     #[cfg(target_os = "macos")]
     {
         use tauri::window::{Effect, EffectsBuilder};
         b = b.transparent(true).title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true).effects(EffectsBuilder::new().effect(Effect::UnderWindowBackground).build());
     }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // the page draws its own blurred glass (glass.js), like the pill
+        b = b.transparent(true).decorations(false).shadow(false);
+    }
     b = b.center();
     if let Ok(w) = b.build() {
-        let _ = w.set_focus();
+        glass_behind(app, &w, true);
+    }
+}
+/// Sends the settings page a picture of what is behind it, then shows it. On the Mac the window
+/// material does the blur itself, so it just shows.
+fn glass_behind(app: &AppHandle, w: &WebviewWindow, show: bool) {
+    if cfg!(target_os = "macos") {
+        if show {
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+        return;
+    }
+    let (app, w) = (app.clone(), w.clone());
+    std::thread::spawn(move || {
+        if let (Ok(p), Ok(z)) = (w.outer_position(), w.outer_size()) {
+            if let Some(b) = host::glimpse(Rect { x: p.x as f64, y: p.y as f64, w: z.width as f64, h: z.height as f64 }) {
+                let _ = app.emit_to("settings", "behind", format!("data:image/jpeg;base64,{b}"));
+            }
+        }
+        if show {
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+    });
+}
+#[tauri::command]
+fn settings_hide(app: AppHandle) {
+    if let Some(w) = window(&app, "settings") {
+        let _ = w.hide();
     }
 }
 
@@ -383,6 +449,7 @@ fn settings(app: AppHandle, s: State<App>) -> Value {
         "web_key": set.web && !settings::load_key(settings::SEARCH).is_empty(),
         "has_key": set.provider && !settings::load_key(&set.vendor).is_empty(),
         "accessibility": sees, "screen": shoots, "mac": cfg!(target_os = "macos"), "status": status, "settings": set,
+        "displays": displays(&app), "chosen": chosen_display(&app, &set.display),
     })
 }
 #[tauri::command(async)]
@@ -398,13 +465,17 @@ fn set_settings(app: AppHandle, s: State<App>, settings: Settings) -> Result<(),
     }
     settings.save(&s.file)?;
     let mind = |s: &Settings| (s.provider, s.model.clone(), s.senses.clone(), s.engine.clone(), s.vendor.clone(), s.vendor_model.clone(), s.url.clone());
-    let (other, web, phone) = (mind(&settings) != mind(&old), settings.web != old.web, settings.phone != old.phone);
+    let (other, web, phone, display) = (mind(&settings) != mind(&old), settings.web != old.web, settings.phone != old.phone, settings.display.clone());
     *s.settings.lock().unwrap() = settings;
     if web {
         web_search(&s);
     }
     if phone {
         phone_door(&s);
+    }
+    if display != old.display {
+        host::choose_display(&display);
+        s.phones.tell("displays", displays_payload(&app));
     }
     if other {
         *s.mind.lock().unwrap() = Err("The model is starting".into());
@@ -867,7 +938,10 @@ fn from_phone(app: &AppHandle, id: u64, g: phone::Got) {
             let mut a = about(&s);
             a["name"] = computer_name().into();
             s.phones.tell("hello", a);
+            s.phones.tell("displays", displays_payload(app));
         }
+        Got::Display(id) => choose_display(app, &id),
+        Got::Displays => s.phones.tell("displays", displays_payload(app)),
         Got::Text(t) => {
             log(format_args!("phone: {t}"));
             if s.stopper.busy() && flow::stops(&t) {
@@ -989,7 +1063,7 @@ fn main() {
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _, e| key(app, e.state == ShortcutState::Pressed)).build())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![ready, submit, talk, stop, reply, hide, rest, card_size, pen_done, drawn, settings_window, settings, set_settings, save_key, pick, permission, test, open_page, phone_code])
+        .invoke_handler(tauri::generate_handler![ready, submit, talk, stop, reply, hide, rest, card_size, pen_done, drawn, settings_window, settings_hide, settings, set_settings, save_key, pick, permission, test, open_page, phone_code])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -1034,7 +1108,8 @@ fn main() {
                 let s = p.state::<App>();
                 phone_door(&s);
                 let to = p.clone();
-                phone::serve(s.phones.clone(), phone::PORT, move |id, g| from_phone(&to, id, g), host::glance, |_| log(format_args!("phone: waiting")));
+                let look = to.clone();
+                phone::serve(s.phones.clone(), phone::PORT, move |id, g| from_phone(&to, id, g), move || host::glance(&look.state::<App>().set().display), |_| log(format_args!("phone: waiting")));
             });
             std::thread::spawn(move || follow(d, talk_rx));
             std::thread::spawn(move || mic::run(mic, mic_rx, |n| hear(&b, n)));

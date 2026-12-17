@@ -14,7 +14,7 @@ mod blank;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use blank as native;
 
-pub use native::{ask_permission, float, glance, permissions, show};
+pub use native::{ask_permission, choose_display, float, glance, permissions, show};
 #[cfg(target_os = "linux")]
 pub use swooplet_linux::{Seen, seen};
 /// Where the person is when they give a command.
@@ -129,4 +129,36 @@ impl Host for Computer {
     fn settle(&self, go: &dyn Fn() -> bool) {
         self.native.settle(go)
     }
+}
+
+/// The displays this computer has, main one first, with labels for Settings and the phone.
+/// The id is opaque: a display id on the Mac, where it sits and how big it is on Linux.
+pub fn displays(app: &AppHandle) -> Vec<serde_json::Value> {
+    #[cfg(target_os = "macos")]
+    return native::displays();
+    #[cfg(not(target_os = "macos"))]
+    {
+        let main = app.primary_monitor().ok().flatten();
+        let mut list: Vec<(bool, i32, i32, u32, u32)> = app.available_monitors().unwrap_or_default().iter().map(|m| {
+            let (p, z) = (m.position(), m.size());
+            (main.as_ref().is_some_and(|a| a.position() == p && a.size() == z), p.x, p.y, z.width, z.height)
+        }).collect();
+        list.sort_by_key(|d| (!d.0, d.1, d.2));
+        label(list)
+    }
+}
+/// Labels for a sorted display list: (main, x, y, w, h) with geometry ids.
+#[cfg(not(target_os = "macos"))]
+fn label(list: Vec<(bool, i32, i32, u32, u32)>) -> Vec<serde_json::Value> {
+    let main_at = list.iter().find(|d| d.0).map(|d| (d.1, d.2));
+    list.iter().enumerate().map(|(i, d)| {
+        let hint = match (d.0, main_at) {
+            (true, _) => String::new(),
+            (false, Some((mx, my))) if (d.1 - mx).abs() >= (d.2 - my).abs() => if d.1 < mx { " · left".into() } else { " · right".into() },
+            (false, Some((_, my))) => if d.2 < my { " · above".into() } else { " · below".into() },
+            _ => String::new(),
+        };
+        let label = if d.0 { format!("Main display · {}×{}", d.3, d.4) } else { format!("Display {} · {}×{}{}", i + 1, d.3, d.4, hint) };
+        serde_json::json!({"id": format!("{},{},{},{}", d.1, d.2, d.3, d.4), "label": label, "w": d.3, "h": d.4, "x": d.1, "y": d.2, "main": d.0})
+    }).collect()
 }

@@ -28,6 +28,8 @@ pub struct Settings {
     pub listen: bool,
     /// a phone that has scanned the code can send commands
     pub phone: bool,
+    /// which display the phone is shown, by its place and size ("1920,0,2560,1440"); empty: the main one
+    pub display: String,
     pub key: String,
 }
 impl Default for Settings {
@@ -48,6 +50,7 @@ impl Default for Settings {
             sounds: true,
             listen: true,
             phone: false,
+            display: String::new(),
             key: if cfg!(target_os = "macos") { "Alt+Space" } else { "Ctrl+Alt+Space" }.into(),
         }
     }

@@ -8,7 +8,7 @@
 </head>
 <body>
 <main>
-  <header data-tauri-drag-region><h1>Settings</h1><p id="status" role="status"></p></header>
+  <header data-tauri-drag-region><h1>Settings</h1><p id="status" role="status"></p><button id="close" aria-label="Close settings" hidden>&times;</button></header>
 
   <section id="permissions" hidden>
     <h2>Permissions</h2>
@@ -44,6 +44,7 @@
     <h2>iPhone</h2>
     <div class="group">
       <label class="row"><span>Use from your iPhone<small>The Swooplet app on your phone can give commands and see this screen. Everything is encrypted and goes straight from one to the other</small></span><input type="checkbox" id="phone" role="switch"></label>
+      <div class="row" id="display_row" hidden><label for="display">Screen to show<small>Only this display is streamed to the phone</small></label><select id="display"></select></div>
       <div class="row" id="phone_more"><span>Connect a phone<small id="phone_hint">Whoever scans the code can control this computer</small></span><span class="pair"><button id="phone_new" hidden>New code</button><button id="phone_show">Show code</button></span></div>
       <div id="phone_code" role="img" aria-label="Code to scan with the iPhone app" hidden></div>
     </div>
@@ -63,6 +64,7 @@
     </div>
   </section>
 </main>
+<script src="glass.js"></script>
 <script src="settings.js"></script>
 </body>
 </html>

@@ -8,11 +8,16 @@
 </p>
 
 <p align="center">
-  <a href="docs/demo.mp4"><img src="docs/demo.gif" width="420" alt="Swooplet opens the calculator after a change of mind, moves its window while the person still talks, draws an arrow at the equals key, and does four steps from one sentence"></a><br>
-  <b><a href="docs/demo.mp4">Watch the whole video</a></b> (75 seconds, with sound)
+  <a href="docs/motion.mp4"><img src="docs/motion.gif" width="600" alt="Animated film: say it, and the calculator opens before the sentence is finished. Change your mind, and Chess makes way for Notes. 2.2B parameters, 1.4 GB, 0.15 seconds, zero cost"></a><br>
+  <b><a href="docs/motion.mp4">Watch the film</a></b> (31 seconds, with sound). It is an animation. The real thing is below.
 </p>
 
-Filmed in one take and at real speed on a Mac mini M1 with 8 GB. The commands are spoken by a computer voice and played straight into Swooplet.
+<p align="center">
+  <a href="docs/demo.mp4"><img src="docs/demo.gif" width="420" alt="Swooplet opens the calculator after a change of mind, moves its window while the person still talks, draws an arrow at the equals key, and does four steps from one sentence"></a><br>
+  <b><a href="docs/demo.mp4">Watch the real demo</a></b> (75 seconds, with sound)
+</p>
+
+The demo was filmed in one take and at real speed on a Mac mini M1 with 8 GB. The commands are spoken by a computer voice and played straight into Swooplet.
 
 > **Status: early test version.** The model is finished and [free to download](https://huggingface.co/kareemgameel/Swooplet-Omni-2B). The app runs on Mac and Linux for testing, Windows comes next. See [Where it runs](#where-it-runs) and [What works today](#what-works-today).
 

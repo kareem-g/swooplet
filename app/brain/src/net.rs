@@ -107,6 +107,14 @@ impl<R: BufRead> Read for Body<R> {
     }
 }
 
+/// What tells whether the model really sees the thing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hint {
+    /// How likely it found it to answer something else than a place, such as "wait" or "look": 0 to 1.
+    pub other: f64,
+    /// The logarithm of how likely its two numbers are.
+    pub numbers: f64,
+}
 impl Model {
     pub fn new(port: u16, key: &str) -> Self {
         Model { port, key: key.into(), mark: "<__media__>".into() }
@@ -164,6 +172,22 @@ impl Model {
         let v: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
         Ok(v["content"].as_str().unwrap_or("").trim().to_string())
     }
+    /// The answer, and how sure the model is of the place in it.
+    pub fn sure(&self, prompt: &str, media: &[String], n: i32, stop: &Stopper) -> Result<(String, Option<Hint>), String> {
+        let mut body: Value = serde_json::from_str(&Self::body(prompt, media, n, false)).map_err(|e| e.to_string())?;
+        body["n_probs"] = json!(5);
+        let mut t = String::new();
+        self.send("POST", "/completion", &body.to_string(), Some(stop), 120)?.read_to_string(&mut t).map_err(|e| e.to_string())?;
+        let v: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
+        let number = |t: &&Value| t["token"].as_str().map(str::trim).is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()));
+        let words = v["completion_probabilities"].as_array().cloned().unwrap_or_default();
+        let all: Vec<f64> = words.iter().filter(number).take(2).filter_map(|t| t["logprob"].as_f64()).collect();
+        let hint = words.first().filter(|_| all.len() == 2).map(|first| Hint {
+            other: first["top_logprobs"].as_array().into_iter().flatten().filter(|t| !matches!(t["token"].as_str().unwrap_or("").trim(), "click" | "double" | "right" | "show" | "drag")).filter_map(|t| t["logprob"].as_f64()).map(f64::exp).sum(),
+            numbers: all.iter().sum(),
+        });
+        Ok((v["content"].as_str().unwrap_or("").trim().to_string(), hint))
+    }
     /// Reads a new screen before anybody asks, so that the answer comes quickly later.
     pub fn read(&self, prompt: &str, stop: &Stopper) -> Result<(), String> {
         self.ask(prompt, &[], 0, stop).map(|_| ())
@@ -218,6 +242,8 @@ pub(crate) mod tests {
                     continue;
                 }
                 let a = answers.next().unwrap_or("wait");
+                // "click 100 200 ~ 0.01": the answer and how likely the model found something else than a place
+                let (a, other) = a.split_once(" ~ ").map_or((a, None), |(a, s)| (a, s.parse::<f64>().ok()));
                 if a == "SLOW" {
                     std::thread::spawn(move || std::thread::sleep(Duration::from_secs(20)).then_drop(s));
                 } else if v["stream"] == true {
@@ -228,7 +254,8 @@ pub(crate) mod tests {
                     }
                     let _ = s.write_all(b"0\r\n\r\n");
                 } else {
-                    let d = json!({"content": a}).to_string();
+                    let probs: Vec<Value> = other.map(|o| a.split(' ').map(|w| json!({"token": w, "logprob": if w.starts_with(|c: char| c.is_ascii_digit()) { -3.0 } else { (1.0 - o).ln() }, "top_logprobs": [{"token": "click", "logprob": (1.0 - o).ln()}, {"token": "wait", "logprob": o.ln()}]})).collect()).unwrap_or_default();
+                    let d = json!({"content": a, "completion_probabilities": probs}).to_string();
                     let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{d}", d.len()).as_bytes());
                 }
             }
@@ -250,6 +277,10 @@ pub(crate) mod tests {
         let stop = Stopper::default();
         assert_eq!(m.ask("hello", &["abc".into()], 60, &stop).unwrap(), "click 003");
         assert_eq!(seen.lock().unwrap()[0]["prompt"]["multimodal_data"][0], "abc");
+        let (m2, _) = pretend(vec!["click 100 200 ~ 0.25", "click 100 200"]);
+        let (a, h) = m2.sure("hello", &[], 60, &stop).unwrap();
+        assert!(a == "click 100 200" && h.is_some_and(|h| (h.other - 0.25).abs() < 1e-9 && h.numbers == -6.0), "{h:?}");
+        assert_eq!(m2.sure("hello", &[], 60, &stop).unwrap().1, None);
         let mut all = String::new();
         m.stream("write", &[], 60, &stop, |t| { all += t; true }).unwrap();
         assert_eq!(all, "milk and eggs");

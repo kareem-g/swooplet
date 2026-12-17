@@ -3,6 +3,8 @@
 mod mac;
 #[cfg(target_os = "macos")]
 use mac as native;
+#[cfg(all(debug_assertions, target_os = "macos"))]
+pub use mac::film;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]

@@ -43,6 +43,9 @@ enum Job {
     /// for tests: print what Swooplet reads from the app in front
     #[cfg(debug_assertions)]
     See,
+    /// for the demo video: film the screen into this file; None ends it
+    #[cfg(all(debug_assertions, target_os = "macos"))]
+    Film(Option<String>),
 }
 struct App {
     jobs: Sender<Job>,
@@ -506,6 +509,13 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                 brain.mind = m.ok();
             }
             Ok(Job::Clear) => brain.clear(),
+            #[cfg(all(debug_assertions, target_os = "macos"))]
+            Ok(Job::Film(Some(file))) => log(format_args!("film: {}", host::film::start(&file).map_or_else(|e| e, |_| "on".into()))),
+            #[cfg(all(debug_assertions, target_os = "macos"))]
+            Ok(Job::Film(None)) => {
+                host::film::stop();
+                log(format_args!("film: off"));
+            }
             #[cfg(debug_assertions)]
             Ok(Job::See) => {
                 use swooplet_brain::run::Host;
@@ -660,6 +670,14 @@ fn main() {
                 return;
             }
             #[cfg(debug_assertions)]
+            if let Some(f) = _args.iter().position(|a| a == "--hear").and_then(|i| _args.get(i + 1)) {
+                return mic::play(f, app.state::<App>().mic.clone());
+            }
+            #[cfg(all(debug_assertions, target_os = "macos"))]
+            if let Some(f) = _args.iter().position(|a| a == "--film").and_then(|i| _args.get(i + 1)) {
+                return drop(app.state::<App>().jobs.send(Job::Film(Some(f.clone()))));
+            }
+            #[cfg(debug_assertions)]
             for a in &_args {
                 let s = app.state::<App>();
                 match a.as_str() {
@@ -669,7 +687,10 @@ fn main() {
                         return;
                     }
                     "--clear" => return drop(s.jobs.send(Job::Clear)),
+                    #[cfg(target_os = "macos")]
+                    "--film-end" => return drop(s.jobs.send(Job::Film(None))),
                     "--show" => return if is_open(app) {} else { open(app, false) },
+                    "--talk" => return if is_open(app) { talk_now(app, true) } else { open(app, true) },
                     "--quit" => return app.exit(0),
                     _ => {}
                 }

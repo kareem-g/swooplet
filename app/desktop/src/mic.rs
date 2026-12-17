@@ -99,10 +99,30 @@ fn open(orders: &Sender<Order>) -> Result<(cpal::Stream, u32), String> {
     Ok((stream, rate))
 }
 
+/// For tests: with SWOOPLET_EAR set there is no microphone, and `--hear FILE` plays a sound file into the ears instead.
+pub fn pretend() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("SWOOPLET_EAR").is_some()
+}
+/// Sends a file (16,000 samples a second, 16 bits, without a header) as if it came from the microphone, as fast as it was spoken.
+#[cfg(debug_assertions)]
+pub fn play(file: &str, to: Sender<Order>) {
+    let Ok(all) = std::fs::read(file) else { return eprintln!("hear: {file} is not there") };
+    std::thread::spawn(move || {
+        let mut x: Vec<f32> = all.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+        x.extend(vec![0.0; 24000]);
+        let t = Instant::now();
+        for (i, part) in x.chunks(800).enumerate() {
+            std::thread::sleep((t + Duration::from_millis(50 * (i as u64 + 1))).saturating_duration_since(Instant::now()));
+            if to.send(Order::Sound(part.to_vec())).is_err() {
+                return;
+            }
+        }
+    });
+}
 /// Runs until the app ends. `tx` is the sending side of `orders`.
 pub fn run(tx: Sender<Order>, orders: Receiver<Order>, news: impl Fn(News)) {
     let mut ears = Ears::default();
-    let mut mic: Option<(cpal::Stream, Slower)> = None;
+    let mut mic: Option<(Option<cpal::Stream>, Slower)> = None;
     let mut sound: Vec<i16> = vec![];
     let mut deaf = Instant::now();
     let mut sent = None; // what the live words know
@@ -111,7 +131,7 @@ pub fn run(tx: Sender<Order>, orders: Receiver<Order>, news: impl Fn(News)) {
             Order::On if mic.is_none() => {
                 ears.reset();
                 sound.clear();
-                match open(&tx) {
+                match if pretend() { Ok((None, 16000)) } else { open(&tx).map(|(s, rate)| (Some(s), rate)) } {
                     Ok((s, rate)) => mic = Some((s, Slower::new(rate))),
                     Err(e) => news(News::Trouble(e)),
                 }

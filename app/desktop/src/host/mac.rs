@@ -395,12 +395,13 @@ fn press(keys: &str) -> Result<(), String> {
     Ok(())
 }
 /// Types any letters in any language, a few at a time.
-fn type_text(t: &str, soft: bool) -> Result<(), String> {
+/// `by`: how many letters at once. Apps without a text field, such as the calculator, only take the first letter of each piece.
+fn type_text(t: &str, soft: bool, by: usize) -> Result<(), String> {
     for (i, line) in t.split('\n').enumerate() {
         if i > 0 {
             press(if soft { "shift+enter" } else { "enter" })?;
         }
-        for part in line.chars().collect::<Vec<_>>().chunks(12) {
+        for part in line.chars().collect::<Vec<_>>().chunks(by) {
             let s: String = part.iter().collect();
             for down in [true, false] {
                 let e = CGEvent::new_keyboard_event(source()?, 0, down).map_err(|_| "The keyboard is not reachable")?;
@@ -635,6 +636,9 @@ impl Native {
         }
         let r = self.do_it(a);
         TO.set(None);
+        if matches!(a, Act::Key(..) | Act::Type(..)) {
+            self.menus.borrow_mut().clear(); // with something selected, other menu items can be used
+        }
         r
     }
     fn do_it(&self, a: &Act) -> Result<(), String> {
@@ -684,7 +688,10 @@ impl Native {
                 mouse(LeftMouseUp, bx, by, l, 1)
             }
             Act::Scroll(way, by) => self.scroll(way, *by),
-            Act::Type(t, soft) => type_text(t, *soft),
+            Act::Type(t, soft) => {
+                let field = self.target().and_then(|a| El::app(a.processIdentifier()).el("AXFocusedUIElement")).is_some_and(|e| matches!(e.text("AXRole").as_str(), "AXTextArea" | "AXTextField" | "AXComboBox"));
+                type_text(t, *soft, if field { 12 } else { 1 })
+            }
             Act::Key(k, n) => {
                 for _ in 0..*n {
                     press(k)?;
@@ -776,7 +783,7 @@ impl Native {
                 }
                 std::thread::sleep(Duration::from_millis(40));
                 press("cmd+a")?;
-                type_text(v, false)
+                type_text(v, false, 12)
             }
         }
     }
@@ -797,9 +804,11 @@ impl Native {
                 let half = if what == "full" { wide } else { (wide / 2.0).floor() };
                 let left = if what == "right" { x + wide - half } else { x };
                 w.set("AXPosition", &point_value(left, y));
-                let ok = w.set("AXSize", &size_value(half, high));
-                w.set("AXPosition", &point_value(left, y)); // some apps move when they change size
-                if ok { Ok(()) } else { Err("This window does not change its size".into()) }
+                let sized = w.can_set("AXSize") && w.set("AXSize", &size_value(half, high));
+                // a window that keeps its size, such as the calculator, goes to that side as it is
+                let left = if what == "right" { x + wide - w.rect().map_or(half, |r| r.w.min(wide)) } else { left };
+                let moved = w.set("AXPosition", &point_value(left, y)); // some apps move when they change size
+                if sized || (moved && what != "full") { Ok(()) } else { Err("This window does not change its size".into()) }
             }
         }
     }
@@ -820,6 +829,96 @@ impl Native {
                 return;
             }
             old = new;
+        }
+    }
+}
+
+// ---------- only in test builds: films the screen for the demo video, into a file on this Mac ----------
+
+#[cfg(debug_assertions)]
+pub mod film {
+    use block2::RcBlock;
+    use core_graphics::display::CGDisplay;
+    use objc2::rc::Retained;
+    use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+    use objc2::{AnyThread, define_class, msg_send};
+    use objc2_foundation::{NSArray, NSError, NSString, NSURL};
+    use objc2_screen_capture_kit::*;
+    use std::cell::RefCell;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[name = "SwoopletFilm"]
+        struct Teller;
+        unsafe impl NSObjectProtocol for Teller {}
+        unsafe impl SCRecordingOutputDelegate for Teller {
+            #[unsafe(method(recordingOutputDidStartRecording:))]
+            fn started(&self, _: &SCRecordingOutput) {
+                eprintln!("film: started");
+            }
+            #[unsafe(method(recordingOutput:didFailWithError:))]
+            fn failed(&self, _: &SCRecordingOutput, e: &NSError) {
+                eprintln!("film: failed, {}", e.localizedDescription());
+            }
+            #[unsafe(method(recordingOutputDidFinishRecording:))]
+            fn finished(&self, _: &SCRecordingOutput) {
+                eprintln!("film: saved");
+            }
+        }
+    );
+    thread_local!(static NOW: RefCell<Option<(Retained<SCStream>, Retained<SCRecordingOutput>, Retained<Teller>)>> = const { RefCell::new(None) });
+
+    /// Films the main screen and the Mac's sound, with Swooplet itself on it.
+    pub fn start(file: &str) -> Result<(), String> {
+        if NOW.with_borrow(|n| n.is_some()) {
+            return Err("already filming".into());
+        }
+        let (tx, rx) = channel::<Result<Retained<SCContentFilter>, String>>();
+        let main = CGDisplay::main();
+        let id = main.id;
+        let found = RcBlock::new(move |c: *mut SCShareableContent, _: *mut NSError| {
+            let d = unsafe { c.as_ref().and_then(|c| c.displays().iter().find(|d| d.displayID() == id)) };
+            let _ = tx.send(d.map(|d| unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &d, &NSArray::new()) }).ok_or("no screen to film".into()));
+        });
+        unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&found) };
+        let filter = rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "the screen did not answer")??;
+        let (w, h) = main.display_mode().map(|m| (m.pixel_width() as usize, m.pixel_height() as usize)).ok_or("the screen has no size")?;
+        unsafe {
+            let o = SCStreamConfiguration::new();
+            o.setWidth(w);
+            o.setHeight(h);
+            o.setShowsCursor(true);
+            o.setCapturesAudio(true);
+            o.setExcludesCurrentProcessAudio(false);
+            let stream = SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &o, None);
+            let how = SCRecordingOutputConfiguration::new();
+            how.setOutputURL(&NSURL::fileURLWithPath(&NSString::from_str(file)));
+            let teller: Retained<Teller> = msg_send![Teller::alloc(), init];
+            let out = SCRecordingOutput::initWithConfiguration_delegate(SCRecordingOutput::alloc(), &how, ProtocolObject::from_ref(&*teller));
+            stream.addRecordingOutput_error(&out).map_err(|e| e.localizedDescription().to_string())?;
+            let (tx, rx) = channel::<Option<String>>();
+            let begun = RcBlock::new(move |e: *mut NSError| {
+                let _ = tx.send(e.as_ref().map(|e| e.localizedDescription().to_string()));
+            });
+            stream.startCaptureWithCompletionHandler(Some(&begun));
+            if let Some(e) = rx.recv_timeout(Duration::from_secs(8)).map_err(|_| "filming did not begin")? {
+                return Err(e);
+            }
+            NOW.set(Some((stream, out, teller)));
+        }
+        Ok(())
+    }
+    pub fn stop() {
+        if let Some((stream, _out, _teller)) = NOW.take() {
+            let (tx, rx) = channel::<()>();
+            let ended = RcBlock::new(move |_: *mut NSError| {
+                let _ = tx.send(());
+            });
+            unsafe { stream.stopCaptureWithCompletionHandler(Some(&ended)) };
+            let _ = rx.recv_timeout(Duration::from_secs(8));
+            std::thread::sleep(Duration::from_millis(600)); // the file is closed a moment later
         }
     }
 }

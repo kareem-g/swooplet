@@ -1,5 +1,5 @@
 //! What does the thinking: Swooplet's own model on this computer, or any provider the person chose.
-use crate::net::{Model, Stopper};
+use crate::net::{Hint, Model, Stopper};
 use crate::words::*;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
@@ -173,15 +173,15 @@ impl Mind {
             Mind::Provider(p) => p.whole(&format!("On screen:\n{list}\n\nThe person said: {}", known(a)?), None, stop),
         }
     }
-    /// What to do, from a picture of the screen.
-    pub fn picture(&self, picture: String, a: &Ask, stop: &Stopper) -> Result<String, String> {
+    /// What to do, from a picture of the screen, and how sure the model is of the place (a provider does not say).
+    pub fn picture(&self, picture: String, a: &Ask, stop: &Stopper) -> Result<(String, Option<Hint>), String> {
         match self {
             Mind::Local(m) => {
                 let (end, mut media) = Self::end(m, a);
                 media.insert(0, picture);
-                m.ask(&format!("{}{end}{ANSWER}", picture_prompt(&m.mark)), &media, 60, stop)
+                m.sure(&format!("{}{end}{ANSWER}", picture_prompt(&m.mark)), &media, 60, stop)
             }
-            Mind::Provider(p) => p.whole(&format!("The person said: {}\nAnswer with the position in this picture.", known(a)?), Some(&picture), stop),
+            Mind::Provider(p) => p.whole(&format!("The person said: {}\nAnswer with the position in this picture.", known(a)?), Some(&picture), stop).map(|t| (t, None)),
         }
     }
     /// Writes a text. `piece` gets the words as they come.
@@ -199,7 +199,9 @@ impl Mind {
     pub fn tell(&self, picture: String, a: &Ask, before: Option<(&str, &str)>, stop: &Stopper, piece: impl FnMut(&str) -> bool) -> Result<(), String> {
         match self {
             Mind::Local(m) => {
-                let (what, mut media) = Self::plain(m, a);
+                // a voice and a picture together are a request to do something; a question is asked in words, when they are known
+                let a = if a.words.trim().is_empty() { *a } else { Ask { words: a.words, sound: None } };
+                let (what, mut media) = Self::plain(m, &a);
                 media.insert(0, picture);
                 let old = before.map(|(q, a)| format!("<|im_start|>user\n{}{ANSWER}{}<|im_end|>\n", safe(q), safe(a))).unwrap_or_default();
                 m.stream(&format!("{old}{}", tell_prompt(&m.mark, &what)), &media, 400, stop, piece)

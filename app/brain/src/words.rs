@@ -1,5 +1,6 @@
 //! Prompts, the list of what is on the screen, and the model's answers.
 //! The prompts and the list must stay the same as in training (train/omni_train.py, train/omni_data.py).
+use crate::net::Hint;
 use std::collections::HashMap;
 
 pub const HEAD: &str = "<|im_start|>system\nYou control the computer. Answer only with actions.<|im_end|>\n<|im_start|>user\n";
@@ -341,9 +342,9 @@ pub fn enter_sends(app: &str) -> bool {
 /// Splits a long request into its steps: "open notes, then type hi and then save it". Words that should be typed or written
 /// stay together unless "then" and a new action follow.
 pub fn steps_in(said: &str) -> Vec<String> {
-    const VERBS: [&str; 46] = [
+    const VERBS: [&str; 48] = [
         "open", "launch", "start", "click", "double", "right", "press", "hit", "tap", "type", "write", "enter", "scroll", "go", "save", "select", "copy", "paste", "cut", "undo", "redo", "close", "minimize", "maximize", "move", "drag", "put", "set", "turn", "switch", "search", "find",
-        "draw", "circle", "point", "show", "tell", "read", "make", "add", "delete", "clear", "play", "pause", "choose", "check",
+        "draw", "circle", "point", "show", "tell", "read", "make", "add", "delete", "clear", "play", "pause", "choose", "check", "work", "calculate",
     ];
     let lower = said.to_lowercase();
     if lower.len() != said.len() {
@@ -405,14 +406,36 @@ pub fn no(s: &str) -> bool {
     [" no ", " nope ", " stop ", " cancel ", " dont ", " never mind ", " nevermind "].iter().any(|n| s.starts_with(n))
 }
 
+// ---------- is it really there? ----------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sure {
+    Yes,
+    /// Show the place and ask first.
+    Maybe,
+    /// It is most likely not on the screen at all.
+    No,
+}
+/// The hints from the whole picture and from the close-up, and how far apart the two answers are (in parts of the screen).
+/// Measured with train/sure_test.py on 100 screenshots. Of 73 right clicks, 70 go through and 3 are asked about.
+/// Of 100 things that were not there, 74 end in "I can't find that", 20 are asked about and 6 are clicked. The limits come from these same pictures.
+pub fn sure_of(first: Option<Hint>, close: Option<Hint>, apart: f64) -> Sure {
+    let (Some(a), Some(b)) = (first, close) else { return Sure::Yes }; // a provider does not say how sure it is
+    match 0.5 * a.numbers - a.other.max(1e-5).log10() - b.other.max(1e-5).log10() - 15.0 * apart.min(0.2) {
+        s if s >= 1.8 => Sure::Yes,
+        s if s >= 0.3 => Sure::Maybe,
+        _ => Sure::No,
+    }
+}
+
 // ---------- reflexes: commands that need no model at all ----------
 
 /// What is written on a key, for the word people say: "seven" is 7 and "times" is \u{d7}.
 fn on_the_key(word: &str) -> &'static [&'static str] {
     const KEYS: [(&str, &[&str]); 28] = [
         ("zero", &["0"]), ("one", &["1"]), ("two", &["2"]), ("three", &["3"]), ("four", &["4"]), ("five", &["5"]), ("six", &["6"]), ("seven", &["7"]), ("eight", &["8"]), ("nine", &["9"]),
-        ("plus", &["+"]), ("add", &["+"]), ("minus", &["\u{2212}", "-", "\u{2013}"]), ("subtract", &["\u{2212}", "-", "\u{2013}"]), ("times", &["\u{d7}", "*", "x"]), ("multiply", &["\u{d7}", "*", "x"]), ("multiplied by", &["\u{d7}", "*", "x"]),
-        ("divide", &["\u{f7}", "/"]), ("divided by", &["\u{f7}", "/"]), ("equals", &["="]), ("equal", &["="]), ("equal sign", &["="]), ("percent", &["%"]), ("point", &["."]), ("dot", &["."]), ("decimal point", &["."]), ("plus sign", &["+"]), ("minus sign", &["\u{2212}", "-", "\u{2013}"]),
+        ("plus", &["+", "add"]), ("add", &["+", "plus"]), ("minus", &["\u{2212}", "-", "\u{2013}", "subtract"]), ("subtract", &["\u{2212}", "-", "\u{2013}", "minus"]), ("times", &["\u{d7}", "*", "x", "multiply"]), ("multiply", &["\u{d7}", "*", "x"]), ("multiplied by", &["\u{d7}", "*", "x", "multiply"]),
+        ("divide", &["\u{f7}", "/"]), ("divided by", &["\u{f7}", "/", "divide"]), ("equals", &["="]), ("equal", &["="]), ("equal sign", &["="]), ("percent", &["%"]), ("point", &["."]), ("dot", &["."]), ("decimal point", &["."]), ("plus sign", &["+"]), ("minus sign", &["\u{2212}", "-", "\u{2013}"]),
     ];
     KEYS.iter().find(|k| k.0 == word).map_or(&[], |k| k.1)
 }
@@ -485,6 +508,9 @@ pub fn reflex(said: &str, rows: &[Row], all_apps: &[String]) -> Option<Reflex> {
     };
     if !line.is_empty() {
         return Some(Reflex::Do(parse_line(line)));
+    }
+    if ["what do you see", "what can you see", "what is on the screen", "what's on the screen", "what is on my screen", "what's on my screen", "what am i looking at", "describe the screen", "describe my screen"].contains(&t.trim_end_matches('?').strip_suffix(" here").unwrap_or(t.trim_end_matches('?'))) {
+        return Some(Reflex::Do(Step::Tell));
     }
     if let Some(what) = ["delete ", "erase ", "clear ", "remove "].iter().find_map(|v| t.strip_prefix(v)) {
         if ["everything", "all of it", "it all", "all the text", "all text", "the whole text", "everything in here"].contains(&what) {
@@ -658,7 +684,12 @@ mod tests {
         for (n, key) in ["press the seven button", "press times", "press equals", "press minus"].iter().enumerate() {
             assert_eq!(reflex(key, &keys, &[]), Some(Reflex::Do(Step::Click(How::Click, To::Row(n + 1)))), "{key}");
         }
+        let words: Vec<Row> = ["Multiply", "Subtract", "Add", "Divide"].iter().map(|n| Row { role: "button", name: n.to_string(), ..Default::default() }).collect();
+        for (n, key) in ["press times", "press minus", "press plus", "press divided by"].iter().enumerate() {
+            assert_eq!(reflex(key, &words, &[]), Some(Reflex::Do(Step::Click(How::Click, To::Row(n + 1)))), "{key}");
+        }
         assert_eq!(named("File > New Note", &l.rows), Some(1));
+        assert!(r("What do you see?") == Some(Reflex::Do(Step::Tell)) && r("what do you see here") == Some(Reflex::Do(Step::Tell)) && r("what do you see in the first row").is_none());
         assert!(r("Delete everything.") == Some(Reflex::Empty) && r("delete everything after the title").is_none());
     }
     #[test]

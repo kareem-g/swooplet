@@ -1,7 +1,7 @@
 //! Turns what the person said into actions.
 use crate::ink::{Drawing, Ink, Shape, Target, ink};
 use crate::mind::{Ask, Mind};
-use crate::net::Stopper;
+use crate::net::{Hint, Stopper};
 use crate::sums::{is_sum, sum, wants_result};
 use crate::web::{Page, Web, about_the_world, asks_to_search, for_model};
 use crate::words::*;
@@ -231,12 +231,13 @@ impl<H: Host, T: Tell> Brain<H, T> {
     }
     /// One request. False with nothing done: the sentence is not finished yet.
     fn one(&mut self, said: &Said, deep: u32, job: u64) -> Go {
-        if let Said::Text(t) = said {
-            let parts = steps_in(t);
-            if parts.len() > 1 {
-                self.alone = false;
-                return self.each(&parts, deep, job);
+        let parts = steps_in(said.words());
+        if parts.len() > 1 {
+            if matches!(said, Said::Sound { last: false, .. }) {
+                return Ok(false); // more steps may follow
             }
+            self.alone = false;
+            return self.each(&parts, deep, job);
         }
         self.see_screen();
         self.list = make_list_for(&self.screen, said.words());
@@ -250,6 +251,15 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 return Ok(false);
             }
             let text = format!("{what} {} {result}", if result.starts_with("about") { "is" } else { "=" });
+            if !self.alone && self.screen.app.to_lowercase().contains("calculator") {
+                // "open the calculator, then work out 12 times 15": on the calculator, where it can be seen
+                let typed = what.replace('\u{d7}', "*").replace('\u{f7}', "/").replace(['\u{2212}', '\u{2013}'], "-").replace(' ', "");
+                if !self.options.practice && typed.chars().all(|c| c.is_ascii_digit() || "+-*/.".contains(c)) {
+                    for a in [Act::Key("escape".into(), 1), Act::Type(typed, false), Act::Key("enter".into(), 1)] {
+                        self.host.act(&a)?;
+                    }
+                }
+            }
             if self.alone {
                 self.tell.plan(said.words(), &[]);
                 self.tell.answer(&format!("# {result}\n{text}"), true);
@@ -489,7 +499,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
         self.tell.status(Kind::Look, "Looking");
         self.read.clear();
         let (sw, sh) = self.screen.size;
-        let steps = self.look_for(&said.ask())?;
+        let (steps, sure) = self.look_for(&said.ask())?;
         let Some(first) = steps.first().cloned() else { return Err(Stop("I can't find that on the screen".into())) };
         let (how, x, y) = match first {
             Step::Click(how, To::Point(x, y)) => (how, x * sw, y * sh),
@@ -503,16 +513,32 @@ impl<H: Host, T: Tell> Brain<H, T> {
         if !self.stopper.alive(job) {
             return Ok(false);
         }
-        let (x, y) = self.closer(&said.ask(), x, y)?;
+        let (x, y, sure) = self.closer(&said.ask(), x, y, sure)?;
         if !self.stopper.alive(job) {
             return Ok(false);
+        }
+        if sure == Sure::No {
+            return Err(Stop("I can't find that on the screen".into()));
         }
         if how == How::Show {
             self.did.push("Here".into());
             self.point(Spot::At(x, y), "");
             return Ok(true);
         }
-        if !self.sure(said.words()) {
+        // an app that is on this computer is already in the list, so what is opened by looking may be something else
+        let t = said.words().trim().to_lowercase();
+        let opens = ["open ", "launch ", "start "].iter().any(|v| t.starts_with(v));
+        if (sure == Sure::Maybe || opens) && !self.options.practice {
+            // better to show the place and ask than to click on something else
+            self.point(Spot::At(x, y), "");
+            let yes = self.tell.confirm("Is it this?");
+            self.host.draw(&self.drawn);
+            self.pointing = false;
+            if !yes {
+                self.did.push(LEFT.into());
+                return Ok(false);
+            }
+        } else if !self.sure(said.words()) {
             return Ok(false);
         }
         self.act(Act::Click(how, Spot::At(x, y)))?;
@@ -588,32 +614,37 @@ impl<H: Host, T: Tell> Brain<H, T> {
             }
         }
         self.read.clear();
-        match self.look_for(&ask)?.first() {
-            Some(Step::Click(_, To::Point(x, y))) => {
-                let (x, y) = self.closer(&ask, x * self.screen.size.0, y * self.screen.size.1)?;
-                Ok(Spot::At(x, y))
+        let (steps, sure) = self.look_for(&ask)?;
+        if let Some(Step::Click(_, To::Point(x, y))) = steps.first() {
+            let (x, y, sure) = self.closer(&ask, x * self.screen.size.0, y * self.screen.size.1, sure)?;
+            if sure != Sure::No {
+                return Ok(Spot::At(x, y));
             }
-            _ => Err(Stop(format!("I can't find the {what}"))),
         }
+        Err(Stop(format!("I can't find the {what}")))
     }
     /// The answer for a picture of the whole screen.
-    fn look_for(&self, a: &Ask) -> Result<Vec<Step>, String> {
+    fn look_for(&self, a: &Ask) -> Result<(Vec<Step>, Option<Hint>), String> {
         let ((w, h), k) = (self.screen.size, self.screen.scale.max(1.0));
         self.ask_picture(a, None, fit(w * k, h * k, LOOK, 1.0))
     }
-    /// Looks again at a close-up around a point. Gives the better point.
-    fn closer(&self, a: &Ask, x: f64, y: f64) -> Result<(f64, f64), String> {
+    /// Looks again at a close-up around a point. Gives the better point and whether the thing is really there.
+    fn closer(&self, a: &Ask, x: f64, y: f64, first: Option<Hint>) -> Result<(f64, f64, Sure), String> {
         let ((sw, sh), k) = (self.screen.size, self.screen.scale.max(1.0));
         let (cw, ch) = (sw * CLOSE_PART, sh * CLOSE_PART);
         let (left, top) = ((x - cw / 2.0).clamp(0.0, sw - cw), (y - ch / 2.0).clamp(0.0, sh - ch));
-        let a = self.ask_picture(a, Some([left, top, cw, ch]), fit(cw * k, ch * k, CLOSE, CLOSE_GROW))?;
+        let (a, close) = self.ask_picture(a, Some([left, top, cw, ch]), fit(cw * k, ch * k, CLOSE, CLOSE_GROW))?;
         Ok(match a.first() {
-            Some(Step::Click(_, To::Point(a, b))) => (left + a * cw, top + b * ch),
-            _ => (x, y),
+            Some(Step::Click(_, To::Point(a, b))) => {
+                let (nx, ny) = (left + a * cw, top + b * ch);
+                (nx, ny, sure_of(first, close, ((nx - x) / sw).hypot((ny - y) / sh)))
+            }
+            _ => (x, y, if first.is_some() { Sure::Maybe } else { Sure::Yes }),
         })
     }
-    fn ask_picture(&self, a: &Ask, part: Option<[f64; 4]>, (w, h): (u32, u32)) -> Result<Vec<Step>, String> {
-        Ok(parse(&self.mind()?.picture(self.host.shot(part, w, h)?, a, &self.stopper)?))
+    fn ask_picture(&self, a: &Ask, part: Option<[f64; 4]>, (w, h): (u32, u32)) -> Result<(Vec<Step>, Option<Hint>), String> {
+        let (t, sure) = self.mind()?.picture(self.host.shot(part, w, h)?, a, &self.stopper)?;
+        Ok((parse(&t), sure))
     }
     /// Writes a list or an email straight into the open app, as the words come.
     fn compose(&mut self, said: &Said, job: u64) -> Go {
@@ -725,7 +756,15 @@ pub fn in_words(a: &Act) -> String {
         Act::Scroll(w, _) => format!("Scrolled {w}"),
         Act::Type(t, _) if t.chars().count() > 28 => format!("Typed \u{201c}{}\u{2026}\u{201d}", t.chars().take(27).collect::<String>()),
         Act::Type(t, _) => format!("Typed \u{201c}{t}\u{201d}"),
-        Act::Key(k, 1) => format!("Pressed {k}"),
+        Act::Key(k, 1) => match k.as_str() {
+            "cmd+s" | "ctrl+s" => "Saved".into(),
+            "cmd+a" | "ctrl+a" => "Selected everything".into(),
+            "cmd+c" | "ctrl+c" => "Copied".into(),
+            "cmd+v" | "ctrl+v" => "Pasted".into(),
+            "cmd+z" | "ctrl+z" => "Undone".into(),
+            "delete" | "backspace" => "Deleted".into(),
+            _ => format!("Pressed {k}"),
+        },
         Act::Key(k, n) => format!("Pressed {k} \u{d7} {n}"),
         Act::Set(r, v) => format!("{}: {v}", r.name),
         Act::Window(w) => match w.as_str() {
@@ -914,6 +953,32 @@ mod tests {
         assert!(matches!(p.did.borrow()[0], Act::Click(How::Click, Spot::At(x, y)) if (x - 849.85).abs() < 0.01 && (y - 679.88).abs() < 0.01), "{:?}", p.did.borrow());
         let (_, p, _) = go("click on more at the bottom", vec!["click 005", "click 100 900", "click 500 500"], false);
         assert_eq!(p.shots.borrow().len(), 2, "two links are called More");
+    }
+    #[test]
+    fn spoken_steps() {
+        let said = |last| Said::Sound { wav: "UklG".into(), words: "Open notes, then select everything, then save it.".into(), last };
+        for last in [true, false] {
+            let (m, seen) = pretend(vec![]);
+            let p = std::rc::Rc::new(Pretend::default());
+            let o = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m))).run(&said(last));
+            assert_eq!((o, p.did.borrow().len(), seen.lock().unwrap().len()), if last { (Outcome::Done, 3, 0) } else { (Outcome::Wait, 0, 0) });
+        }
+    }
+    #[test]
+    fn asks_before_opening_something_it_only_sees() {
+        let (o, p, _) = go("open Photoshop", vec!["look", "click 500 500 ~ 0.0001", "click 500 500 ~ 0.0001"], false);
+        assert_eq!((o, p.did.borrow().len(), p.asked.borrow().clone()), (Outcome::Done, 0, vec!["Is it this?".to_string()]));
+    }
+    #[test]
+    fn says_when_it_is_not_there() {
+        let (o, p, _) = go("click the purple elephant", vec!["look", "click 899 899 ~ 0.4", "click 100 100 ~ 0.3"], true);
+        assert_eq!((o, p.did.borrow().len(), p.asked.borrow().len()), (Outcome::Failed, 0, 0), "{}", p.told.borrow());
+        for yes in [true, false] {
+            let (o, p, _) = go("click the blue bird", vec!["look", "click 500 500 ~ 0.006", "click 520 520 ~ 0.006"], yes);
+            assert_eq!((o, p.did.borrow().len(), p.asked.borrow().clone(), p.marks.borrow().len()), (Outcome::Done, yes as usize, vec!["Is it this?".to_string()], 0), "{yes}");
+        }
+        let (o, p, _) = go("click the blue bird", vec!["look", "click 500 500 ~ 0.0001", "click 500 500 ~ 0.0002"], false);
+        assert_eq!((o, p.did.borrow().len(), p.asked.borrow().len()), (Outcome::Done, 1, 0));
     }
     #[test]
     fn draws() {

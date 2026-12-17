@@ -5,7 +5,7 @@ on:
       film: { type: boolean, default: false, description: Also make a film }
       only: { type: choice, options: ["", everyday, long, web, together], default: "" }
       release: { type: string, default: "", description: "The app's release, or nothing for the newest one" }
-concurrency: { group: tour, cancel-in-progress: true }
+concurrency: { group: "tour ${{ inputs.only }} ${{ inputs.film }}", cancel-in-progress: false }
 permissions: { contents: read }
 jobs:
   linux:

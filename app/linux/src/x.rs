@@ -12,7 +12,7 @@ use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xinput::{self, ChangeMode, ConnectionExt as _, HierarchyChange, HierarchyChangeData, HierarchyChangeDataAddMaster, HierarchyChangeDataRemoveMaster};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::Event;
-use x11rb::protocol::xproto::{self, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask, CreateWindowAux, ImageFormat, InputFocus, ModMask, NotifyDetail, NotifyMode, PropMode, Window, WindowClass};
+use x11rb::protocol::xproto::{self, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask, CreateWindowAux, ImageFormat, InputFocus, KeyButMask, MapState, ModMask, NotifyDetail, NotifyMode, PropMode, Window, WindowClass};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
@@ -270,6 +270,36 @@ impl X {
         }
         if self.front().is_none() {
             self.bring_back(p);
+        }
+    }
+    /// Everything that lies directly on the screen, shown or not.
+    pub fn children(&self) -> Vec<Window> {
+        self.c.query_tree(self.root).ok().and_then(|r| r.reply().ok()).map(|r| r.children).unwrap_or_default()
+    }
+    /// Is there a new window that is not shown yet? Programs make it a moment before.
+    pub fn about_to_open(&self, old: &[Window]) -> bool {
+        self.children().into_iter().filter(|w| !old.contains(w)).any(|w| {
+            let hidden = self.c.get_window_attributes(w).ok().and_then(|r| r.reply().ok()).is_some_and(|a| a.map_state == MapState::UNMAPPED && !a.override_redirect && a.class == WindowClass::INPUT_OUTPUT);
+            hidden && self.c.get_geometry(w).ok().and_then(|r| r.reply().ok()).is_some_and(|g| g.width > 9 && g.height > 9)
+        })
+    }
+    /// Says once more that the keyboard belongs where the person types. A window manager that wants to give it to a new window
+    /// asks with a slightly older time and is ignored then, so that not even one letter goes there.
+    pub fn hold(&self, p: Window) {
+        // whatever the person does after this moment is newer and wins; a click that began before still has its button down
+        let Some(t) = self.time() else { return };
+        let buttons = u16::from(KeyButMask::BUTTON1) | u16::from(KeyButMask::BUTTON2) | u16::from(KeyButMask::BUTTON3);
+        if self.c.query_pointer(self.root).ok().and_then(|r| r.reply().ok()).is_none_or(|r| u16::from(r.mask) & buttons != 0) || self.typing_in() != Some(p) {
+            return;
+        }
+        if let Some(f) = self.c.get_input_focus().ok().and_then(|r| r.reply().ok()) {
+            let _ = self.c.set_input_focus(f.revert_to, f.focus, t).map(|r| r.check());
+        }
+    }
+    /// Puts this window above the others, if the person is in it.
+    pub fn keep_above(&self, p: Window) {
+        if self.front() == Some(p) && self.typing_in() == Some(p) {
+            let _ = self.tell(p, self.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
         }
     }
     /// Like `activate`, but gives way as soon as the person goes to another window.

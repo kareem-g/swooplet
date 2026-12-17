@@ -453,17 +453,25 @@ impl Linux {
             here(w);
             return Ok(());
         }
-        let before = x.windows();
+        let (before, old) = (x.windows(), x.children());
+        let mut soon: Option<Instant> = None; // since when its window is there, but not shown
         app.start_behind()?;
         let until = Instant::now() + Duration::from_secs(20);
         while Instant::now() < until {
             // every moment counts here: the person may be typing
-            std::thread::sleep(Duration::from_millis(8));
+            std::thread::sleep(Duration::from_millis(if soon.is_some() { 2 } else { 8 }));
             let Some(w) = x.windows().into_iter().rev().find(|w| !before.contains(w)) else {
                 self.give_front_back(false); // notices where the person goes in the meantime
+                let person = self.beside.borrow().person;
+                if let Some(p) = person.filter(|_| x.about_to_open(&old) && soon.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(2)) {
+                    x.hold(p);
+                }
                 continue;
             };
             here(w);
+            if let Some(p) = self.beside.borrow().person {
+                x.keep_above(p);
+            }
             self.beside.borrow_mut().opened = Some(w);
             let calm = Instant::now() + Duration::from_millis(700);
             while Instant::now() < calm {

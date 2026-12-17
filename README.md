@@ -22,7 +22,8 @@ Filmed in one take and at real speed on a Mac mini M1 with 8 GB. The commands ar
 |---|---|---|---|
 | **The app** | in testing | in testing | not yet: it can't see or control anything there |
 | **The model by itself** | yes | yes | yes |
-| How to get the app | [build it](#try-it-on-a-mac) | [install the package](#install-on-linux) | |
+| Download | [**Swooplet-Mac.dmg**](https://github.com/kareem-g/swooplet/releases/latest/download/Swooplet-Mac.dmg) (1.4 GB) | [**two .deb files**](https://github.com/kareem-g/swooplet/releases/latest) (1.5 GB) | [the model](https://huggingface.co/kareemgameel/Swooplet-Omni-2B#how-to-use-it) |
+| How to install | [on a Mac](#install-on-a-mac) | [on Linux](#install-on-linux) | |
 | Tested on | M1 with 8 GB | Ubuntu 22.04, X11 | Windows Server 2025 (the model) |
 | Open the popup | Option+Space | Ctrl+Alt+Space | |
 
@@ -70,12 +71,28 @@ You don't have to press anything while you talk. Open the popup, speak, and stop
 - **It can work in the background** (switch it on in the settings). You keep your mouse, your keyboard and the window you are in, and Swooplet works beside you in another one.
 - **Sounds** tell you when it listens, is done, needs an answer or is sorry.
 
+## Install on a Mac
+
+For Macs with an Apple chip (M1 or newer). The app, the engine and the model are all in one file.
+
+1. Download [Swooplet-Mac.dmg](https://github.com/kareem-g/swooplet/releases/latest/download/Swooplet-Mac.dmg), open it, and drag Swooplet into Applications.
+2. Open Swooplet. macOS stops it the first time, because the app is not registered with Apple. If you trust it, go to **System Settings, Privacy & Security** and choose **Open Anyway**.
+3. Press **Allow** next to **Accessibility** (to click and type) and **Screen Recording** (to look at the screen).
+
+After an update, macOS asks for these again. Remove the old Swooplet from both lists first.
+
+| Needs | |
+|---|---|
+| Mac | M1 or newer, macOS 13.3 or newer. Tested on an M1 with 8 GB |
+| Memory | about 2 GB free |
+| Disk | about 1.5 GB |
+
 ## Install on Linux
 
-For Debian, Ubuntu, Mint and similar systems, 64-bit. You need both files from the [releases](../../releases):
+For Debian, Ubuntu, Mint and similar systems, 64-bit. You need both files from the [newest release](https://github.com/kareem-g/swooplet/releases/latest):
 
-1. the app: `Swooplet_…_amd64.deb` from the newest **Linux test**
-2. the model: `swooplet-model_…_all.deb` from **Model for Linux** (1.4 GB)
+1. the app: `Swooplet_…_amd64.deb`
+2. the model: `swooplet-model_…_all.deb` (1.4 GB)
 
 ```bash
 sudo apt install ./Swooplet_*_amd64.deb ./swooplet-model_*_all.deb
@@ -89,16 +106,6 @@ Then start **Swooplet** from your apps. Starting it a second time also opens the
 | Disk | about 1.5 GB |
 | Graphics chip | not needed, but much faster with one (Vulkan) |
 | Desktop | tested on X11. Wayland is built in but not tested yet, and asks for permission once |
-
-## Try it on a Mac
-
-There is no ready-made download for the Mac yet, so you have to build it (see [Folders](#folders)):
-
-```bash
-cd app && ./desktop/mac_app.sh
-```
-
-Then allow **Accessibility** (to click and type) and **Screen Recording** (to look at the screen) in System Settings, Privacy & Security. Without your own signing certificate, macOS asks for both again after every build. Choose the engine and the two model files in Swooplet's settings. Tested on an M1 with 8 GB.
 
 ## Choose your model
 
@@ -176,7 +183,8 @@ The app itself:
 Everything in the app is Rust. To build it:
 
 ```bash
-cd app/desktop && npx @tauri-apps/cli@2 build
+cd app/desktop && npx @tauri-apps/cli@2 build   # Linux
+cd app && ./desktop/mac_app.sh                   # Mac
 ```
 
 This needs the engine ([llama.cpp](https://github.com/ggml-org/llama.cpp)) in `app/desktop/engine` and the speech files in `app/desktop/voice`. The steps in [`.github/workflows/app.yml`](.github/workflows/app.yml) show how to get both.

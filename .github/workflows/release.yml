@@ -1,0 +1,35 @@
+# Puts the tested Mac and Linux files on one page, so that people find everything under "latest".
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      version: { type: string, required: true, description: "such as v0.1.0" }
+      mac: { type: string, required: true, description: "a Mac test, such as mac-2" }
+      linux: { type: string, required: true, description: "a Linux test, such as test-31" }
+permissions: { contents: write }
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env: { GH_TOKEN: "${{ github.token }}", VERSION: "${{ inputs.version }}", MAC: "${{ inputs.mac }}", LINUX: "${{ inputs.linux }}" }
+    steps:
+      - run: |
+          mkdir files
+          gh release download "$MAC" --repo "$GITHUB_REPOSITORY" --pattern "*.dmg" --dir files
+          gh release download "$LINUX" --repo "$GITHUB_REPOSITORY" --pattern "Swooplet_*.deb" --dir files
+          gh release download model-1 --repo "$GITHUB_REPOSITORY" --pattern "swooplet-model_*.deb" --dir files
+          cd files; ls -la
+          cat > ../notes.md <<'N'
+          Early test version. Everything runs on your own computer, the model is included.
+
+          | | Download | |
+          |---|---|---|
+          | **Mac** (M1 or newer) | `Swooplet-Mac.dmg` | drag Swooplet into Applications. macOS stops it the first time, because the app is not registered with Apple: System Settings, Privacy & Security, **Open Anyway**. Then allow Accessibility and Screen Recording |
+          | **Linux** (Debian, Ubuntu, Mint, 64-bit) | `Swooplet_…_amd64.deb` and `swooplet-model_…_all.deb` | `sudo apt install ./Swooplet_*_amd64.deb ./swooplet-model_*_all.deb` |
+          | **Windows** | not yet | [the model by itself works](https://huggingface.co/kareemgameel/Swooplet-Omni-2B#how-to-use-it) |
+
+          Open it with **Option+Space** on a Mac or **Ctrl+Alt+Space** on Linux, then say or type what to do.
+
+          N
+          { echo '```'; sha256sum *; echo '```'; } >> ../notes.md
+          gh release create "$VERSION" * --repo "$GITHUB_REPOSITORY" --latest --title "Swooplet ${VERSION#v}" --notes-file ../notes.md

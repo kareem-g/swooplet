@@ -1,5 +1,6 @@
 //! Sees and controls a Linux desktop. X11 needs no permission; on Wayland the desktop asks the person once.
 pub mod apps;
+pub mod cast;
 pub mod ax;
 pub mod keys;
 pub mod picture;
@@ -44,13 +45,21 @@ pub fn glimpse(r: Rect) -> Option<String> {
 /// A live picture of the whole screen for the phone (JPEG), the same as the Mac sends: at most 1440 wide.
 /// X11 reads it straight; on Wayland the desktop's own screenshot door is used, so the person is asked as usual.
 pub fn glance(want: &str) -> Result<Vec<u8>, String> {
+    // On GNOME the live PipeWire stream answers; a screenshot is only the fallback.
+    if wayland() && cast::available() {
+        if let Some(jpeg) = cast::glance(want) {
+            return Ok(jpeg);
+        }
+    }
     let p = if wayland() {
         portal::picture()?
     } else {
         let x = X::new()?;
         x.picture(&x.area())?
     };
-    let p = match parse_display(want) {
+    // No choice made means the main display, never every display at once.
+    let want = if want.is_empty() { cast::main_display().unwrap_or_default() } else { want.to_string() };
+    let p = match parse_display(&want) {
         Some([x, y, w, h]) => p.cut(x.max(0) as usize, y.max(0) as usize, w as usize, h as usize),
         None => p,
     };
@@ -63,7 +72,9 @@ pub fn parse_display(id: &str) -> Option<[i64; 4]> {
     let v: Vec<i64> = id.split(',').filter_map(|n| n.trim().parse().ok()).collect();
     (v.len() == 4 && v[2] > 0 && v[3] > 0).then(|| [v[0], v[1], v[2], v[3]])
 }
-pub fn choose_display(_: &str) {}
+pub fn choose_display(want: &str) {
+    cast::choose(want);
+}
 /// Gets Swooplet's own popup out of the way before something is typed or clicked (true), and shows it again (false).
 pub type Aside = Box<dyn Fn(bool)>;
 struct Menus {

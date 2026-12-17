@@ -21,6 +21,8 @@ pub struct Settings {
     pub practice: bool,
     /// work beside the person: their mouse, keyboard and window in front are left alone
     pub background: bool,
+    /// answer questions from the web; only the words of the question leave the computer
+    pub web: bool,
     pub sounds: bool,
     /// listen as soon as the popup opens
     pub listen: bool,
@@ -40,6 +42,7 @@ impl Default for Settings {
             careful: true,
             practice: false,
             background: false,
+            web: false,
             sounds: true,
             listen: true,
             key: if cfg!(target_os = "macos") { "Alt+Space" } else { "Ctrl+Alt+Space" }.into(),
@@ -75,8 +78,10 @@ impl Settings {
     }
 }
 
+/// The name that the key for web search is kept under.
+pub const SEARCH: &str = "brave-search";
 fn entry(vendor: &str) -> Result<keyring::Entry, String> {
-    if !VENDORS.iter().any(|v| v.id == vendor) {
+    if vendor != SEARCH && !VENDORS.iter().any(|v| v.id == vendor) {
         return Err("Unknown provider".into());
     }
     keyring::Entry::new("Swooplet", vendor).map_err(|e| format!("The keychain is not reachable: {e}"))

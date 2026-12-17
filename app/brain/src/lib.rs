@@ -8,4 +8,5 @@ pub mod mind;
 pub mod net;
 pub mod run;
 pub mod sums;
+pub mod web;
 pub mod words;

@@ -22,6 +22,7 @@
 | Find something by looking | `click the green circle` |
 | Work something out | `509 * 100` · `what is 12.5 percent of 840` (exact, no model needed) |
 | Ask about the screen | `what is this window about?` |
+| Look something up (web search on) | `look up the Eiffel Tower` · `who wrote Hamlet?` |
 | Be shown something | `where is the save button` |
 | Draw on the screen | `draw a red arrow at the save button` · `write Look here on the screen` |
 | Do many things in a row | `open the calculator, then press 7, then press times, then press 8, then press equals` |
@@ -65,7 +66,17 @@ OpenAI · Anthropic · Google Gemini · OpenRouter · Ollama · LM Studio · vLL
 
 Keys are kept in the safe place of your system (keychain), never in a file.
 
-**What leaves your computer:** with Swooplet's own model, nothing. With another provider, your words, the names of things on the screen and, when needed, a picture of the screen are sent to that provider. The sound of your voice never is.
+**What leaves your computer:** with Swooplet's own model, nothing, unless you switch on [web search](#web-search). With another provider, your words, the names of things on the screen and, when needed, a picture of the screen are sent to that provider. The sound of your voice never is.
+
+## Web search
+
+Off until you switch it on in the settings. Then Swooplet answers questions about the world from the web, and shows the pages it used. Click one to open it.
+
+- **Without a key** it searches Wikipedia (in English).
+- **With your own [Brave Search](https://brave.com/search/api/) key** it searches the whole web. Not tested with a real key yet.
+- Only the words of your question are sent: no picture, no sound, nothing from your screen.
+- Questions about your screen are never searched. Without internet, the model answers as well as it can by itself.
+- What a page says is only used for the answer. It can never make Swooplet click or type.
 
 ## Work in the background
 
@@ -79,14 +90,14 @@ Good to know: it shares your clipboard, and it never clicks where your own windo
 
 ## What works today
 
-Scores of the final model after a quarter of its training (16 December 2026), on tests it never saw in training:
+Scores of the final model after 72% of its training (17 December 2026), on tests it never saw in training:
 
 | Test | Score | Goal |
 |---|---|---|
-| Typed commands | 73 of 77 (95%) | 95% |
-| Spoken commands | 67 of 74 (91%) | 95% |
-| Finding easy things by looking (ScreenSpot v2, desktop) | 45 of 56 (80%) | better |
-| Finding hard things by looking (GroundCUA) | 22 of 34 (65%) | better |
+| Typed commands | 74 of 77 (96%) | 95% |
+| Spoken commands | 68 of 74 (92%) | 95% |
+| Finding easy things by looking (ScreenSpot v2, desktop) | 46 of 56 (82%) | better |
+| Finding hard things by looking (GroundCUA) | 25 of 34 (74%) | better |
 
 These are small tests, so a few points up or down mean little. Most clicks don't need looking at all: Swooplet reads the buttons and fields from the app itself and picks from that list, which is faster and surer.
 
@@ -110,7 +121,7 @@ These are small tests, so a few points up or down mean little. Most clicks don't
 
 | Folder | What is in it |
 |---|---|
-| `app/brain` | what to do with words and answers, model and providers, live speech (Rust, no system parts) |
+| `app/brain` | what to do with words and answers, model and providers, web search, live speech (Rust, no system parts) |
 | `app/desktop` | the popup, settings, sounds, microphone, Mac control (Tauri) |
 | `app/linux` | reading and controlling Linux desktops, and the tests on a real desktop |
 | `train` | data, training and scoring on Kaggle |

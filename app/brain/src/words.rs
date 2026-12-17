@@ -29,6 +29,11 @@ pub fn tell_prompt(mark: &str, what: &str) -> String {
     format!("<|im_start|>user\n{mark}\n{what}{ANSWER}")
 }
 
+/// A question that is answered from search results.
+pub fn found_prompt(found: &str, what: &str) -> String {
+    format!("<|im_start|>user\nSearch results:\n\n{found}\n\nAnswer this question from the search results, in one or two short sentences. Say so if they do not tell.\n{what}{ANSWER}")
+}
+
 /// The picture size used in training: sides are multiples of 32 and at most `most` blocks.
 pub fn fit(w: f64, h: f64, most: u32, grow: f64) -> (u32, u32) {
     let s = grow.min((most as f64 * 1024.0 / (w * h)).sqrt());

@@ -3,6 +3,7 @@ use crate::ink::{Drawing, Ink, Shape, Target, ink};
 use crate::mind::{Ask, Mind};
 use crate::net::Stopper;
 use crate::sums::{is_sum, sum, wants_result};
+use crate::web::{Page, Web, about_the_world, asks_to_search, for_model};
 use crate::words::*;
 use std::time::{Duration, Instant};
 
@@ -95,6 +96,8 @@ pub trait Tell {
     fn step(&self, _at: usize, _how: Progress, _text: &str) {}
     /// The picture of the screen (JPEG in base64) that the answer is about.
     fn seen(&self, _picture: &str) {}
+    /// The pages that the answer comes from.
+    fn sources(&self, _: &[Page]) {}
     fn done(&self, did: &[String], seconds: f64);
 }
 #[derive(Clone, Debug)]
@@ -144,6 +147,8 @@ pub struct Brain<H: Host, T: Tell> {
     pub tell: T,
     pub mind: Option<Mind>,
     pub options: Options,
+    /// only there when the person switched web search on
+    pub web: Option<Web>,
     pub stopper: Stopper,
     screen: Screen,
     list: List,
@@ -173,7 +178,7 @@ type Go = Result<bool, Stop>;
 
 impl<H: Host, T: Tell> Brain<H, T> {
     pub fn new(host: H, tell: T, mind: Option<Mind>) -> Self {
-        Brain { host, tell, mind, options: Options::default(), stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), did: vec![], drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None }
+        Brain { host, tell, mind, options: Options::default(), web: None, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), did: vec![], drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None }
     }
     fn see_screen(&mut self) {
         if let Some(s) = self.host.screen() {
@@ -252,6 +257,16 @@ impl<H: Host, T: Tell> Brain<H, T> {
             self.before = Some((said.words().into(), text.clone(), Instant::now()));
             self.did.push(text);
             return Ok(true);
+        }
+        if let Some(what) = self.web.as_ref().and_then(|_| asks_to_search(said.words())) {
+            // "look up the Eiffel" may still become "look up the Eiffel Tower"
+            if matches!(said, Said::Sound { last: false, .. }) || (deep == 0 && !self.stopper.acting(job)) {
+                return Ok(false);
+            }
+            return match self.search(said, &what, job)? {
+                true => Ok(true),
+                false => Err(Stop(format!("I found nothing about \u{201c}{what}\u{201d}"))),
+            };
         }
         let steps = match reflex(said.words(), &self.list.rows, &self.screen.all_apps) {
             Some(Reflex::Open(app)) => {
@@ -455,7 +470,12 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 return self.one(&Said::Text(words.clone()), deep + 1, job);
             }
             Step::Write => return self.compose(said, job),
-            Step::Tell => return self.explain(said, job),
+            Step::Tell => {
+                // without internet, the model answers as well as it can by itself
+                let world = self.web.is_some() && about_the_world(said.words());
+                let found = world && matches!(self.search(said, said.words().trim(), job), Ok(true));
+                return if found || !self.stopper.alive(job) { Ok(true) } else { self.explain(said, job) };
+            }
             Step::Wait => return Ok(false),
             Step::Unknown(_) => {
                 self.did.push("I didn't get all of that".into());
@@ -625,6 +645,38 @@ impl<H: Host, T: Tell> Brain<H, T> {
         Ok(true)
     }
     /// Answers a question about what is on the screen.
+    /// Answers from the web. False: nothing was found.
+    fn search(&mut self, said: &Said, what: &str, job: u64) -> Go {
+        let Some(web) = self.web.clone() else { return Ok(false) };
+        self.tell.status(Kind::Look, &format!("Searching {}", web.name()));
+        if self.alone {
+            self.tell.plan(said.words(), &[format!("Search {} for \u{201c}{what}\u{201d}", web.name())]);
+            self.tell.step(0, Progress::Now, "");
+        }
+        let pages = web.search(what, &self.stopper).inspect_err(|e| if self.alone { self.tell.step(0, Progress::Wrong, e) })?;
+        if self.alone {
+            let n = pages.len();
+            let how = if n == 0 { Progress::Wrong } else { Progress::Done };
+            self.tell.step(0, how, &format!("Searched {} for \u{201c}{what}\u{201d}: {}", web.name(), match n { 0 => "nothing found".into(), 1 => "1 page".into(), n => format!("{n} pages") }));
+        }
+        if pages.is_empty() {
+            return Ok(false);
+        }
+        self.tell.status(Kind::Think, "Reading what I found");
+        // the model on this computer has to read its list again after this
+        self.read.clear();
+        let mut all = String::new();
+        self.mind()?.from_web(&for_model(&pages), what, &self.stopper, |t| {
+            all += t;
+            self.tell.answer(all.trim(), false);
+            self.stopper.alive(job)
+        })?;
+        self.tell.answer(all.trim(), true);
+        self.tell.sources(&pages);
+        self.before = Some((said.words().into(), all.trim().into(), Instant::now()));
+        self.did.push("Answered".into());
+        Ok(true)
+    }
     fn explain(&mut self, said: &Said, job: u64) -> Go {
         self.tell.status(Kind::Look, "Reading the screen");
         self.read.clear();
@@ -903,6 +955,45 @@ mod tests {
         assert_eq!(t, "milk\neggs ");
         let (_, p, _) = go("what is this", vec!["tell", "A chat app."], false);
         assert_eq!(*p.told.borrow(), "A chat app.");
+    }
+    #[test]
+    fn searches_the_web_only_when_allowed() {
+        use crate::web::tests::{ANSWER, pretend as web};
+        let ask = |said: &str, answers: Vec<&'static str>, w: Option<Web>| {
+            let (m, seen) = pretend(answers);
+            let p = std::rc::Rc::new(Pretend::default());
+            let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+            b.web = w;
+            let o = b.run(&Said::Text(said.into()));
+            (o, p, seen.lock().unwrap().clone())
+        };
+        let (w, asked) = web("200 OK", ANSWER, "");
+        let (o, p, seen) = ask("look up the Eiffel Tower", vec!["It is 330 metres tall."], Some(w));
+        assert_eq!((o, p.told.borrow().as_str(), p.shots.borrow().len(), seen.len()), (Outcome::Done, "It is 330 metres tall.", 0, 1));
+        assert!(seen[0]["prompt"].as_str().unwrap().contains("330 metres"));
+        let a = asked.recv().unwrap();
+        assert!(a.contains("Eiffel") && !a.contains("Slack") && !a.contains("Dark"), "nothing of the screen leaves: {a}");
+        // a question about the world is searched, one about the screen is not
+        let (w, asked) = web("200 OK", ANSWER, "");
+        let (_, p, _) = ask("how tall is the Eiffel Tower?", vec!["tell", "330 metres."], Some(w));
+        assert!(asked.recv().is_ok() && p.shots.borrow().is_empty());
+        let (w, asked) = web("200 OK", ANSWER, "");
+        let (_, p, _) = ask("what is this", vec!["tell", "A chat app."], Some(w));
+        assert!(asked.try_recv().is_err() && p.shots.borrow().len() == 1);
+        // without internet it answers by itself, unless a search was asked for
+        let (_, p, _) = ask("how tall is the Eiffel Tower?", vec!["tell", "About 330 metres."], Some(web("500 No", "", "").0));
+        assert_eq!((p.told.borrow().as_str(), p.shots.borrow().len()), ("About 330 metres.", 1));
+        let (o, p, _) = ask("look up the Eiffel Tower", vec![], Some(web("429 No", "", "").0));
+        assert_eq!(o, Outcome::Failed);
+        assert!(p.told.borrow().contains("Try again in a minute"));
+        let (o, p, _) = ask("look up xyzzy", vec![], Some(web("200 OK", "{}", "").0));
+        assert_eq!((o, p.told.borrow().as_str()), (Outcome::Failed, "I found nothing about \u{201c}xyzzy\u{201d}"));
+        // switched off: everything stays as it was
+        let (_, p, _) = ask("how tall is the Eiffel Tower?", vec!["tell", "330 metres."], None);
+        assert_eq!(p.shots.borrow().len(), 1);
+    }
+    #[test]
+    fn points_at_a_thing() {
         let (_, p, _) = go("where is save", vec![], false);
         assert_eq!(p.marks.borrow()[0].label, "Save");
     }

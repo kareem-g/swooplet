@@ -207,9 +207,19 @@ def beside(title, text, check, before=lambda: None, most=420):
     once = []
     ask(title, text, lambda r: once[0] if once else once.append(right(r)) or once[0], kind="beside", most=most)
     r = R[-1]; print("      the person's letters:", r.get("mine"), "mouse:", r.get("mouse"), "in front:", r.get("front"), "letters typed while another window was in front:", r.get("not_in_front"), "the task itself:", r.get("work"), flush=True)
-def together():
+def again(**k):
+    """Starts Swooplet with other settings."""
     global swooplet
-    swooplet.terminate(); time.sleep(3); settings(background=True); swooplet = start("swooplet", log=log); n = len(said()); until(lambda: any(l.startswith("model: ready") for l in said()[n:]), 240, 1)
+    n = len(said()); swooplet.terminate(); time.sleep(3); settings(**k); swooplet = start("swooplet", log=log); until(lambda: any(l.startswith("model: ready") for l in said()[n:]), 240, 1)
+def online():
+    """Needs internet. Wikipedia gets two questions, not more."""
+    again(web=True); notes("my own notes"); answer = lambda r, w: any(l.startswith("answer:") and re.search(w, l) for l in r["said"])
+    ask("Look something up", "look up the height of the Eiffel Tower", lambda r: answer(r, "330|1,083") and any("Searched Wikipedia" in l for l in r["said"]), kind="web", hold=4)
+    time.sleep(5)
+    ask("A question about the world", "who wrote The Old Man and the Sea?", lambda r: answer(r, "Hemingway") and any("Searched Wikipedia" in l for l in r["said"]), kind="web", hold=4)
+    ask("A question about the screen", "what does this text say?", lambda r: answer(r, "notes") and not any("Wikipedia" in l for l in r["said"]), kind="web", hold=4)
+def together():
+    again(background=True)
     beside("While you keep working", "make me a grocery list with milk, eggs and bread", lambda r: all(w in doc().lower() for w in ("milk", "egg", "bread")), lambda: (notes(""), run("xdotool", "search", "--class", "mousepad", "windowmove", "20", "40")))
     beside("While you keep working", "open the calculator, then press 7, then press times, then press 8, then press equals", lambda r: "56" in calc(), nothing)
     beside("While you keep working", "go to the end of the document, then press enter, then type Buy batteries, then save the file", lambda r: saved().split() == "First line Buy batteries".split(), lambda: notes("First line"))
@@ -222,11 +232,12 @@ if film:
     film_p = sp.Popen(["ffmpeg", "-loglevel", "error", "-y", "-thread_queue_size", "512", "-f", "x11grab", "-framerate", "12", "-video_size", "1280x800", "-i", os.environ["DISPLAY"], "-thread_queue_size", "512", "-f", "pulse", "-i", "speaker.monitor", "-c:v", "libx264", "-preset", "ultrafast", "-qp", "20", "-c:a", "aac", raw], stdin=sp.PIPE); time.sleep(1.5)
 if only in ("", "everyday"): everyday()
 if only in ("", "long"): long()
+if only in ("", "web"): online()
 if only in ("", "together"): together()
 use = run("ps", "-eo", "rss=,comm="); print("memory in MB:", {l.split()[1]: int(l.split()[0]) // 1024 for l in use.splitlines() if re.search("swooplet|llama|WebKit", l)})
-for k in ("one", "long", "beside"):
+for k in ("one", "long", "web", "beside"):
     a = [r for r in R if r["kind"] == k]
-    if a: print(f"{dict(one='everyday', long='long tasks', beside='beside the person')[k]}: {sum(r['ok'] for r in a)} of {len(a)} right, middle time {sorted(r['took'] for r in a)[len(a) // 2]} s")
+    if a: print(f"{dict(one='everyday', long='long tasks', web='web search', beside='beside the person')[k]}: {sum(r['ok'] for r in a)} of {len(a)} right, middle time {sorted(r['took'] for r in a)[len(a) // 2]} s")
 if film: film_p.communicate(b"q", timeout=60)
 swooplet.terminate(); time.sleep(3); nothing(); print("left over:", run("pgrep", "-l", "llama-server") or "nothing")
 
@@ -244,14 +255,14 @@ if film:
         sp.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=0x15171c:s=1280x896:r=24", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-vf", f"drawtext=fontfile={font % ''}:textfile={tmp}/c{i}.txt:expansion=none:x=90:y=(h-text_h)/2:fontsize=30:line_spacing=16:fontcolor=white,format=yuv420p", "-t", str(secs), "-c:v", "libx264", "-crf", "23", "-c:a", "aac", f], check=True); parts.append(f)
     off = 0.0
     good = lambda k: f"{sum(r['ok'] for r in R if r['kind'] == k)} of {sum(r['kind'] == k for r in R)}"
-    card("Swooplet - test with the trial model\n\nEverything here runs offline on a small GitHub computer\nwithout a graphics chip, so the model is slow.\nRecording the screen slows it down even more.\nWaiting is sped up. The real time is always shown.", 6)
+    card("Swooplet - test with the trial model\n\nThe model runs on a small GitHub computer without a\ngraphics chip, so it is slow. Only web search uses the internet.\nRecording the screen slows it down even more.\nWaiting is sped up. The real time is always shown.", 6)
     for i, r in enumerate(R):
-        if r["kind"] != "one" and (i == 0 or R[i - 1]["kind"] != r["kind"]): card("Long tasks\n\nSeveral steps from one sentence" if r["kind"] == "long" else "Work in the background\n\nThe person keeps typing in their own window\nwhile Swooplet works in another one", 4)
+        if r["kind"] != "one" and (i == 0 or R[i - 1]["kind"] != r["kind"]): card(dict(long="Long tasks\n\nSeveral steps from one sentence", web="Web search\n\nOff until you switch it on.\nOnly the words of the question are sent", beside="Work in the background\n\nThe person keeps typing in their own window\nwhile Swooplet works in another one")[r["kind"]], 4)
         how = "says" if r["how"] == "say" else "types"; top = f"{i + 1}/{len(R)}  {r['title']}"; q = r["words"] if len(r["words"]) < 100 else r["words"][:97] + "..."
-        wait = r["t2"] - r["t1"]; aim = 3.0 if r["kind"] == "one" else 12.0; fast = round(max(1.0, wait / aim), 1)
+        wait = r["t2"] - r["t1"]; aim = 3.0 if r["kind"] in ("one", "web") else 12.0; fast = round(max(1.0, wait / aim), 1)
         clip(r["t0"] - off, r["t1"] - off, 1, top, f"The person {how}: {q}")
         clip(r["t1"] - off, r["t2"] - off, fast, top, f"{q}" if fast == 1 else f"Working, shown {fast:g} times faster")
         clip(r["t2"] - off, r["t3"] - off, 1, top, f"{'Worked' if r['ok'] else 'Went wrong'}. It took {r['took']:g} s here", "0x7ee2a8" if r["ok"] else "0xff9b8f")
-    card(f"Everyday commands: {good('one')} worked\nLong tasks: {good('long')} worked\nIn the background: {good('beside')} worked\n\nTrial model. A better one was still training when this was made.", 5)
+    card(f"Everyday commands: {good('one')} worked\nLong tasks: {good('long')} worked\nWeb search: {good('web')} worked\nIn the background: {good('beside')} worked\n\nTrial model. A better one was still training when this was made.", 5)
     open(f"{tmp}/all.txt", "w").write("".join(f"file '{p}'\n" for p in parts))
     sp.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", f"{tmp}/all.txt", "-c", "copy", "-movflags", "+faststart", f"{out}/film.mp4"], check=True); print("film:", os.path.getsize(f"{out}/film.mp4") // 1000000, "MB")

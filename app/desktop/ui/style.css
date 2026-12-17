@@ -87,6 +87,9 @@ svg.i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-widt
 #answer h2 { margin-top: 10px; font-size: 20px; font-weight: 650; line-height: 1.25; letter-spacing: -0.015em; text-wrap: balance; }
 #answer ul, #answer ol { padding-left: 20px; display: grid; gap: 3px; }
 #answer strong { font-weight: 650; }
+#sources { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+#sources button { max-width: 100%; min-height: 28px; padding: 4px 12px; background: var(--fill); color: var(--soft); font-size: 13px; overflow-wrap: anywhere; }
+#sources button:hover { background: var(--fill-strong); color: var(--ink); }
 #answer.coming > :is(p, h2):last-child::after, #answer.coming > :is(ul, ol):last-child > li:last-child::after { content: ""; display: inline-block; width: 9px; height: 9px; margin-left: 6px; border-radius: 99px; background: currentColor; }
 
 /* ---------- circles and arrows on the screen ---------- */

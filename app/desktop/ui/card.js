@@ -33,7 +33,7 @@
   /** c: {ask, steps} */
   function begin(c) {
     steps = c.steps.map((text) => ({ text, state: "later" })); from = performance.now(); high = 0;
-    $("ask").textContent = c.ask; $("asked").hidden = !c.ask; $("seen").hidden = true; $("answer").replaceChildren(); $("answer").className = ""; worked(true); show(true); paint();
+    $("ask").textContent = c.ask; $("asked").hidden = !c.ask; $("seen").hidden = true; $("answer").replaceChildren(); $("answer").className = ""; $("sources").hidden = true; worked(true); show(true); paint();
   }
   /** s: {at, state: now | done | wrong, text} */
   function step(s) { const x = (steps[s.at] ||= { text: "" }); x.state = s.state; if (s.text) x.text = s.text; paint(); }
@@ -42,11 +42,16 @@
     $("answer").replaceChildren(...read(a.text)); $("answer").className = a.finished ? "" : "coming"; if (open && steps.length < 2) show(false); // the answer matters more than how it was found
     if (a.finished) end(); else fit();
   }
+  /** The pages that the answer comes from. list: [{title, url}] */
+  function sources(list) {
+    $("sources").replaceChildren(...list.map((p) => { const b = make("button", { textContent: p.title, title: p.url }); b.onclick = () => T && T.core.invoke("open_page", { url: p.url }); return b; }));
+    $("sources").hidden = !list.length; fit();
+  }
   $("worked").onclick = () => { show(!open); $("card").scrollTop = 0; };
   addEventListener("keydown", (e) => { if (e.key === "Escape" && T) T.core.invoke("hide"); });
 
   if (T) {
-    for (const [name, f] of Object.entries({ card: begin, step, answer, end })) T.event.listen(name, (e) => f(e.payload));
+    for (const [name, f] of Object.entries({ card: begin, step, answer, sources, end })) T.event.listen(name, (e) => f(e.payload));
     T.event.listen("seen", (e) => { $("seen").onload = fit; $("seen").src = e.payload; $("seen").hidden = false; });
     // Rust sends one picture of the biggest place the panel can take; the lower part of it is what is behind it now
     let back = null;
@@ -56,6 +61,10 @@
   } else {                                           // opened in a browser: card.html#steps shows a long task
     if (parent !== window && parent.behind && Glass.use({ radius: 26, margin: 18 })) parent.behind(frameElement, Glass.behind);
     const demo = () => {
+      if (location.hash === "#web") {
+        begin({ ask: "how tall is the Eiffel Tower?", steps: [""] }); from -= 3100; step({ at: 0, state: "done", text: "Searched Wikipedia for “how tall is the Eiffel Tower?”: 3 pages" });
+        answer({ text: "The Eiffel Tower is 330 metres (1,083 ft) tall.", finished: true }); sources(["Eiffel Tower", "Gustave Eiffel", "Amazon Tall Tower Observatory"].map((title) => ({ title, url: "https://en.wikipedia.org/" }))); return;
+      }
       if (location.hash === "#steps") { begin({ ask: "open the calculator, then press 7, then press times, then press 8, then press equals", steps: ["open the calculator", "press 7", "press times", "press 8", "press equals"] }); from -= 4000; step({ at: 0, state: "done", text: "Opened Calculator" }); step({ at: 1, state: "done", text: "Clicked 7" }); step({ at: 2, state: "now" }); return; }
       begin({ ask: "what is this page about?", steps: ["Look at the screen"] }); from -= 2300; step({ at: 0, state: "done", text: "Looked at the screen" });
       answer({ text: "# Yellow curry salmon bowls\nThis page is a **recipe** for baked salmon with rice and broccoli in a yellow curry sauce.\n- 35 minutes\n- 4 people\n- The list of things to buy is further down", finished: location.hash !== "#coming" });

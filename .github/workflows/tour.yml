@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       film: { type: boolean, default: false, description: Also make a film }
-      only: { type: choice, options: ["", everyday, long, together], default: "" }
+      only: { type: choice, options: ["", everyday, long, web, together], default: "" }
       release: { type: string, default: "", description: "The app's release, or nothing for the newest one" }
 concurrency: { group: tour, cancel-in-progress: true }
 permissions: { contents: read }

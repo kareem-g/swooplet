@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use swooplet_brain::ears::{Heard, Speech, base64, wav};
 use swooplet_brain::mind::{Ask, Mind, VENDORS};
 use swooplet_brain::net::Stopper;
+use swooplet_brain::web::{Page, Web};
 use swooplet_brain::run::{Brain, Kind, Options, Outcome, Progress, Rect, Said, Tell};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, RunEvent, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
@@ -58,6 +59,10 @@ struct App {
     live: live::Live,
     /// the running request has its own panel
     panel: AtomicBool,
+    /// web search, when it is switched on
+    web: Mutex<Option<Web>>,
+    /// where the last answer comes from; only these pages can be opened
+    sources: Mutex<Vec<String>>,
     /// what was wrong with the microphone
     trouble: Mutex<String>,
 }
@@ -283,6 +288,7 @@ fn settings(app: AppHandle, s: State<App>) -> Value {
     json!({
         "vendors": VENDORS.iter().map(|v| json!({"id": v.id, "name": v.name, "url": v.url, "model": v.model, "needs_key": v.needs_key})).collect::<Vec<_>>(),
         "files": {"engine": names[0], "model": names[1], "senses": names[2]},
+        "web_key": set.web && !settings::load_key(settings::SEARCH).is_empty(),
         "has_key": set.provider && !settings::load_key(&set.vendor).is_empty(),
         "accessibility": sees, "screen": shoots, "mac": cfg!(target_os = "macos"), "status": status, "settings": set,
     })
@@ -300,8 +306,11 @@ fn set_settings(app: AppHandle, s: State<App>, settings: Settings) -> Result<(),
     }
     settings.save(&s.file)?;
     let mind = |s: &Settings| (s.provider, s.model.clone(), s.senses.clone(), s.engine.clone(), s.vendor.clone(), s.vendor_model.clone(), s.url.clone());
-    let other = mind(&settings) != mind(&old);
+    let (other, web) = (mind(&settings) != mind(&old), settings.web != old.web);
     *s.settings.lock().unwrap() = settings;
+    if web {
+        web_search(&s);
+    }
     if other {
         *s.mind.lock().unwrap() = Err("The model is starting".into());
         let _ = s.engine.send(());
@@ -311,7 +320,11 @@ fn set_settings(app: AppHandle, s: State<App>, settings: Settings) -> Result<(),
 #[tauri::command(async)]
 fn save_key(s: State<App>, vendor: String, key: String) -> Result<(), String> {
     settings::save_key(&vendor, &key)?;
-    let _ = s.engine.send(());
+    if vendor == settings::SEARCH {
+        web_search(&s);
+    } else {
+        let _ = s.engine.send(());
+    }
     Ok(())
 }
 #[tauri::command(async)]
@@ -328,6 +341,26 @@ fn pick(app: AppHandle, what: String) -> Option<String> {
 #[tauri::command(async)]
 fn permission(which: String) {
     host::ask_permission(&which);
+}
+/// Opens a page that the last answer comes from.
+#[tauri::command(async)]
+fn open_page(s: State<App>, url: String) {
+    if url.starts_with("https://") && s.sources.lock().unwrap().contains(&url) {
+        #[cfg(target_os = "macos")]
+        let mut c = std::process::Command::new("/usr/bin/open");
+        #[cfg(target_os = "linux")]
+        let mut c = std::process::Command::new("xdg-open");
+        #[cfg(target_os = "windows")]
+        let mut c = { let mut c = std::process::Command::new("rundll32"); c.arg("url.dll,FileProtocolHandler"); c };
+        if let Ok(mut c) = c.arg(url).spawn() {
+            let _ = c.wait();
+        }
+    }
+}
+/// The key is read from the keychain only here, because that can take a moment.
+fn web_search(s: &App) {
+    let web = s.set().web.then(|| Web::new(&settings::load_key(settings::SEARCH)));
+    *s.web.lock().unwrap() = web;
 }
 /// Asks the model one easy question. Gives the seconds it took.
 #[tauri::command(async)]
@@ -398,6 +431,10 @@ impl Tell for Popup {
     fn seen(&self, picture: &str) {
         let _ = self.0.emit_to("card", "seen", format!("data:image/jpeg;base64,{picture}"));
     }
+    fn sources(&self, pages: &[Page]) {
+        *self.0.state::<App>().sources.lock().unwrap() = pages.iter().map(|p| p.url.clone()).collect();
+        let _ = self.0.emit_to("card", "sources", pages.iter().map(|p| json!({"title": p.title, "url": p.url})).collect::<Vec<_>>());
+    }
     fn done(&self, did: &[String], seconds: f64) {
         self.panel_ends();
         log(format_args!("done: {} ({seconds:.3} s)", did.join(", ")));
@@ -413,11 +450,13 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
     let s = app.state::<App>();
     let mut brain = Brain::new(host::Computer::new(app.clone()), Popup(app.clone()), None);
     brain.stopper = s.stopper.clone();
+    web_search(&s);
     let mut done = (0, 0); // the sentence and how much of it was done
     loop {
         let job = jobs.recv_timeout(Duration::from_millis(600));
         let set = s.set();
         brain.options = Options { careful: set.careful, practice: set.practice };
+        brain.web = s.web.lock().unwrap().clone();
         match job {
             Ok(Job::Type(t, seen)) => match {
                 brain.host.seen.set(Some(seen));
@@ -615,7 +654,7 @@ fn main() {
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _, e| key(app, e.state == ShortcutState::Pressed)).build())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![ready, submit, talk, stop, reply, hide, rest, card_size, pen_done, settings_window, settings, set_settings, save_key, pick, permission, test])
+        .invoke_handler(tauri::generate_handler![ready, submit, talk, stop, reply, hide, rest, card_size, pen_done, settings_window, settings, set_settings, save_key, pick, permission, test, open_page])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -630,7 +669,7 @@ fn main() {
                     let _ = pill.emit_to("pill", "pill", json!({"state": "hear", "text": w.text, "guess": w.guess}));
                 }
             });
-            app.manage(App { live, trouble: Mutex::default(), panel: AtomicBool::new(false), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, mind: Mutex::new(Err("The model is starting".into())) });
+            app.manage(App { live, web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), panel: AtomicBool::new(false), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, mind: Mutex::new(Err("The model is starting".into())) });
             let h = app.handle().clone();
             build(&h)?;
             let item = |id: &str, name: &str, keys: Option<&str>| MenuItem::with_id(app, id, name, true, keys);

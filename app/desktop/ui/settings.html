@@ -28,7 +28,7 @@
       <div class="row"><span>Model file<small data-file="model"></small></span><button data-pick="model">Choose</button></div>
       <div class="row"><span>Eyes and ears<small data-file="senses"></small></span><button data-pick="senses">Choose</button></div>
       <div class="row"><span>Engine<small data-file="engine"></small></span><button data-pick="engine">Choose</button></div>
-      <p class="hint">Everything stays on this computer and works without internet.</p>
+      <p class="hint" id="stays"></p>
     </div>
     <div class="group" id="other">
       <div class="row"><label for="vendor">Provider</label><select id="vendor"></select></div>
@@ -45,6 +45,8 @@
     <div class="group">
       <label class="row"><span>Ask before risky things<small>Deleting, sending, buying, publishing. Answer by voice or with the buttons</small></span><input type="checkbox" id="careful" role="switch"></label>
       <label class="row"><span>Work in the background<small>You keep your mouse, keyboard and window. Swooplet works beside you</small></span><input type="checkbox" id="background" role="switch"></label>
+      <label class="row"><span>Web search<small>Answers questions from the web. Only the words of your question are sent</small></span><input type="checkbox" id="web" role="switch"></label>
+      <div class="row" id="web_more"><label for="web_secret">Brave Search key<small id="web_key"></small></label><span class="pair"><input id="web_secret" type="password" autocomplete="off" placeholder="Optional"><button id="save_web_key">Save</button></span></div>
       <label class="row"><span>Practice<small>Only shows what it would do and presses nothing</small></span><input type="checkbox" id="practice" role="switch"></label>
       <label class="row"><span>Listen as soon as it opens</span><input type="checkbox" id="listen" role="switch"></label>
       <label class="row"><span>Sounds</span><input type="checkbox" id="sounds" role="switch"></label>

@@ -1,7 +1,7 @@
 //! Live words while the person speaks. Earlybird runs beside the model on its own thread, so the words never wait for it.
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use swooplet_brain::bird::{Bird, Stream, Words};
 use swooplet_brain::ears::{PIECE, Speech};
 
@@ -22,7 +22,7 @@ struct Now {
 }
 #[derive(Clone)]
 pub struct Live {
-    bird: Arc<OnceLock<Option<Arc<Bird>>>>,
+    bird: Arc<Mutex<Option<Arc<Bird>>>>,
     now: Arc<Mutex<Now>>,
     parts: Sender<Part>,
 }
@@ -34,19 +34,30 @@ impl Live {
         let (bird, now) = (live.bird.clone(), live.now.clone());
         std::thread::spawn(move || {
             let b = folders.iter().find_map(|f| Bird::load(f).ok()).map(Arc::new);
-            let _ = bird.set(b.clone());
+            *bird.lock().unwrap() = b.clone();
             if let Some(b) = b {
                 listen(b, rx, &now, tell);
             }
         });
         live
     }
+    /// After a voice update: load the new files without restarting. The live
+    /// thread keeps the old bird for words already streaming; new sentences
+    /// are read by `words` with the new one.
+    pub fn reload(&self, folders: Vec<PathBuf>) {
+        let bird = self.bird.clone();
+        std::thread::spawn(move || {
+            if let Some(b) = folders.iter().find_map(|f| Bird::load(f).ok()) {
+                *bird.lock().unwrap() = Some(Arc::new(b));
+            }
+        });
+    }
     pub fn feed(&self, p: Part) {
         let _ = self.parts.send(p);
     }
     /// What was said. None: the speech part is missing.
     pub fn words(&self, s: &Speech) -> Option<String> {
-        let b = self.bird.get()?.as_ref()?;
+        let b = self.bird.lock().unwrap().clone()?;
         {
             // speech ends with at least three quiet pieces, so the last two can't change the words
             let n = self.now.lock().unwrap();
@@ -54,7 +65,7 @@ impl Live {
                 return Some(n.words.text.clone());
             }
         }
-        Some(Stream::all(b.clone(), &s.sound).text)
+        Some(Stream::all(b, &s.sound).text)
     }
 }
 fn listen(b: Arc<Bird>, rx: Receiver<Part>, now: &Mutex<Now>, tell: impl Fn((u64, usize), &Words, bool)) {

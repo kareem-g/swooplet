@@ -4,7 +4,7 @@
 // (the pill showed no background at all), while 2D canvas composites reliably in a transparent window.
 // (On the Mac the window is Apple's own Liquid Glass, so this stays off.)
 const Glass = (() => {
-  let canvas, ctx, radius = 26, margin = 0, dark = 0, picture = null, filterOk = null;
+  let canvas, ctx, radius = 26, margin = 0, dark = 0, picture = null, filterOk = null, pending = null;
 
   function rounded(x, y, w, h, r) {
     r = Math.min(r, w / 2, h / 2);
@@ -17,28 +17,60 @@ const Glass = (() => {
     ctx.closePath();
   }
 
+  /** Does ctx.filter really blur here? Some WebKitGTK builds accept the string and paint unfiltered,
+      so probe with pixels: a black/white edge must come back grey in the middle. */
+  function probeFilter() {
+    try {
+      const src = document.createElement("canvas"); src.width = 32; src.height = 8;
+      const a = src.getContext("2d"); a.fillStyle = "#000"; a.fillRect(0, 0, 16, 8); a.fillStyle = "#fff"; a.fillRect(16, 0, 16, 8);
+      const dst = document.createElement("canvas"); dst.width = 32; dst.height = 8;
+      const b = dst.getContext("2d", { willReadFrequently: true });
+      b.filter = "blur(3px)";
+      if (b.filter === "none" || b.filter === "") return false;
+      b.drawImage(src, 0, 0);
+      const mid = b.getImageData(15, 4, 2, 1).data; // the two pixels straddling the edge
+      return mid[0] > 24 && mid[4] < 231; // both pulled towards grey only if the blur ran
+    } catch { return false; }
+  }
+
+  /** The part of the picture behind the glass, padded with its own edge pixels.
+      The picture covers the whole window, so the glass rect maps into it proportionally;
+      drawing it stretched over a bigger rect (the old way) zoomed it, ~36% vertically on the pill. */
+  function padded(pic, x, y, w, h, pad) {
+    const pw = pic.width || innerWidth, ph = pic.height || innerHeight;
+    const sx = x / innerWidth * pw, sy = y / innerHeight * ph, sw = w / innerWidth * pw, sh = h / innerHeight * ph;
+    const c = document.createElement("canvas");
+    c.width = Math.max(2, Math.round(w + pad * 2)); c.height = Math.max(2, Math.round(h + pad * 2));
+    const a = c.getContext("2d");
+    a.imageSmoothingEnabled = true; a.imageSmoothingQuality = "high";
+    const edge = (dx, dy, dw, dh, ex, ey, ew, eh) => a.drawImage(pic, ex, ey, Math.max(ew, 0.01), Math.max(eh, 0.01), dx, dy, dw, dh);
+    edge(pad, pad, w, h, sx, sy, sw, sh);                                   // the glass area itself, unzoomed
+    edge(0, pad, pad, h, sx, sy, 1, sh); edge(pad + w, pad, pad, h, sx + sw - 1, sy, 1, sh); // left / right smear
+    edge(pad, 0, w, pad, sx, sy, sw, 1); edge(pad, pad + h, w, pad, sx, sy + sh - 1, sw, 1); // top / bottom smear
+    edge(0, 0, pad, pad, sx, sy, 1, 1); edge(pad + w, 0, pad, pad, sx + sw - 1, sy, 1, 1);
+    edge(0, pad + h, pad, pad, sx, sy + sh - 1, 1, 1); edge(pad + w, pad + h, pad, pad, sx + sw - 1, sy + sh - 1, 1, 1);
+    return c;
+  }
+
   /** The behind-picture, blurred. ctx.filter where it works; a downscale/upscale blur where it does not. */
   function blurred(pic, x, y, w, h, blur) {
-    if (filterOk === null) {
-      ctx.filter = "blur(2px)";
-      filterOk = ctx.filter !== "none" && ctx.filter !== "";
-      ctx.filter = "none";
-    }
+    if (filterOk === null) filterOk = probeFilter();
+    const pad = blur * 2, full = padded(pic, x, y, w, h, pad);
     if (filterOk) {
       ctx.filter = `blur(${blur}px) saturate(1.45) brightness(${dark ? 0.94 : 1.03})`;
-      ctx.drawImage(pic, x - blur * 2, y - blur * 2, w + blur * 4, h + blur * 4);
+      ctx.drawImage(full, x - pad, y - pad, w + pad * 2, h + pad * 2);
       ctx.filter = "none";
       return;
     }
     const small = document.createElement("canvas");
-    small.width = Math.max(2, Math.round(w / 14));
-    small.height = Math.max(2, Math.round(h / 14));
+    small.width = Math.max(2, Math.round(full.width / 14));
+    small.height = Math.max(2, Math.round(full.height / 14));
     const sx = small.getContext("2d");
     sx.imageSmoothingEnabled = true;
-    sx.drawImage(pic, 0, 0, small.width, small.height);
+    sx.drawImage(full, 0, 0, small.width, small.height);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
-    for (let i = 0; i < 3; i++) ctx.drawImage(small, x - blur, y - blur, w + blur * 2, h + blur * 2);
+    for (let i = 0; i < 3; i++) ctx.drawImage(small, x - pad, y - pad, w + pad * 2, h + pad * 2);
   }
 
   function paint() {
@@ -86,7 +118,7 @@ const Glass = (() => {
 
   /** picture: what is behind the whole window. The words turn light or dark to stay readable on it. */
   function behind(pic) {
-    if (!ctx) return;
+    if (!ctx) { pending = pic; return; } // Rust can send a picture before ready() resolves; keep it, do not drop it
     const s = document.createElement("canvas");
     s.width = s.height = 8;
     const x = s.getContext("2d", { willReadFrequently: true });
@@ -113,6 +145,7 @@ const Glass = (() => {
 
   /** Turns the page into liquid glass. Afterwards Rust (or the demo page) sends pictures. */
   function use(opts = {}) {
+    if (ctx) return true;
     ({ radius = 26, margin = 0 } = opts);
     canvas = document.createElement("canvas");
     canvas.id = "glass";
@@ -123,7 +156,7 @@ const Glass = (() => {
     document.documentElement.classList.add(ok ? "liquid" : "flat");
     if (ok) {
       addEventListener("resize", paint);
-      calm();
+      if (pending) { const pic = pending; pending = null; behind(pic); } else calm();
       requestAnimationFrame(paint);
     } else {
       canvas.remove();

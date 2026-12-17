@@ -1,5 +1,6 @@
 //! Prompts, the list of what is on the screen, and the model's answers.
 //! The prompts and the list must stay the same as in training (train/omni_train.py, train/omni_data.py).
+use crate::guard::Intent;
 use crate::net::Hint;
 use std::collections::HashMap;
 
@@ -55,7 +56,7 @@ pub fn fit(w: f64, h: f64, most: u32, grow: f64) -> (u32, u32) {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Item {
     pub id: u64,
-    /// button, field, checkbox, search field, link, tab, menu item, item, text, icon, slider or dropdown
+    /// button, field, password field, checkbox, search field, link, tab, menu item, item, text, icon, slider or dropdown
     pub role: &'static str,
     pub name: String,
     pub value: String,
@@ -65,6 +66,9 @@ pub struct Screen {
     pub app: String,
     /// the front window title, for finding a tab by name
     pub title: String,
+    /// unsaved changes in the front window, as the host reports them
+    /// (AXDocumentEdited on the Mac); wording is never consulted for this
+    pub edited: bool,
     pub items: Vec<Item>,
     /// "File > New Window"
     pub menus: Vec<String>,
@@ -194,6 +198,9 @@ pub enum Step {
     Set(usize, String),
     Cell(String),
     Window(String),
+    /// the planner's typed risk intent for the next committing action;
+    /// None is its self-check saying "safe", which never lowers the gate
+    Risk(Option<Intent>),
     Next(String),
     Write,
     Tell,
@@ -261,6 +268,7 @@ pub fn parse_line(line: &str) -> Step {
         },
         "cell" if is_cell(rest) => Step::Cell(rest.to_uppercase()),
         "window" if ["left", "right", "full", "minimize", "close", "next"].contains(&rest) => Step::Window(rest.to_string()),
+        "risk" => Step::Risk(crate::guard::parse_intent(rest)),
         "next" if !rest.is_empty() => Step::Next(rest.to_string()),
         "write" if rest.is_empty() => Step::Write,
         "tell" if rest.is_empty() => Step::Tell,
@@ -310,6 +318,10 @@ pub fn shortcut(key: &str, platform: Platform) -> String {
         "back" => ("cmd+[", "alt+left"),
         "forward" => ("cmd+]", "alt+right"),
         "reload" => ("cmd+r", "ctrl+r"),
+        "zoomin" => ("cmd+=", "ctrl+="),
+        "zoomout" => ("cmd+-", "ctrl+-"),
+        "zoomreset" => ("cmd+0", "ctrl+0"),
+        "fullscreen" => ("ctrl+cmd+f", "f11"),
         "bold" => ("cmd+b", "ctrl+b"),
         "italic" => ("cmd+i", "ctrl+i"),
         "filldown" => ("cmd+d", "ctrl+d"),
@@ -319,6 +331,7 @@ pub fn shortcut(key: &str, platform: Platform) -> String {
         "currency" => ("ctrl+shift+4", "ctrl+shift+4"),
         "percent" => ("ctrl+shift+5", "ctrl+shift+5"),
         "center" => ("cmd+e", "ctrl+e"),
+        "desktop" => ("cmd+f3", "win+d"),
         other => (other, other),
     };
     let k = if mac { named.0 } else { named.1 };
@@ -366,6 +379,7 @@ pub(crate) fn verb(word: &str) -> Option<&'static str> {
 pub(crate) fn writes(part: &str) -> bool {
     let part = part.to_lowercase();
     ["type", "write", "make", "draft", "compose", "search", "tell", "note"].iter().any(|v| part.starts_with(v) || part.contains(&format!(" {v} ")))
+        || { let p = plain_words(&part); ["اكتب", "ابعت", "ارسل", "قول", "كلم", "ابحث", "دور"].iter().any(|v| arabic_stem(&p, &[v])) }
 }
 /// Splits a long request into its steps: "open notes, then type hi and then save it". Words that should be typed or written
 /// stay together unless "then" and a new action follow.
@@ -374,23 +388,37 @@ pub fn steps_in(said: &str) -> Vec<String> {
 }
 /// The steps and where each of them begins.
 pub(crate) fn steps_at(said: &str) -> Vec<(usize, String)> {
+    if let Some(parts) = turkish_steps(said) {
+        return parts;
+    }
     let lower = said.to_lowercase();
     if lower.len() != said.len() {
         return vec![(0, said.trim().into())]; // places in the two texts would not match
     }
-    let acts = |s: &str| s.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty()).is_some_and(|w| VERBS.contains(&w));
+    let acts = |s: &str| {
+        let first = s.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty());
+        first.is_some_and(|w| VERBS.contains(&w))
+            // Arabic/Egyptian action first words: افتح، اكتب، دوس، روح، ابعت، شغل، هات...
+            || first.is_some_and(|w| {
+                let w = normalize_arabic(w);
+                let w = w.strip_prefix('و').unwrap_or(&w);
+                ["افتح", "اكتب", "دوس", "اضغط", "روح", "ابعت", "ارسل", "شغل", "هات", "اقفل", "احفظ", "انسخ", "الصق", "الزق", "ابحث", "دور", "كبر", "صغر", "انزل", "اطلع", "امسح", "احذف", "اعمل", "حط", "شيل", "وديني", "خدني", "قول", "كلم", "اشتري", "ادفع", "صور", "اقرا", "شوف"].iter().any(|v| w == *v || w.strip_prefix(v).is_some_and(|r| ["ي", "وا", "لي", "ها", "ه"].contains(&r)))
+            })
+    };
     let (mut out, mut from, mut at): (Vec<(usize, String)>, usize, usize) = (vec![], 0, 0);
     while at < said.len() {
         let rest = &lower[at..];
         // the longest way to say it comes first
-        let gap = [", and then ", "; and then ", ". and then ", " and then ", ", then ", "; then ", ". then ", " then ", " and after that ", ". after that ", ", after that ", ". finally ", ", and finally ", ", finally ", " and finally ", ", and ", "; ", ", "].into_iter().find(|g| rest.starts_with(g));
+        let gap = [", and then ", "; and then ", ". and then ", " and then ", ", then ", "; then ", ". then ", " then ", " and after that ", ". after that ", ", after that ", ". finally ", ", and finally ", ", finally ", " and finally ", ", and ", "; ", ", ",
+            // Egyptian/MSA: وبعدين، بعدين، وبعد كده، وبعدها، ثم، واخيرا (with ، or plain)
+            "، وبعدين ", " وبعدين ", "، بعدين ", " بعدين ", "، وبعد كده ", " وبعد كده ", "، وبعدها ", " وبعدها ", "، وكمان ", " وكمان ", "، ثم ", " ثم ", "، واخيرا ", " واخيرا ", "، "].into_iter().find(|g| rest.starts_with(g));
         let Some(g) = gap else {
             at += rest.chars().next().map_or(1, char::len_utf8);
             continue;
         };
         let part = lower[from..at].trim();
         let words = writes(part);
-        let strong = g.contains("then") || g.contains("after that") || g.contains("finally");
+        let strong = g.contains("then") || g.contains("after that") || g.contains("finally") || ["بعدين", "بعد كده", "بعدها", "ثم", "اخيرا"].iter().any(|w| g.contains(w));
         let next = rest[g.len()..].trim_start_matches(|c: char| !c.is_alphanumeric());
         if !part.is_empty() && acts(next) && (strong || !words) {
             out.push((from, said[from..at].trim().into()));
@@ -402,9 +430,62 @@ pub(crate) fn steps_at(said: &str) -> Vec<(usize, String)> {
     out.retain(|p| !p.1.is_empty());
     out
 }
+/// The verbs a Turkish command ends with (folded, as in plain_words).
+const TR_VERBS: [&str; 30] = [
+    "ac", "gec", "git", "don", "gonder", "yaz", "kapat", "sil", "iptal", "dur", "yap", "oynat", "tikla", "bas", "ara", "bul", "goster", "kaydir", "baslat", "calistir", "yenile", "kaydet", "kopyala", "yapistir", "sec", "oku", "dinle", "izle", "gir", "cik",
+];
+fn tr_has_verb(part: &str) -> bool {
+    turkish_stem(&plain_words(part), &TR_VERBS)
+}
+/// Splits a Turkish request into its steps. Turkish puts the verb last, so
+/// " ve " (and) or a comma is a step boundary only when the words before it
+/// already hold a verb and the words after it hold one too: "Chrome'da yeni
+/// sekme aç ve YouTube'u aç" is two steps, "kedi ve köpek hakkında hikaye
+/// gönder" is one. None when it is not Turkish at all.
+fn turkish_steps(said: &str) -> Option<Vec<(usize, String)>> {
+    let folded = normalize_turkish(said);
+    if !tr_has_verb(said) || !(said.chars().any(|c| "çğışöüÇĞİŞÖÜ".contains(c)) || [" ve ", " sekme", "tarayici", "ana ekran"].iter().any(|w| folded.contains(w))) {
+        return None;
+    }
+    // char by char, because folding changes byte lengths; byte offsets are
+    // kept alongside so the steps are cut from the original words
+    let orig: Vec<char> = said.chars().collect();
+    let fold: Vec<char> = orig.iter().map(|c| normalize_turkish(&c.to_string()).chars().next().unwrap_or(*c)).collect();
+    let bytes: Vec<usize> = said.char_indices().map(|(i, _)| i).chain([said.len()]).collect();
+    let seps: Vec<Vec<char>> = [", sonra ", " sonra ", ", ardindan ", " ardindan ", ", ve ", " ve ", ", "].iter().map(|g| g.chars().collect()).collect();
+    let sep_at = |i: usize| seps.iter().find(|g| fold[i..].starts_with(g)).map(|g| g.len());
+    let text = |a: usize, b: usize| said[bytes[a]..bytes[b]].to_string();
+    let (mut bounds, mut from, mut i) = (Vec::new(), 0, 0);
+    while i < orig.len() {
+        match sep_at(i) {
+            Some(n) if i > from => {
+                let next = i + n;
+                let after = (next..orig.len()).find(|j| sep_at(*j).is_some()).unwrap_or(orig.len());
+                if tr_has_verb(&text(from, i)) && tr_has_verb(&text(next, after)) {
+                    bounds.push((i, next));
+                    from = next;
+                }
+                i = next;
+            }
+            _ => i += 1,
+        }
+    }
+    if bounds.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (end, next) in bounds {
+        out.push((bytes[start], text(start, end).trim().trim_end_matches(',').trim().to_string()));
+        start = next;
+    }
+    out.push((bytes[start], text(start, orig.len()).trim().to_string()));
+    out.retain(|p| !p.1.is_empty());
+    (out.len() > 1).then_some(out)
+}
 /// Arabic as people type and say it, made one way for matching only (never shown):
 /// no diacritics or tatweel, Arabic-Indic digits as ASCII, إ/أ/آ as ا, ة as ه, ى as ي.
-fn normalize_arabic(s: &str) -> String {
+pub(crate) fn normalize_arabic(s: &str) -> String {
     s.chars().filter_map(|c| match c {
         '\u{640}' | '\u{64b}'..='\u{65f}' | '\u{670}' | '\u{6d6}'..='\u{6dc}' | '\u{6df}'..='\u{6e4}' | '\u{6e7}' | '\u{6e8}' | '\u{6ea}'..='\u{6ed}' => None,
         '\u{660}'..='\u{669}' => char::from_digit(c as u32 - 0x660, 10),
@@ -416,8 +497,40 @@ fn normalize_arabic(s: &str) -> String {
         _ => Some(c),
     }).collect()
 }
+/// Lowercase as Turkish wants it: I is ı and İ is i (Rust's to_lowercase
+/// gives i and i + a combining dot, which would never match a keyword).
+pub(crate) fn lower_tr(s: &str) -> String {
+    s.chars().flat_map(|c| match c {
+        'I' => "ı".chars().collect::<Vec<_>>(),
+        'İ' => vec!['i'],
+        c => c.to_lowercase().collect(),
+    }).collect()
+}
+/// Turkish made one way for matching only (never shown): Turkish lowercase,
+/// then the diacritics folded away (ç ğ ı ö ş ü -> c g i o s u), because
+/// speech and keyboards often drop them ("gonder", "tarayici", "ac").
+/// Keywords below are written in this folded form.
+fn normalize_turkish(s: &str) -> String {
+    lower_tr(s).chars().map(|c| match c {
+        'ç' => 'c', 'ğ' => 'g', 'ı' => 'i', 'ö' => 'o', 'ş' => 's', 'ü' => 'u',
+        'â' => 'a', 'î' => 'i', 'û' => 'u',
+        c => c,
+    }).collect()
+}
+/// A word of `s` (from plain_words) is one of these Turkish stems, with what
+/// Turkish sticks on an imperative ("gönderin", "silin", "açın", "durun",
+/// "gönderebilir misin"). The suffix list keeps look-alikes out: "silgi"
+/// (eraser) is not "sil", "durum" (status) is not "dur", "gece" (night)
+/// is not "geç", "ödev" (homework) is not "öde".
+fn turkish_stem(s: &str, stems: &[&str]) -> bool {
+    const SUFFIX: [&str; 24] = ["", "in", "iniz", "un", "unuz", "sin", "siniz", "elim", "ebilir", "ebilirsin", "ebilir misin", "me", "meyi", "mek", "mesi", "mesini", "dim", "din", "di", "misin", "misiniz", "sana", "iver", "iverin"];
+    s.split_whitespace().any(|w| stems.iter().any(|st| w.strip_prefix(st).is_some_and(|r| SUFFIX.contains(&r))))
+}
 fn plain_words(s: &str) -> String {
-    let s: String = normalize_arabic(&s.to_lowercase()).chars().filter(|c| !matches!(c, '\'' | '\u{2019}')).map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    // "don't" stays one word; a Turkish apostrophe separates the suffix
+    // from the name ("Mesut'a" -> "mesut a", "Chrome'da" -> "chrome da").
+    let s = s.replace("n't", "nt").replace("n\u{2019}t", "nt");
+    let s: String = normalize_arabic(&normalize_turkish(&s)).chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
     format!(" {} ", s.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 /// A word of `s` (from plain_words) is one of these Arabic stems, with what Arabic
@@ -426,7 +539,7 @@ fn plain_words(s: &str) -> String {
 fn arabic_stem(s: &str, stems: &[&str]) -> bool {
     s.split_whitespace().any(|w| {
         let w = w.strip_prefix(['و', 'ف']).filter(|r| stems.iter().any(|st| r.starts_with(st))).unwrap_or(w);
-        stems.iter().any(|st| w.strip_prefix(st).is_some_and(|r| ["", "ه", "ها", "هم", "ي", "يه", "وه", "يها", "وا", "ني", "نا", "ك", "كم"].contains(&r)))
+        stems.iter().any(|st| w.strip_prefix(st).is_some_and(|r| ["", "ه", "ها", "هم", "ي", "يه", "وه", "يها", "وا", "ني", "نا", "ك", "كم", "لي", "له", "لها", "لهم", "لنا", "ولي", "وله"].contains(&r)))
     })
 }
 /// Does this delete, send, buy or publish something?
@@ -439,18 +552,40 @@ pub fn risky(s: &str) -> bool {
     // Arabic, normalized as in plain_words: delete, wipe, send, pay, buy, publish,
     // close, switch off, restart, empty, and the phrases that mean the same
     // (log out, cancel a subscription, confirm the order, factory reset, don't save).
-    const RISKY_AR: [&str; 21] = [
+    const RISKY_AR: [&str; 26] = [
         "احذف", "حذف", "امسح", "شيل", "ابعت", "ارسل", "ارسال", "ادفع", "دفع", "اشتري", "اشتر", "انشر",
         "اقفل", "اغلق", "اطفي", "ريستارت", "اشترك", "تحويل", "فورمات", "افرغ", "فضي",
+        // Egyptian: ارمي (throw away), فرمت, ودي الفلوس is a phrase below (ودي alone is just "take")
+        "ارمي", "فرمت", "امسحلي", "احذفلي", "ادفعلي",
     ];
-    const RISKY_AR_PHRASES: [&str; 22] = [
+    const RISKY_AR_PHRASES: [&str; 46] = [
         "سجل خروج", "تسجيل خروج", "تسجيل الخروج", "اعد تشغيل", "اعاده تشغيل", "اعد التشغيل", "اعاده التشغيل",
         "ايقاف التشغيل", "ايقاف تشغيل", "الغاء الاشتراك", "الغي الاشتراك", "الغي التثبيت", "ازاله التطبيق",
         "تاكيد الطلب", "اطلب الان", "اكمل الشراء", "اتمام الشراء", "حول المبلغ", "حول الفلوس",
         "اعاده ضبط المصنع", "ضبط المصنع", "لا تحفظ",
+        // Egyptian: send/transfer the money, confirm/cancel the order or booking,
+        // remove the app, don't save it, pay now
+        "ابعت الفلوس", "ابعت فلوس", "ودي الفلوس", "ودي فلوس", "حول لي", "حولي الفلوس",
+        "اكد الطلب", "تاكيد الحجز", "اكد الحجز", "الغي الطلب", "الغي الحجز",
+        "شيل التطبيق", "شيل البرنامج", "امسح التطبيق", "امسح البرنامج",
+        "متحفظش", "ما تحفظش", "ادفع دلوقتي", "اشتري دلوقتي", "خلص الشراء", "خلص الدفع",
+        "فضي سله المهملات", "فضي الزباله", "امسح كل حاجه",
+    ];
+    // Turkish, folded as in plain_words: delete, send, pay, close, confirm,
+    // publish, reset, empty, remove, and the phrases that mean the same
+    // (buy, place the order, log out, restart, don't save, factory reset).
+    const RISKY_TR: [&str; 16] = [
+        "sil", "gonder", "ode", "kapat", "onayla", "yayinla", "sifirla", "bosalt",
+        "kaldir", "formatla", "havale", "paylas", "temizle", "sonlandir", "durdur", "iptal",
+    ];
+    const RISKY_TR_PHRASES: [&str; 14] = [
+        "satin al", "siparis ver", "siparisi onayla", "odeme yap", "cikis yap", "oturumu kapat",
+        "yeniden baslat", "bilgisayari kapat", "kaydetme", "fabrika ayarlarina don", "copu bosalt",
+        "aboneligi iptal", "abone ol", "para gonder",
     ];
     RISKY.iter().any(|r| s.contains(&format!(" {r} "))) || s == " post "
         || arabic_stem(&s, &RISKY_AR) || RISKY_AR_PHRASES.iter().any(|r| s.contains(&format!(" {r} ")))
+        || turkish_stem(&s, &RISKY_TR) || RISKY_TR_PHRASES.iter().any(|r| s.contains(&format!(" {r} ")))
 }
 /// Would this name or these keys end a program, a window or the person's session?
 pub fn ends(s: &str) -> bool {
@@ -458,9 +593,14 @@ pub fn ends(s: &str) -> bool {
     if ["cmd+q", "ctrl+q", "cmd+w", "ctrl+w", "alt+f4", "cmd+shift+w", "ctrl+shift+w", "ctrl+f4"].contains(&s.as_str()) || ["quit", "exit", "close", "log off", "shutdown"].iter().any(|e| s.strip_prefix(e).is_some_and(|r| !r.starts_with(char::is_alphanumeric))) {
         return true;
     }
-    // Arabic first word: اقفل/اغلق (close), اخرج/خروج (exit), انهي/انهاء (end/quit), log out, shut down.
+    // Turkish first word: kapat (close), çık (exit), sonlandır (end), log out, shut down.
     let p = plain_words(&s);
-    ["اقفل", "اغلق", "اغلاق", "الاغلاق", "اخرج", "خروج", "الخروج", "انهي", "انهاء", "الانهاء"].iter().any(|st| {
+    if turkish_stem(p.split_whitespace().next().unwrap_or(""), &["kapat", "cik", "sonlandir", "durdur"])
+        || ["cikis yap", "oturumu kapat", "bilgisayari kapat"].iter().any(|e| p.starts_with(&format!(" {e} "))) {
+        return true;
+    }
+    // Arabic first word: اقفل/اغلق (close), اخرج/خروج (exit), انهي/انهاء (end/quit), log out, shut down.
+    ["اقفل", "قفل", "اغلق", "اغلاق", "الاغلاق", "اخرج", "خروج", "الخروج", "انهي", "انهاء", "الانهاء"].iter().any(|st| {
         p.starts_with(&format!(" {st} ")) || ["ه", "ها", "ي", "وا"].iter().any(|r| p.starts_with(&format!(" {st}{r} ")))
     }) || ["سجل خروج", "تسجيل خروج", "تسجيل الخروج", "ايقاف التشغيل"].iter().any(|e| p.starts_with(&format!(" {e} ")))
 }
@@ -469,14 +609,22 @@ pub fn wants_to_end(said: &str) -> bool {
     let s = plain_words(said);
     ["quit", "exit", "close", "leave", "shut", "get rid", "done with", "finished with", "get out", "kill", "log off", "end it", "end this", "end the program", "end the app"].iter().any(|w| s.contains(&format!(" {w} ")))
         || ["cmd q", "ctrl q", "cmd w", "ctrl w", "alt f4", "control w", "control q", "command w", "command q"].iter().any(|k| s.contains(k))
-        || arabic_stem(&s, &["اقفل", "اغلق", "اخرج", "خروج", "انهي", "انهاء", "اطفي"])
+        || arabic_stem(&s, &["اقفل", "قفل", "اغلق", "اخرج", "خروج", "انهي", "انهاء", "اطفي"])
+        || [" اخرج بره ", " اطلع بره ", " اقفلها ", " قفلها "].iter().any(|w| s.contains(w))
         || ["سجل خروج", "تسجيل خروج", "تسجيل الخروج"].iter().any(|w| s.contains(&format!(" {w} ")))
+        || turkish_stem(&s, &["kapat", "cik", "sonlandir"])
+        || ["cikis yap", "oturumu kapat"].iter().any(|w| s.contains(&format!(" {w} ")))
 }
 pub fn yes(s: &str) -> bool {
     let s = plain_words(s);
     [" yes ", " yeah ", " yep ", " yup ", " sure ", " ok ", " okay ", " do it ", " go ahead ", " confirm ", " please do "].iter().any(|y| s.starts_with(y))
         // ايوه/ايوا/اه, نعم, ماشي, تمام, حاضر, اكيد, موافق, صح, يلا, اعملها, اوكي
+        || [" ايوه ", " ايوا ", " اه ", " نعم ", " ماشي ", " تمام ", " حاضر ", " اكيد ", " موافق ", " صح ", " يلا ", " اعملها ", " اعمل كده ", " اوكي ",
+            " طبعا ", " نفذ ", " اعمل ", " تمام كده ", " ماشي كده ", " ايوه اعملها ", " خلاص اعملها ", " موافق اعملها "].iter().any(|y| s.starts_with(y))
         || [" ايوه ", " ايوا ", " اه ", " نعم ", " ماشي ", " تمام ", " حاضر ", " اكيد ", " موافق ", " صح ", " يلا ", " اعملها ", " اعمل كده ", " اوكي "].iter().any(|y| s.starts_with(y))
+        // Turkish: evet, tamam, olur, onayla, and the deed itself said back
+        // as the answer ("gönder" to "send this?", "sil" to "delete this?")
+        || [" evet ", " tamam ", " olur ", " onayla ", " onayliyorum ", " hadi ", " elbette ", " tabii ", " kesinlikle ", " yap ", " gonder ", " sil ", " kapat "].iter().any(|y| s.starts_with(y))
 }
 pub fn no(s: &str) -> bool {
     let s = plain_words(s);
@@ -486,8 +634,12 @@ pub fn no(s: &str) -> bool {
     // لا/لأ, مش عايز/عاوز, وقف, الغاء/الغي, خلاص, بلاش, استنى, كفاية, متعملش, سيبه
     let first = s.split_whitespace().next().unwrap_or("");
     [" no ", " nope ", " stop ", " cancel ", " dont ", " never mind ", " nevermind "].iter().any(|n| s.starts_with(n))
-        || [" لا ", " مش عايز ", " مش عاوز ", " الغاء ", " خلاص ", " بلاش ", " استني ", " كفايه ", " متعملش ", " ما تعملش ", " سيبه ", " سيبها "].iter().any(|n| s.starts_with(n))
+        || [" لا ", " مش عايز ", " مش عاوز ", " الغاء ", " خلاص ", " بلاش ", " استني ", " كفايه ", " متعملش ", " ما تعملش ", " سيبه ", " سيبها ",
+            " مش دلوقتي ", " سيبك ", " استني شويه ", " لا متعملش ", " ابدا ", " مش موافق ", " لا بلاش "].iter().any(|n| s.starts_with(n))
         || arabic_stem(first, &["وقف", "الغي"])
+        // Turkish: hayır, dur, iptal et, vazgeç, yapma/gönderme/silme, olmaz, bekle
+        || [" hayir ", " iptal ", " iptal et ", " vazgec ", " yapma ", " gonderme ", " silme ", " kapatma ", " olmaz ", " bekle ", " istemiyorum ", " dur dur "].iter().any(|n| s.starts_with(n))
+        || turkish_stem(first, &["dur"])
 }
 
 // ---------- is it really there? ----------
@@ -592,8 +744,70 @@ fn to_the_end(t: &str) -> &'static str {
         _ => "",
     }
 }
+/// The app a folded Turkish sentence asks for, if it is installed:
+/// "hesap makinesini ac", "whatsapp a git", "mavi chromium tarayicisina gec",
+/// "chrome da yeni sekme ac", "tarayiciya gec" (the browser, blue first
+/// when the person said blue: that is Chromium's icon).
+fn turkish_app(tr: &str, all_apps: &[String]) -> Option<String> {
+    let words: Vec<&str> = tr.split_whitespace().collect();
+    let verb = words.last().copied().unwrap_or("");
+    let open = ["ac", "baslat", "calistir"].contains(&verb);
+    let go = ["gec", "git", "don", "gir"].contains(&verb);
+    if !open && !go && !tr.ends_with("yeni sekme ac") {
+        return None;
+    }
+    // what is named: everything before the verb, minus the case suffix the
+    // apostrophe left behind, colours and "tarayici" itself
+    let mut name: Vec<&str> = words[..words.len().saturating_sub(1)].to_vec();
+    if tr.ends_with("yeni sekme ac") {
+        name.truncate(name.len().saturating_sub(2));
+    }
+    while name.last().is_some_and(|w| ["a", "e", "i", "u", "da", "de", "ya", "ye", "yi", "yu", "ni", "nu", "sina", "sine", "sini", "sunu", "tarayicisina", "tarayicisine", "tarayiciya", "tarayiciyi", "uygulamasini", "uygulamasina", "programini", "yeni", "sekme"].contains(w)) {
+        name.pop();
+    }
+    while name.first().is_some_and(|w| ["mavi", "kirmizi", "yesil", "sari", "turuncu", "mor", "siyah", "beyaz", "bu", "su", "o"].contains(w)) {
+        name.remove(0);
+    }
+    let blue = tr.starts_with("mavi ");
+    let joined = name.join(" ");
+    let apps: &[&str] = match joined.as_str() {
+        "hesap makinesi" | "hesap makinesini" => &["Calculator"],
+        "notlar" | "notlari" => &["Notes"],
+        "ayarlar" | "ayarlari" => &["Settings", "System Settings"],
+        "fotograflar" | "resimler" => &["Photos"],
+        "mesajlar" => &["Messages"],
+        "takvim" | "takvimi" => &["Calendar"],
+        "posta" | "e posta" | "eposta" | "mail" => &["Mail"],
+        "dosyalar" => &["Files", "Finder"],
+        "muzik" | "muzigi" => &["Music"],
+        "haritalar" => &["Maps"],
+        "saat" | "saati" => &["Clock"],
+        "hava durumu" => &["Weather"],
+        "kamera" | "kamerayi" => &["Camera"],
+        "tarayici" | "tarayiciyi" | "tarayicisina" | "" if go || tr.ends_with("yeni sekme ac") => {
+            if blue { &["Chromium", "Google Chrome", "Firefox", "Safari", "Brave", "Microsoft Edge"] }
+            else { &["Google Chrome", "Chromium", "Firefox", "Safari", "Brave", "Microsoft Edge"] }
+        }
+        "chrome" | "google chrome" => &["Google Chrome", "Chromium"],
+        "chromium" => &["Chromium", "Google Chrome"],
+        "firefox" => &["Firefox"],
+        "safari" => &["Safari"],
+        _ => &[],
+    };
+    if let Some(a) = apps.iter().find_map(|c| all_apps.iter().find(|a| a.eq_ignore_ascii_case(c))) {
+        return Some(a.clone());
+    }
+    if joined.is_empty() || ["video", "sekme", "sayfa", "site", "ana ekran", "masaustu", "tam ekran"].contains(&joined.as_str()) {
+        return None;
+    }
+    // an installed app named as it is, with its case suffix stuck on
+    // ("whatsappi", "spotify i", "hesap makinesini" handled above)
+    let bare = joined.trim_end_matches(['i', 'u', 'a', 'e']);
+    all_apps.iter().find(|a| normalize_turkish(a) == joined || normalize_turkish(a) == bare).cloned()
+        .or_else(|| sounds_like(bare, all_apps).cloned())
+}
 pub fn reflex(said: &str, rows: &[Row], all_apps: &[String]) -> Option<Reflex> {
-    let t = said.to_lowercase().replace(", ", " ");
+    let t = lower_tr(said).replace(", ", " ");
     let mut t = t.trim().trim_end_matches(['.', '!', ',']).trim();
     for p in ["and ", "then ", "also ", "hey ", "okay ", "ok ", "so ", "now ", "please ", "can you ", "could you "] {
         t = t.strip_prefix(p).unwrap_or(t).trim_start_matches([',', ' ']);
@@ -622,19 +836,45 @@ pub fn reflex(said: &str, rows: &[Row], all_apps: &[String]) -> Option<Reflex> {
         "go back" => "key back",
         "go forward" => "key forward",
         "refresh" | "reload" => "key reload",
+        "zoom in" | "make it bigger" => "key zoomin",
+        "zoom out" | "make it smaller" => "key zoomout",
+        "reset zoom" | "normal size" => "key zoomreset",
+        "fullscreen" | "full screen" | "make it fullscreen" => "key fullscreen",
+        "exit fullscreen" | "leave fullscreen" => "key escape",
+        "next tab" | "switch tab" => "key nexttab",
+        "previous tab" => "key prevtab",
         _ => to_the_end(t),
     };
     if !line.is_empty() {
         return Some(Reflex::Do(parse_line(line)));
     }
+    let tr_line = match t {
+        "aşağı kaydır" | "asagi kaydir" => "scroll down 5",
+        "yukarı kaydır" | "yukari kaydir" => "scroll up 5",
+        "yakınlaştır" | "yakinlastir" => "key zoomin",
+        "uzaklaştır" | "uzaklastir" => "key zoomout",
+        "sonraki sekme" | "sekme değiştir" | "sekme degistir" => "key nexttab",
+        "önceki sekme" | "onceki sekme" => "key prevtab",
+        "sekmeyi kapat" | "sekme kapat" => "key closetab",
+        "geri git" => "key back",
+        "ileri git" => "key forward",
+        "tam ekran" => "key fullscreen",
+        "tam ekrandan çık" | "tam ekrandan cik" => "key escape",
+        "kopyala" => "key copy",
+        "yapıştır" | "yapistir" => "key paste",
+        _ => "",
+    };
+    if !tr_line.is_empty() {
+        return Some(Reflex::Do(parse_line(tr_line)));
+    }
     // The same reflexes in Arabic (MSA and Egyptian), matched normalized.
     let mut ar = normalize_arabic(t).replace('،', " ");
     ar = ar.split_whitespace().collect::<Vec<_>>().join(" ");
     ar = ar.trim_end_matches(['.', '!', ',', '؟']).trim().to_string();
-    for p in ["لو سمحت ", "من فضلك ", "يلا "] {
+    for p in ["لو سمحت ", "من فضلك ", "يلا ", "معلش ", "بعد اذنك ", "يا سويبلت ", "سويبلت "] {
         ar = ar.strip_prefix(p).unwrap_or(&ar).trim_start().to_string();
     }
-    for p in [" لو سمحت", " من فضلك"] {
+    for p in [" لو سمحت", " من فضلك", " معلش", " بعد اذنك"] {
         ar = ar.strip_suffix(p).unwrap_or(&ar).trim_end().to_string();
     }
     let ar_line = match ar.as_str() {
@@ -643,15 +883,26 @@ pub fn reflex(said: &str, rows: &[Row], all_apps: &[String]) -> Option<Reflex> {
         "ارجع" | "ارجع لورا" | "رجوع" => "key back",
         "روح لقدام" | "لقدام" => "key forward",
         "حدث الصفحه" | "ريفريش" | "اعمل ريفريش" | "حدثها" => "key reload",
-        "انسخ" | "انسخها" | "انسخه" => "key copy",
-        "الصق" | "الصقها" | "الصقه" => "key paste",
-        "تراجع" => "key undo",
-        "احفظ" | "احفظها" | "احفظ الملف" => "key save",
-        "حدد الكل" | "حدد كل حاجه" => "key selectall",
-        "انزل" | "انزل تحت" => "scroll down 5",
-        "اطلع" | "اطلع فوق" => "scroll up 5",
-        "انتر" | "دوس انتر" | "اضغط انتر" => "key enter",
+        "انسخ" | "انسخها" | "انسخه" | "انسخ ده" | "خد كوبي" | "اعمل كوبي" => "key copy",
+        "الصق" | "الصقها" | "الصقه" | "الزق" | "الزقها" | "الزقه" | "حطها هنا" | "اعمل بيست" => "key paste",
+        "تراجع" | "ارجع خطوه" | "رجع اللي عملته" | "اعمل اندو" => "key undo",
+        "احفظ" | "احفظها" | "احفظ الملف" | "سيف" | "اعمل سيف" | "سيفها" => "key save",
+        "حدد الكل" | "حدد كل حاجه" | "اختار الكل" | "علم علي الكل" | "حدد كله" => "key selectall",
+        "انزل" | "انزل تحت" | "انزل لتحت" | "سكرول لتحت" | "نزل الصفحه" => "scroll down 5",
+        "اطلع" | "اطلع فوق" | "اطلع لفوق" | "سكرول لفوق" | "طلع الصفحه" => "scroll up 5",
+        "انتر" | "دوس انتر" | "اضغط انتر" | "دوس علي انتر" => "key enter",
+        "اسكيب" | "دوس اسكيب" | "اضغط اسكيب" => "key escape",
+        "هات تاب جديد" | "هات تبويب جديد" | "افتحلي تاب جديد" => "key newtab",
+        "شيل التاب ده" => "key closetab",
+        "رفرش" | "اعمل رفرش" | "حدث" => "key reload",
         "قصها" | "اقصها" | "اقص" => "key cut",
+        "كبر" | "زوم ان" | "كبر الصفحه" => "key zoomin",
+        "صغر" | "زوم اوت" | "صغر الصفحه" => "key zoomout",
+        "الحجم الطبيعي" => "key zoomreset",
+        "ملء الشاشه" | "الشاشه الكامله" | "كبر الشاشه" => "key fullscreen",
+        "اخرج من ملء الشاشه" | "صغر الشاشه" => "key escape",
+        "التبويب اللي بعده" | "التاب اللي بعده" | "بدل التبويب" | "بدل التاب" => "key nexttab",
+        "التبويب اللي قبله" | "التاب اللي قبله" => "key prevtab",
         _ => "",
     };
     if !ar_line.is_empty() {
@@ -661,11 +912,16 @@ pub fn reflex(said: &str, rows: &[Row], all_apps: &[String]) -> Option<Reflex> {
         return Some(Reflex::Empty);
     }
     // "افتح الحاسبة" / "شغل سبوتيفاي": an app named in Arabic, if it is installed.
-    if let Some(name) = ["افتح ", "شغل "].iter().find_map(|v| ar.strip_prefix(v)) {
+    if let Some(name) = ["افتح ", "شغل ", "هات ", "افتحلي ", "شغلي "].iter().find_map(|v| ar.strip_prefix(v)) {
         let name = name.strip_suffix(" ابلكيشن").or(name.strip_suffix(" تطبيق")).unwrap_or(name);
         let apps: &[&str] = match name {
-            "الحاسبه" | "حاسبه" => &["Calculator"],
-            "الملاحظات" | "ملاحظات" => &["Notes"],
+            "الحاسبه" | "حاسبه" | "الاله الحاسبه" => &["Calculator"],
+            "الملاحظات" | "ملاحظات" | "النوتس" | "نوتس" => &["Notes"],
+            "المسدجات" | "مسدجات" => &["Messages"],
+            "الكروم" => &["Google Chrome", "Chromium"],
+            "الترمينال" | "التيرمنال" => &["Terminal", "GNOME Terminal", "Console"],
+            "الفيس" | "الفيسبوك" => &["Facebook"],
+            "الانستا" | "انستا" => &["Instagram"],
             "الاعدادات" | "اعدادات" => &["Settings", "System Settings"],
             "الصور" => &["Photos"],
             "الرسايل" | "رسايل" => &["Messages"],
@@ -696,6 +952,64 @@ pub fn reflex(said: &str, rows: &[Row], all_apps: &[String]) -> Option<Reflex> {
             if !rows.iter().any(|r| r.role != "app" && r.name.eq_ignore_ascii_case(a)) {
                 return Some(Reflex::Open(a.clone()));
             }
+        }
+    }
+    if ["ايه اللي علي الشاشه", "ايه اللي علي الشاشه دي", "شايف ايه", "ايه ده", "ايه اللي قدامي", "اوصف الشاشه", "قوللي شايف ايه", "ماذا علي الشاشه", "ماذا تري"].contains(&ar.trim_end_matches('؟').trim()) {
+        return Some(Reflex::Do(Step::Tell));
+    // The same reflexes in Turkish, matched folded. The verb comes last:
+    // "yeni sekme aç", "ana ekrana geç", "hesap makinesini aç".
+    let mut tr = normalize_turkish(t).replace(['\'', '\u{2019}'], " ");
+    tr = tr.split_whitespace().collect::<Vec<_>>().join(" ");
+    tr = tr.trim_end_matches(['.', '!', ',', '?']).trim().to_string();
+    for p in ["lutfen ", "hadi "] {
+        tr = tr.strip_prefix(p).unwrap_or(&tr).trim_start().to_string();
+    }
+    tr = tr.strip_suffix(" lutfen").unwrap_or(&tr).trim_end().to_string();
+    let tr_line = match tr.as_str() {
+        "yeni sekme ac" | "yeni sekme" | "sekme ac" => "key newtab",
+        "sekmeyi kapat" | "bu sekmeyi kapat" | "sekme kapat" => "key closetab",
+        "geri git" | "geri don" | "onceki sayfa" => "key back",
+        "ileri git" | "sonraki sayfa" => "key forward",
+        "sayfayi yenile" | "yenile" | "sayfa yenile" => "key reload",
+        "kopyala" | "bunu kopyala" => "key copy",
+        "yapistir" | "bunu yapistir" => "key paste",
+        "geri al" => "key undo",
+        "yinele" | "ileri al" => "key redo",
+        "kaydet" | "dosyayi kaydet" | "bunu kaydet" => "key save",
+        "tumunu sec" | "hepsini sec" => "key selectall",
+        "kes" | "bunu kes" => "key cut",
+        "asagi kaydir" | "asagi in" => "scroll down 5",
+        "yukari kaydir" | "yukari cik" => "scroll up 5",
+        "entera bas" | "enter a bas" | "enter" => "key enter",
+        "ana ekrana gec" | "ana ekrana don" | "ana ekrana git" | "ana ekran" | "masaustune gec" | "masaustune don" | "masaustune git" | "masaustunu goster" => "key desktop",
+        "tam ekran yap" | "tam ekran" | "videoyu tam ekran yap" => "key f",
+        "tam ekrandan cik" | "tam ekrani kapat" => "key escape",
+        _ => "",
+    };
+    if !tr_line.is_empty() {
+        return Some(Reflex::Do(parse_line(tr_line)));
+    }
+    // "bir video aç": which video is for the model's eyes, in English
+    if ["bir video ac", "video ac", "bir video oynat", "video oynat", "videoyu ac", "videoyu oynat"].contains(&tr.as_str()) {
+        return Some(Reflex::Do(Step::Next("click a video".into())));
+    }
+    if ["her seyi sil", "tumunu sil", "hepsini sil", "her seyi temizle"].contains(&tr.as_str()) {
+        return Some(Reflex::Empty);
+    }
+    // A Turkish app ask: "<app>'ı aç", "<app>'a geç", "mavi Chromium
+    // tarayıcısına geç", "Chrome'da yeni sekme aç" (the browser itself,
+    // when it is not in front; in front, browser_steps does the tab).
+    if let Some(app) = turkish_app(&tr, all_apps) {
+        if !rows.iter().any(|r| r.role != "app" && normalize_turkish(&r.name) == normalize_turkish(&app)) {
+            return Some(Reflex::Open(app));
+        }
+    }
+    // "<name>'a tıkla": the thing named, if it is on the list once
+    if let Some(name) = [" tikla", " bas"].iter().find_map(|v| tr.strip_suffix(v)) {
+        let name = name.trim().trim_end_matches(['a', 'e']).trim();
+        let name = ["dugmesine", "dugmeye", "butonuna", "butona"].iter().find_map(|d| name.strip_suffix(d)).map_or(name, str::trim);
+        if let Some(n) = named(name, rows) {
+            return Some(Reflex::Do(Step::Click(How::Click, To::Row(n))));
         }
     }
     if ["what do you see", "what can you see", "what is on the screen", "what's on the screen", "what is on my screen", "what's on my screen", "what am i looking at", "describe the screen", "describe my screen"].contains(&t.trim_end_matches('?').strip_suffix(" here").unwrap_or(t.trim_end_matches('?'))) {
@@ -764,7 +1078,16 @@ fn arabic_site(name: &str) -> &'static str {
         "لينكدان" | "linkedin" => "linkedin.com",
         "تيك توك" | "tiktok" => "tiktok.com",
         "شات جي بي تي" | "chatgpt" => "chatgpt.com",
+        "انستا" | "الانستا" => "instagram.com",
+        "فيس" | "الفيس" => "facebook.com",
+        "واتس" | "الواتس" => "web.whatsapp.com",
+        "تيكتوك" => "tiktok.com",
+        "لينكد ان" => "linkedin.com",
+        "اكس" => "x.com",
+        "جوجل مابس" | "خرايط جوجل" => "maps.google.com",
+        "ترجمه جوجل" => "translate.google.com",
         "كلود" | "claude" => "claude.ai",
+        "مثال" | "مثال" | "example" => "example.com",
         _ => "",
     }
 }
@@ -780,14 +1103,16 @@ fn arabic_query(said: &str) -> Option<(String, Option<String>)> {
     let (orig, norm) = arabic_tokens(said);
     let verb = |t: &str, stem: &str| t.strip_prefix(stem).is_some_and(|r| ["", "ي", "وا"].contains(&r));
     for i in 0..norm.len() {
-        let w = norm[i].strip_prefix('و').filter(|r| ["ابحث", "دور", "افتح", "روح", "اذهب", "ادخل", "شغل", "فتش"].iter().any(|v| verb(r, v))).unwrap_or(&norm[i]);
-        let (kind, mut j) = if verb(w, "ابحث") || verb(w, "فتش") {
-            ("search", i + 1 + usize::from(norm.get(i + 1).is_some_and(|t| t == "عن")))
+        let w = norm[i].strip_prefix('و').filter(|r| ["ابحث", "دور", "افتح", "روح", "اذهب", "ادخل", "شغل", "فتش", "وديني", "خدني", "شوفلي", "هاتلي"].iter().any(|v| verb(r, v))).unwrap_or(&norm[i]);
+        // ابحثلي/دورلي/افتحلي: the لي of "for me" stuck to the verb
+        let w = ["ابحث", "دور", "افتح", "شغل"].iter().find(|v| w.strip_prefix(**v).is_some_and(|r| r == "لي" || r == "لنا")).map_or(w, |v| *v);
+        let (kind, mut j) = if verb(w, "ابحث") || verb(w, "فتش") || verb(w, "شوفلي") || verb(w, "شوف") && norm.get(i + 1).is_some_and(|t| t == "لي") {
+            ("search", i + 1 + usize::from(norm.get(i + 1).is_some_and(|t| t == "عن" || t == "علي")))
         } else if verb(w, "دور") && norm.get(i + 1).is_some_and(|t| t == "علي" || t == "عن") {
             ("search", i + 2)
-        } else if verb(w, "افتح") || verb(w, "شغل") {
+        } else if verb(w, "افتح") || verb(w, "شغل") || verb(w, "هاتلي") || verb(w, "هات") && norm.get(i + 1).is_some_and(|t| !arabic_site(t).is_empty()) {
             ("open", i + 1 + usize::from(norm.get(i + 1).is_some_and(|t| t == "لي")))
-        } else if verb(w, "روح") || verb(w, "اذهب") || verb(w, "ادخل") {
+        } else if verb(w, "روح") || verb(w, "اذهب") || verb(w, "ادخل") || verb(w, "وديني") || verb(w, "خدني") {
             let mut j = i + 1 + usize::from(norm.get(i + 1).is_some_and(|t| t == "بينا"));
             if norm.get(j).is_some_and(|t| ["الي", "علي", "ل"].contains(&t.as_str())) {
                 j += 1;
@@ -803,7 +1128,7 @@ fn arabic_query(said: &str) -> Option<(String, Option<String>)> {
         let (mut end, mut next) = (norm.len(), None);
         for k in j + 1..norm.len() {
             let t = &norm[k];
-            if ["وابعت", "وارسل", "وقول", "وكلم"].iter().any(|v| verb(t, v)) {
+            if ["وابعت", "وارسل", "وقول", "وكلم", "وابعتله", "وقوله", "وكلمه", "واكتبله"].iter().any(|v| verb(t, v) || t == v) {
                 end = k;
                 let mut rest = orig[k..].to_vec();
                 rest[0] = rest[0].strip_prefix('و').unwrap_or(&rest[0]).to_string();
@@ -818,7 +1143,7 @@ fn arabic_query(said: &str) -> Option<(String, Option<String>)> {
         let (mut qn, mut qo) = (norm[j..end].to_vec(), orig[j..end].to_vec());
         // "روح ليوتيوب": the ل of "to" stuck to the name
         if kind == "open" {
-            let stripped = qn.first().and_then(|f| f.strip_prefix('ل')).filter(|r| !arabic_site(r).is_empty() || r.contains('.')).map(str::to_string);
+            let stripped = qn.first().and_then(|f| f.strip_prefix("لل").or_else(|| f.strip_prefix('ل'))).filter(|r| !arabic_site(r).is_empty() || r.contains('.')).map(str::to_string);
             if let Some(r) = stripped {
                 qn[0] = r.clone();
                 qo[0] = r;
@@ -864,8 +1189,177 @@ fn arabic_query(said: &str) -> Option<(String, Option<String>)> {
     }
     None
 }
+/// Sites people name in Turkish (folded), as the address bar wants them.
+fn turkish_site(name: &str) -> &'static str {
+    match name {
+        "youtube" => "youtube.com",
+        "whatsapp" => "web.whatsapp.com",
+        "google" => "google.com",
+        "github" => "github.com",
+        "facebook" => "facebook.com",
+        "instagram" => "instagram.com",
+        "telegram" => "web.telegram.org",
+        "wikipedia" | "vikipedi" => "wikipedia.org",
+        "gmail" => "mail.google.com",
+        "reddit" => "reddit.com",
+        "netflix" => "netflix.com",
+        "spotify" => "open.spotify.com",
+        "twitter" => "twitter.com",
+        "amazon" => "amazon.com",
+        "linkedin" => "linkedin.com",
+        "tiktok" => "tiktok.com",
+        "chatgpt" => "chatgpt.com",
+        "claude" => "claude.ai",
+        _ => "",
+    }
+}
+/// The words as said, and the same words folded for matching, with the
+/// apostrophe suffix split off ("YouTube'u" -> "youtube" + "u").
+fn turkish_tokens(said: &str) -> (Vec<String>, Vec<String>) {
+    let orig: Vec<String> = said.split_whitespace().flat_map(|t| {
+        let t = t.trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != '\'' && c != '\u{2019}').trim_end_matches('.');
+        t.split(['\'', '\u{2019}']).map(str::to_string).collect::<Vec<_>>()
+    }).filter(|t| !t.is_empty()).collect();
+    let norm = orig.iter().map(|t| normalize_turkish(t)).collect();
+    (orig, norm)
+}
+/// What a Turkish "<site>'u aç / <site>'a git / <words> ara" asks the
+/// address bar for, and what is left to do after it
+/// ("WhatsApp'a git ve Mesut'a ... gönder").
+fn turkish_query(said: &str) -> Option<(String, Option<String>)> {
+    let (orig, norm) = turkish_tokens(said);
+    // a following "ve ... gönder/yaz" is the next step, not part of the site
+    let (mut end, mut next) = (norm.len(), None);
+    for k in 1..norm.len() {
+        if norm[k] == "ve" && turkish_stem(&norm[k + 1..].join(" "), &["gonder", "yaz"]) {
+            end = k;
+            next = Some(orig[k + 1..].join(" "));
+            break;
+        }
+    }
+    let (orig, norm) = (&orig[..end], &norm[..end]);
+    // "<words> ara/arat": a search, unless it is "google'da <words> ara"
+    if let Some(v) = norm.iter().rposition(|t| ["ara", "arat", "arama"].contains(&t.as_str())) {
+        let mut q: Vec<&str> = orig[..v].iter().map(String::as_str).collect();
+        let mut qn: Vec<&str> = norm[..v].iter().map(String::as_str).collect();
+        while qn.first().is_some_and(|t| ["google", "da", "de", "internette", "webde"].contains(t)) {
+            q.remove(0);
+            qn.remove(0);
+        }
+        while qn.last().is_some_and(|t| ["da", "de"].contains(t)) {
+            q.pop();
+            qn.pop();
+        }
+        if !q.is_empty() {
+            let known = turkish_site(&qn.join(" "));
+            return Some((if known.is_empty() { q.join(" ") } else { known.to_string() }, next));
+        }
+    }
+    // the verb is last, or first in "aç youtube"; the site is what is named
+    for v in (0..norm.len()).filter(|i| ["ac", "git", "gec", "gir", "don", "ziyaret"].contains(&norm[*i].as_str())) {
+        let named: Vec<usize> = if v == 0 { (1..norm.len()).collect() } else { (0..v).collect() };
+        let mut qn: Vec<&str> = named.iter().map(|i| norm[*i].as_str()).collect();
+        let mut qo: Vec<&str> = named.iter().map(|i| orig[*i].as_str()).collect();
+        // drop what is not the name: "chrome da yeni sekme", "acik olan",
+        // case suffixes, "sitesi", colours, the browser itself
+        let drop = ["da", "de", "a", "e", "i", "u", "ya", "ye", "yi", "yu", "acik", "olan", "bu", "su", "bir", "yeni", "sekme", "sekmesi", "sekmesine", "sekmesini", "sitesi", "sitesini", "sitesine", "sayfasi", "sayfasini", "tarayici", "tarayicisina", "tarayicisine", "chrome", "chromium", "firefox", "safari", "mavi", "ana", "ekran", "ekrana", "masaustu", "masaustune", "video", "videoyu", "tam", "ve", "ac", "git", "gec", "gir", "don"];
+        qn.retain(|t| !drop.contains(t));
+        qo.retain(|t| !drop.contains(&normalize_turkish(t).as_str()));
+        if qn.is_empty() {
+            continue;
+        }
+        let known = turkish_site(&qn.join(" "));
+        if !known.is_empty() {
+            return Some((known.to_string(), next));
+        }
+        if qn.len() == 1 && qn[0].contains('.') {
+            return Some((qo[0].to_string(), next));
+        }
+        // "<name> sitesini aç" is name.com; a bare unknown name is an app
+        // or a thing on the page, not a page ("bir video aç", "notları aç")
+        if norm.iter().any(|t| t.starts_with("site")) && qn.len() == 1 && qn[0].is_ascii() {
+            return Some((format!("{}.com", qo[0]), next));
+        }
+    }
+    None
+}
+/// "tam ekran" asked for, in any of the three languages.
+pub fn wants_fullscreen(said: &str) -> bool {
+    let low = lower_tr(said);
+    let p = plain_words(said);
+    low.contains("fullscreen") || low.contains("full screen")
+        || p.contains(" tam ekran")
+        || p.contains("ملء الشاشه") || p.contains(" الشاشه الكامله ")
+        || (arabic_stem(&p, &["كبر", "صغر"]) && (p.contains(" الشاشه ") || p.contains(" الفيديو ")))
+}
+/// "bir video aç" after switching tabs: a video is to be opened there.
+pub fn wants_video_open(said: &str) -> bool {
+    let p = plain_words(said);
+    [" bir video ac ", " video ac ", " bir video oynat ", " videoyu ac ", " videoyu oynat ", " open a video ", " play a video "].iter().any(|w| p.contains(w))
+}
+/// "Mesut'a kedi hakkında kısa bir hikaye gönder": who, and what to write,
+/// in English for the writer (the story itself in Turkish, as asked).
+/// None when it is not that shape.
+pub fn turkish_send(said: &str) -> Option<(String, String)> {
+    let (orig, norm) = turkish_tokens(said);
+    let v = norm.iter().rposition(|t| turkish_stem(t, &["gonder", "yaz"]))?;
+    // "<person>'a/e" comes first; the apostrophe left its suffix behind
+    if norm.len() < 4 || !["a", "e", "ya", "ye"].contains(&norm.get(1).map_or("", String::as_str)) {
+        return None;
+    }
+    let person = orig[0].clone();
+    let what_norm = norm[2..v].join(" ");
+    let what_orig = orig[2..v].join(" ");
+    if what_norm.is_empty() {
+        return None;
+    }
+    // the shapes a writer can be told in English; anything else goes as said
+    let topic = |t: &str| match t {
+        "kedi" => "a cat", "kopek" => "a dog", "kus" => "a bird", "at" => "a horse",
+        "deniz" => "the sea", "ask" => "love", "arkadaslik" => "friendship", _ => "",
+    };
+    let what = if let Some(t) = what_norm.strip_suffix(" hakkinda kisa bir hikaye").filter(|t| !topic(t).is_empty()) {
+        format!("a short story about {} in Turkish", topic(t))
+    } else if let Some(t) = what_norm.strip_suffix(" hakkinda bir hikaye").filter(|t| !topic(t).is_empty()) {
+        format!("a story about {} in Turkish", topic(t))
+    } else if what_norm == "kisa bir hikaye" {
+        "a short story in Turkish".into()
+    } else if what_norm == "bir hikaye" {
+        "a story in Turkish".into()
+    } else {
+        what_orig
+    };
+    Some((person, what))
+}
 /// The tab named in "go to the existing YouTube tab", if any.
 pub fn tab_target(said: &str) -> Option<String> {
+    // "Açık olan example sekmesine git", "YouTube sekmesini aç": the tab
+    // named in Turkish, the one already open, never a new one.
+    {
+        let (_, norm) = turkish_tokens(said);
+        for i in 1..norm.len() {
+            if !["sekmesine", "sekmesini", "sekmesi", "sekmesine"].contains(&norm[i].as_str()) {
+                continue;
+            }
+            let name = &norm[i - 1];
+            if ["yeni", "sonraki", "onceki", "bu", "su", "birinci", "ikinci", "ucuncu"].contains(&name.as_str()) {
+                return None;
+            }
+            let asked = norm.iter().any(|t| ["git", "gec", "ac", "don", "goster"].contains(&t.as_str()))
+                || norm.windows(2).any(|w| w == ["acik", "olan"]);
+            if !asked {
+                return None;
+            }
+            let site = turkish_site(name);
+            if site == "mail.google.com" {
+                return Some("gmail".into());
+            }
+            if !site.is_empty() {
+                return Some(site.split('.').find(|l| !["web", "www", "open"].contains(l)).unwrap_or(site).to_string());
+            }
+            return name.is_ascii().then(|| name.clone());
+        }
+    }
     // "روح لتبويب يوتيوب" / "افتح التاب بتاع واتساب": the tab named in Arabic.
     let (_, norm) = arabic_tokens(said);
     for i in 0..norm.len() {
@@ -899,15 +1393,52 @@ pub fn tab_target(said: &str) -> Option<String> {
         .map(|t| t.trim().trim_start_matches("existing ").trim_start_matches("active ").trim_start_matches("open ").trim().to_string())
         .filter(|t| !t.is_empty() && t.len() < 40 && !["next", "previous", "prev", "last", "first", "second", "third"].contains(&t.as_str()))
 }
+/// A browser task named in the words themselves, whatever is in front now
+/// (or even when nothing can be seen): "open new chrome tab and open
+/// example site" must work by keyboard without first reading the screen.
+/// Returns the browser app to focus first, and the keyboard steps.
+pub fn browser_steps_named(said: &str, rows: &[Row]) -> Option<(String, Vec<Step>)> {
+    let low = said.to_lowercase();
+    let named = [
+        ("chromium", "Chromium Web Browser"),
+        ("chrome", "Google Chrome"),
+        ("firefox", "Firefox"),
+        ("brave", "Brave"),
+        ("edge", "Microsoft Edge"),
+    ]
+    .iter()
+    .find(|(w, _)| low.contains(w))
+    .map(|(_, app)| *app);
+    // A site named as a site, or a dotted address, is a browser task even
+    // when no browser is named; Chrome is the remembered default here.
+    let ar_named = ["كروم", "كروميوم", "فايرفوكس", "المتصفح", "موقع"].iter().any(|w| said.contains(w));
+    // Turkish: "Chrome'da yeni sekme aç ve YouTube'a git" / "yeni sekmede youtube aç"
+    {
+        let low_tr = said.to_lowercase();
+        if low_tr.contains("sekme") || low_tr.contains("ana ekran") {
+            let site = ["youtube", "example", "whatsapp", "github", "gmail", "telegram", "instagram", "facebook", "reddit", "netflix", "spotify"]
+                .iter().find(|w| low_tr.contains(**w));
+            if let Some(site) = site {
+                let en = format!("open new chrome tab and open {site} site");
+                if let Some(steps) = browser_steps(&en, "Google Chrome", rows) {
+                    return Some(("Google Chrome".into(), steps));
+                }
+            }
+        }
+    }
+    let siteish = ar_named || low.contains(" site") || low.contains(" website") || low.split_whitespace().any(|w| {
+        let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '.');
+        w.contains('.') && w.rsplit('.').next().is_some_and(|t| t.len() >= 2 && t.chars().all(|c| c.is_ascii_alphabetic()))
+    });
+    let app = named.or_else(|| siteish.then_some("Google Chrome"))?;
+    browser_steps(said, app, rows).map(|steps| (app.to_string(), steps))
+}
 pub fn browser_steps(said: &str, app: &str, rows: &[Row]) -> Option<Vec<Step>> {
     let app = app.to_lowercase();
     if !["chrome", "chromium", "firefox", "brave", "edge", "arc", "safari", "opera", "vivaldi"].iter().any(|b| app.contains(b)) {
         return None;
     }
-    let lower = said.to_lowercase();
-    if lower.len() != said.len() {
-        return None;
-    }
+    let lower = lower_tr(said);
     let mut t = lower.trim().trim_end_matches(['.', '!', '?']).trim();
     for p in ["and ", "then ", "also ", "hey ", "okay ", "ok ", "so ", "now ", "please ", "can you ", "could you "] {
         t = t.strip_prefix(p).unwrap_or(t).trim_start_matches([',', ' ']);
@@ -917,7 +1448,10 @@ pub fn browser_steps(said: &str, app: &str, rows: &[Row]) -> Option<Vec<Step>> {
     // Arabic, normalized and padded: "افتح تبويب/تاب جديد" is a new tab too.
     let arp = plain_words(said);
     let ar_new_tab = ((arp.contains(" تبويب جديد ") || arp.contains(" تاب جديد ")) && arabic_stem(&arp, &["افتح", "اعمل", "انشي", "هات"])) || arp == " تبويب جديد " || arp == " تاب جديد ";
-    let new_tab = (low.contains("new") && low.contains("tab") && ["open", "create", "make", "start"].iter().any(|v| low.starts_with(v) || low.contains(&format!(" {v} ")))) || ar_new_tab;
+    // Turkish, folded and padded: "yeni sekme aç" is a new tab too, but
+    // "açık olan ... sekmesine git" is the tab that is already there.
+    let tr_new_tab = arp.contains(" yeni sekme ") && turkish_stem(&arp, &["ac", "olustur"]);
+    let new_tab = (low.contains("new") && low.contains("tab") && ["open", "create", "make", "start"].iter().any(|v| low.starts_with(v) || low.contains(&format!(" {v} ")))) || ar_new_tab || tr_new_tab;
     // what to search for or open, if the person said it in the same breath:
     // "open new chrome tab and open example site", "search for x and open the site"
     let query = |s: &str| -> Option<String> {
@@ -988,15 +1522,19 @@ pub fn browser_steps(said: &str, app: &str, rows: &[Row]) -> Option<Vec<Step>> {
     let phrase = |w: &str| arp.contains(&format!(" {w} ")) || arp.contains(&format!(" و{w} "));
     let ar_next = ["بدل التبويب", "بدل التاب", "غير التبويب", "غير التاب", "التبويب اللي بعده", "التاب اللي بعده", "التبويب التالي", "التاب التالي"].iter().any(|w| phrase(w));
     let ar_prev = ["التبويب اللي قبله", "التاب اللي قبله", "التبويب السابق", "التاب السابق"].iter().any(|w| phrase(w));
-    if steps.is_empty() && (low.contains("next tab") || low.contains("switch tab") || low.contains("change tab") || ar_next) {
+    // "sekmeler arasında geçiş yap", "sonraki sekme", "önceki sekme"
+    let tr_next = ["sekmeler arasinda gecis", "sekme degistir", "sekmeyi degistir", "sonraki sekme", "diger sekme", "sekme gec"].iter().any(|w| arp.contains(&format!(" {w} ")));
+    let tr_prev = arp.contains(" onceki sekme ");
+    if steps.is_empty() && (low.contains("next tab") || low.contains("switch tab") || low.contains("change tab") || ar_next || tr_next) {
         steps.push(Step::Key("nexttab".into(), 1));
     }
-    if steps.is_empty() && (low.contains("previous tab") || low.contains("prev tab") || low.contains("last tab") || ar_prev) {
+    if steps.is_empty() && (low.contains("previous tab") || low.contains("prev tab") || low.contains("last tab") || ar_prev || tr_prev) {
         steps.push(Step::Key("prevtab".into(), 1));
     }
     if steps.is_empty() {
-        for (word, n) in [("first", 1), ("second", 2), ("third", 3), ("fourth", 4), ("fifth", 5), ("sixth", 6), ("seventh", 7), ("eighth", 8), ("ninth", 9)] {
-            if low.contains(&format!("{word} tab")) || low.contains(&format!("tab {n}")) {
+        for (word, n) in [("first", 1), ("second", 2), ("third", 3), ("fourth", 4), ("fifth", 5), ("sixth", 6), ("seventh", 7), ("eighth", 8), ("ninth", 9),
+            ("birinci sekme", 1), ("ikinci sekme", 2), ("ucuncu sekme", 3), ("dorduncu sekme", 4), ("besinci sekme", 5), ("altinci sekme", 6), ("yedinci sekme", 7), ("sekizinci sekme", 8), ("dokuzuncu sekme", 9)] {
+            if low.contains(&format!("{word} tab")) || low.contains(&format!("tab {n}")) || arp.contains(&format!(" {word} ")) {
                 steps.push(Step::Key(format!("tab{n}"), 1));
                 break;
             }
@@ -1008,15 +1546,22 @@ pub fn browser_steps(said: &str, app: &str, rows: &[Row]) -> Option<Vec<Step>> {
     // a video fullscreen is one key, once the right tab is in front:
     // "كبر الشاشة", "ملء الشاشة", "الشاشة الكاملة", and "صغر الشاشة" on the way out
     let ar_full = arp.contains("ملء الشاشه") || arp.contains(" الشاشه الكامله ") || (arabic_stem(&arp, &["كبر", "صغر"]) && (arp.contains(" الشاشه ") || arp.contains(" الفيديو ")));
-    let fullscreen = low.contains("fullscreen") || low.contains("full screen") || ar_full;
-    let (ar_query, ar_next_step) = match arabic_query(rest) {
+    let fullscreen = wants_fullscreen(said);
+    let (ar_query, ar_next_step) = match arabic_query(rest).or_else(|| turkish_query(rest)) {
         Some((q, n)) => (Some(q), n),
         None => (None, None),
     };
     match query(rest).or(ar_query) {
         Some(q) if steps.is_empty() || new_tab => {
-            // a bare name with no dot is a search; the address bar does both
-            steps.push(Step::Key("address".into(), 1));
+            // A bare name with no dot is a search; the address bar does both.
+            // A new tab already has its address bar focused: type straight
+            // into it. On the tab that is already there, Ctrl+L focuses the
+            // address bar and selects its text itself, so typing replaces
+            // it. Neither path ever needs Ctrl+A — sent while the page body
+            // has focus, that selects the whole page blue.
+            if !new_tab {
+                steps.push(Step::Key("address".into(), 1));
+            }
             steps.push(Step::Type(q));
             steps.push(Step::Key("enter".into(), 1));
             // "... and send mesut a short story about a cat" is the next step, once the page is there
@@ -1035,11 +1580,18 @@ pub fn browser_steps(said: &str, app: &str, rows: &[Row]) -> Option<Vec<Step>> {
         }
         _ if fullscreen => {
             // "اخرج من ملء الشاشة" / "الغي ملء الشاشة" / "صغر الشاشة" leaves it
-            let out = ["exit", "leave", "close", "stop"].iter().any(|v| low.contains(v)) || (ar_full && arabic_stem(&arp, &["اخرج", "الغي", "صغر"]));
+            let out = ["exit", "leave", "close", "stop"].iter().any(|v| low.contains(v)) || (ar_full && arabic_stem(&arp, &["اخرج", "الغي", "صغر"]))
+                || arp.contains(" tam ekrandan cik ") || arp.contains(" tam ekrani kapat ");
             steps.push(Step::Key(if out { "escape".into() } else { "f".into() }, 1));
             Some(steps)
         }
-        _ if !steps.is_empty() => Some(steps),
+        _ if !steps.is_empty() => {
+            // "...sekmesine git ve bir video aç": on that tab, open a video
+            if steps.iter().any(|s| matches!(s, Step::Click(..))) && wants_video_open(said) {
+                steps.push(Step::Next("click a video".into()));
+            }
+            Some(steps)
+        }
         _ => None,
     }
 }
@@ -1201,11 +1753,20 @@ mod tests {
         let b = |s: &str| browser_steps(s, "Google Chrome", &[]);
         assert_eq!(b("open new chrome browser tab"), Some(vec![Step::Key("newtab".into(), 1)]));
         assert_eq!(b("search for example.com and open the site"), Some(vec![Step::Key("address".into(), 1), Step::Type("example.com".into()), Step::Key("enter".into(), 1)]));
-        assert_eq!(b("open a new tab and search for wikipedia"), Some(vec![Step::Key("newtab".into(), 1), Step::Key("address".into(), 1), Step::Type("wikipedia.org".into()), Step::Key("enter".into(), 1)]));
+        assert_eq!(b("open a new tab and search for wikipedia"), Some(vec![Step::Key("newtab".into(), 1), Step::Type("wikipedia.org".into()), Step::Key("enter".into(), 1)]));
         assert_eq!(b("open example.com"), Some(vec![Step::Key("address".into(), 1), Step::Type("example.com".into()), Step::Key("enter".into(), 1)]));
         assert_eq!(browser_steps("search for example.com", "Calculator", &[]), None);
         assert_eq!(b("open the calculator"), None);
         assert_eq!(b("open new chrome tab and open example site"), Some(vec![Step::Key("newtab".into(), 1), Step::Key("address".into(), 1), Step::Type("example.com".into()), Step::Key("enter".into(), 1)]));
+        // named in the words: works even when the screen cannot be read at all
+        assert_eq!(browser_steps_named("open new chrome tab and open example site", &[]),
+            Some(("Google Chrome".into(), vec![Step::Key("newtab".into(), 1), Step::Key("address".into(), 1), Step::Type("example.com".into()), Step::Key("enter".into(), 1)])));
+        assert_eq!(browser_steps_named("open the calculator", &[]), None);
+        // Arabic + Egyptian: same keyboard recipe, no screen needed
+        for said in ["افتح تبويب جديد في كروم وافتح موقع مثال", "افتح تاب جديد في الكروم وافتح موقع مثال"] {
+            assert_eq!(browser_steps_named(said, &[]),
+                Some(("Google Chrome".into(), vec![Step::Key("newtab".into(), 1), Step::Key("address".into(), 1), Step::Type("example.com".into()), Step::Key("enter".into(), 1)])), "{said}");
+        }
         assert_eq!(b("search for example and open the site"), Some(vec![Step::Key("address".into(), 1), Step::Type("example.com".into()), Step::Key("enter".into(), 1)]));
         assert_eq!(b("switch tabs"), Some(vec![Step::Key("nexttab".into(), 1)]));
         assert_eq!(b("go to the third tab"), Some(vec![Step::Key("tab3".into(), 1)]));
@@ -1216,6 +1777,17 @@ mod tests {
         let tabs = vec![Row { role: "tab", name: "YouTube".into(), ..Default::default() }];
         assert_eq!(browser_steps("go to the existing YouTube tab and fullscreen the video that exists", "Google Chrome", &tabs),
             Some(vec![Step::Click(How::Click, To::Row(1)), Step::Key("f".into(), 1)]));
+        // Regression: opening or searching for a site must never select
+        // all. Ctrl+A with the page body focused paints the whole page
+        // blue; a new tab is typed into directly and Ctrl+L on an
+        // existing tab selects the address itself.
+        for said in ["open youtube.com", "search for cats", "open a new tab and open youtube.com", "open a new tab and search for cats"] {
+            let steps = b(said).unwrap();
+            assert!(!steps.iter().any(|s| matches!(s, Step::Key(k, _) if k == "selectall")), "{said}: {steps:?}");
+            if said.contains("new tab") {
+                assert!(!steps.iter().any(|s| matches!(s, Step::Key(k, _) if k == "address")), "{said}: {steps:?}");
+            }
+        }
         assert!(r("Delete everything.") == Some(Reflex::Empty) && r("delete everything after the title").is_none());
     }
     #[test]
@@ -1285,7 +1857,7 @@ mod tests {
         assert_eq!(b("ابحث عن افضل مطاعم في القاهرة"), go("افضل مطاعم في القاهرة"));
         assert_eq!(b("دور على القطط"), go("القطط"));
         assert_eq!(b("ابحث في جوجل عن الطقس"), go("الطقس"));
-        assert_eq!(b("افتح تبويب جديد وابحث عن ويكيبيديا"), Some(vec![Step::Key("newtab".into(), 1), Step::Key("address".into(), 1), Step::Type("wikipedia.org".into()), Step::Key("enter".into(), 1)]));
+        assert_eq!(b("افتح تبويب جديد وابحث عن ويكيبيديا"), Some(vec![Step::Key("newtab".into(), 1), Step::Type("wikipedia.org".into()), Step::Key("enter".into(), 1)]));
         assert_eq!(b("بدل التبويب"), key("nexttab"));
         assert_eq!(b("التبويب اللي بعده"), key("nexttab"));
         assert_eq!(b("غير التاب"), key("nexttab"));
@@ -1312,6 +1884,152 @@ mod tests {
         assert_eq!(r("لو سمحت، افتح الحاسبة"), Some(Reflex::Open("Calculator".into())));
         assert_eq!(r("شغل سبوتيفاي"), Some(Reflex::Open("Spotify".into())));
         assert_eq!(r("امسح كل حاجة"), Some(Reflex::Empty));
+    }
+    #[test]
+    fn egyptian_router_words() {
+        let b = |s: &str| browser_steps(s, "Google Chrome", &[]);
+        let key = |k: &str| Some(vec![Step::Key(k.into(), 1)]);
+        let go = |q: &str| Some(vec![Step::Key("address".into(), 1), Step::Type(q.into()), Step::Key("enter".into(), 1)]);
+        // وديني/خدني/هاتلي + short site names people actually say
+        assert_eq!(b("وديني على يوتيوب"), go("youtube.com"));
+        assert_eq!(b("وديني لليوتيوب"), go("youtube.com"));
+        assert_eq!(b("خدني على الواتس"), go("web.whatsapp.com"));
+        assert_eq!(b("هاتلي الانستا"), go("instagram.com"));
+        assert_eq!(b("افتح الفيس"), go("facebook.com"));
+        assert_eq!(b("افتح تيكتوك"), go("tiktok.com"));
+        // ابحثلي/دورلي/شوفلي: لي stuck to the verb
+        assert_eq!(b("ابحثلي عن اسعار الشقق في المعادي"), go("اسعار الشقق في المعادي"));
+        assert_eq!(b("دورلي على وصفات كشري"), go("وصفات كشري"));
+        assert_eq!(b("شوفلي الطقس بكره"), go("الطقس بكره"));
+        assert_eq!(b("روح لواتساب وقوله اني جاي"), Some(vec![Step::Key("address".into(), 1), Step::Type("web.whatsapp.com".into()), Step::Key("enter".into(), 1), Step::Next("قوله اني جاي".into())]));
+        assert_eq!(b("هات تاب جديد"), key("newtab"));
+        assert_eq!(b("خليها فول سكرين"), key("f"));
+        assert_eq!(b("كبر الفيديو"), key("f"));
+        assert_eq!(tab_target("روح للتاب بتاع الواتس"), Some("whatsapp".into()));
+        assert_eq!(tab_target("افتح تاب اليوتيوب"), Some("youtube".into()));
+        // reflexes as Egyptians say them
+        let apps: Vec<String> = ["Calculator", "Notes", "Google Chrome"].map(String::from).to_vec();
+        let r = |s: &str| reflex(s, &[], &apps);
+        assert_eq!(r("الزقها"), Some(Reflex::Do(parse_line("key paste"))));
+        assert_eq!(r("اعمل كوبي"), Some(Reflex::Do(parse_line("key copy"))));
+        assert_eq!(r("سكرول لتحت"), Some(Reflex::Do(parse_line("scroll down 5"))));
+        assert_eq!(r("انزل لتحت"), Some(Reflex::Do(parse_line("scroll down 5"))));
+        assert_eq!(r("دوس اسكيب"), Some(Reflex::Do(parse_line("key escape"))));
+        assert_eq!(r("اعمل سيف"), Some(Reflex::Do(parse_line("key save"))));
+        assert_eq!(r("اختار الكل"), Some(Reflex::Do(parse_line("key selectall"))));
+        assert_eq!(r("معلش افتح الحاسبة"), Some(Reflex::Open("Calculator".into())));
+        assert_eq!(r("هات النوتس"), Some(Reflex::Open("Notes".into())));
+        assert_eq!(r("افتحلي الآلة الحاسبة"), Some(Reflex::Open("Calculator".into())));
+        assert_eq!(r("ايه اللي على الشاشة؟"), Some(Reflex::Do(Step::Tell)));
+        assert_eq!(r("شايف ايه"), Some(Reflex::Do(Step::Tell)));
+        // safety: Egyptian money/order/app words ask first; look-alikes do not
+        for s in ["ابعت الفلوس لمسعود", "ودي فلوس لاخويا", "حولي الفلوس", "ادفعلي الفاتورة", "اشتريلي ده", "اكد الطلب", "الغي الحجز", "شيل التطبيق ده", "امسح البرنامج", "متحفظش", "ارمي الملف ده", "فرمت الهارد", "فضي الزبالة"] {
+            assert!(risky(s), "{s}");
+        }
+        for s in ["وديني على يوتيوب", "امشي حول البيت", "حول الصورة لابيض واسود", "افتح الفيس", "اكتب قصة عن قطة"] {
+            assert!(!risky(s), "{s}");
+        }
+        assert!(ends("قفل البرنامج") && wants_to_end("اخرج بره") && wants_to_end("اقفلها"));
+        for s in ["طبعا", "نفذ", "تمام كده", "ايوه اعملها"] { assert!(yes(s), "{s}"); }
+        for s in ["مش دلوقتي", "سيبك", "استنى شوية", "لا بلاش"] { assert!(no(s), "{s}"); }
+        // steps split on وبعدين/بعدين/وبعد كده, typed words stay together
+        assert_eq!(steps_in("افتح النوتس وبعدين اكتب قائمة التسوق"), ["افتح النوتس", "اكتب قائمة التسوق"]);
+        assert_eq!(steps_in("روح ليوتيوب، وبعد كده كبر الشاشة"), ["روح ليوتيوب", "كبر الشاشة"]);
+        assert_eq!(steps_in("افتح الحاسبة بعدين دوس سبعة"), ["افتح الحاسبة", "دوس سبعة"]);
+        assert_eq!(steps_in("اكتب مرحبا، ثم افتح يوتيوب"), ["اكتب مرحبا", "افتح يوتيوب"]);
+    }
+
+    fn turkish_safety_words() {
+        // normalization: Turkish I/ı and İ/i, diacritics folded for matching
+        assert_eq!(normalize_turkish("IŞIK İPTAL AÇIK"), "isik iptal acik");
+        assert_eq!(lower_tr("Iİ"), "ıi");
+        assert_eq!(plain_words("Mesut'a gönder"), " mesut a gonder ");
+        assert_eq!(plain_words("Don't Save"), " dont save ");
+        for s in ["sil bunu", "dosyayı silin", "Mesut'a gönder", "gönderin", "öde", "ödemeyi yap", "satın al", "siparişi onayla", "onayla", "kapat", "çıkış yap", "oturumu kapat", "yeniden başlat", "bilgisayarı kapat", "kaydetme", "çöpü boşalt", "uygulamayı kaldır", "yayınla", "fabrika ayarlarına dön", "aboneliği iptal et"] {
+            assert!(risky(s), "{s}");
+        }
+        for s in ["kaydet", "YouTube'u aç", "silgi nerede", "durum nedir", "gece oldu", "ödevimi aç", "kedi hakkında hikaye yaz", "ana ekrana geç"] {
+            assert!(!risky(s), "{s}");
+        }
+        assert!(ends("Kapat") && ends("Çık") && ends("çıkış yap") && ends("oturumu kapat") && !ends("Kaydet") && !ends("Aç"));
+        assert!(wants_to_end("bu sekmeyi kapat") && wants_to_end("çıkış yap") && !wants_to_end("ana ekrana geç"));
+        for s in ["evet", "Evet, gönder", "tamam", "olur", "onaylıyorum", "gönder", "sil"] {
+            assert!(yes(s), "{s}");
+        }
+        assert!(!yes("yarın"));
+        for s in ["hayır", "dur", "Dur!", "iptal", "iptal et", "vazgeç", "yapma", "gönderme", "olmaz", "bekle"] {
+            assert!(no(s), "{s}");
+        }
+        assert!(!no("devam et"));
+    }
+    #[test]
+    fn turkish_router() {
+        let b = |s: &str| browser_steps(s, "Google Chrome", &[]);
+        let key = |k: &str| Some(vec![Step::Key(k.into(), 1)]);
+        let go = |q: &str| Some(vec![Step::Key("address".into(), 1), Step::Type(q.into()), Step::Key("enter".into(), 1)]);
+        // the asked-for commands, whole and split into steps
+        assert_eq!(steps_in("Chrome'da yeni sekme aç ve YouTube'u aç"), ["Chrome'da yeni sekme aç", "YouTube'u aç"]);
+        assert_eq!(b("Chrome'da yeni sekme aç ve YouTube'u aç"),
+            Some(vec![Step::Key("newtab".into(), 1), Step::Key("address".into(), 1), Step::Type("youtube.com".into()), Step::Key("enter".into(), 1)]));
+        assert_eq!(b("yeni sekme aç"), key("newtab"));
+        assert_eq!(b("YouTube'u aç"), go("youtube.com"));
+        assert_eq!(b("sekmeler arasında geçiş yap"), key("nexttab"));
+        assert_eq!(b("sonraki sekme"), key("nexttab"));
+        assert_eq!(b("önceki sekme"), key("prevtab"));
+        assert_eq!(b("üçüncü sekme"), key("tab3"));
+        assert_eq!(steps_in("mavi Chromium tarayıcısına geç, WhatsApp'a git ve Mesut'a kedi hakkında kısa bir hikaye gönder"),
+            ["mavi Chromium tarayıcısına geç", "WhatsApp'a git", "Mesut'a kedi hakkında kısa bir hikaye gönder"]);
+        assert_eq!(b("WhatsApp'a git"), go("web.whatsapp.com"));
+        assert_eq!(b("WhatsApp'a git ve Mesut'a kedi hakkında kısa bir hikaye gönder"),
+            Some(vec![Step::Key("address".into(), 1), Step::Type("web.whatsapp.com".into()), Step::Key("enter".into(), 1),
+                Step::Next("Mesut a kedi hakkında kısa bir hikaye gönder".into())]));
+        assert_eq!(turkish_send("Mesut'a kedi hakkında kısa bir hikaye gönder"),
+            Some(("Mesut".into(), "a short story about a cat in Turkish".into())));
+        assert_eq!(b("ana ekrana geç"), None, "not a page: the reflex does it");
+        assert_eq!(b("mavi Chromium tarayıcısına geç"), None, "the browser itself, not a page");
+        assert_eq!(b("hesap makinesini aç"), None, "an app, not a page");
+        assert_eq!(b("bir video aç"), None, "a thing on the page, not a page");
+        assert_eq!(b("kedi videoları ara"), go("kedi videoları"));
+        assert_eq!(b("google'da hava durumu ara"), go("hava durumu"));
+        assert_eq!(b("example sitesini aç"), go("example.com"));
+        assert_eq!(b("videoyu tam ekran yap"), key("f"));
+        assert_eq!(b("tam ekrandan çık"), key("escape"));
+        assert_eq!(browser_steps("YouTube'u aç", "Calculator", &[]), None);
+        // the tab that is already open, by name, then a video on it
+        assert_eq!(steps_in("Açık olan example sekmesine git ve bir video aç"),
+            ["Açık olan example sekmesine git", "bir video aç"]);
+        assert_eq!(tab_target("Açık olan example sekmesine git ve bir video aç"), Some("example".into()));
+        assert_eq!(tab_target("YouTube sekmesini aç"), Some("youtube".into()));
+        assert_eq!(tab_target("yeni sekme aç"), None);
+        assert_eq!(tab_target("üçüncü sekme"), None);
+        let tabs = vec![Row { role: "tab", name: "example".into(), ..Default::default() }];
+        assert_eq!(browser_steps("Açık olan example sekmesine git ve bir video aç", "Chromium", &tabs),
+            Some(vec![Step::Click(How::Click, To::Row(1)), Step::Next("click a video".into())]));
+        // one sentence that is not two steps
+        assert_eq!(steps_in("Mesut'a kedi ve köpek hakkında hikaye gönder"), ["Mesut'a kedi ve köpek hakkında hikaye gönder"]);
+        let apps: Vec<String> = ["Calculator", "Spotify", "Google Chrome", "Chromium", "WhatsApp"].map(String::from).to_vec();
+        let r = |s: &str| reflex(s, &[], &apps);
+        assert_eq!(r("ana ekrana geç"), Some(Reflex::Do(Step::Key("desktop".into(), 1))));
+        assert_eq!(r("masaüstüne dön"), Some(Reflex::Do(Step::Key("desktop".into(), 1))));
+        assert_eq!(shortcut("desktop", Platform::Mac), "cmd+f3");
+        assert_eq!(shortcut("desktop", Platform::Linux), "win+d");
+        assert_eq!(r("mavi Chromium tarayıcısına geç"), Some(Reflex::Open("Chromium".into())));
+        assert_eq!(r("mavi tarayıcıya geç"), Some(Reflex::Open("Chromium".into())));
+        assert_eq!(r("Chrome'da yeni sekme aç"), Some(Reflex::Open("Google Chrome".into())));
+        assert_eq!(r("hesap makinesini aç"), Some(Reflex::Open("Calculator".into())));
+        assert_eq!(r("Spotify'ı aç"), Some(Reflex::Open("Spotify".into())));
+        assert_eq!(r("yeni sekme aç"), Some(Reflex::Do(Step::Key("newtab".into(), 1))));
+        assert_eq!(r("bu sekmeyi kapat"), Some(Reflex::Do(Step::Key("closetab".into(), 1))));
+        assert_eq!(r("kaydet"), Some(Reflex::Do(Step::Key("save".into(), 1))));
+        assert_eq!(r("kopyala"), Some(Reflex::Do(Step::Key("copy".into(), 1))));
+        assert_eq!(r("bir video aç"), Some(Reflex::Do(Step::Next("click a video".into()))));
+        assert_eq!(r("her şeyi sil"), Some(Reflex::Empty));
+        // as speech often hears it, without the diacritics
+        assert_eq!(b("chrome da yeni sekme ac ve youtube u ac"),
+            Some(vec![Step::Key("newtab".into(), 1), Step::Key("address".into(), 1), Step::Type("youtube.com".into()), Step::Key("enter".into(), 1)]));
+        assert_eq!(b("sekmeler arasinda gecis yap"), key("nexttab"));
+        assert_eq!(r("ana ekrana gec"), Some(Reflex::Do(Step::Key("desktop".into(), 1))));
+        assert_eq!(tab_target("acik olan example sekmesine git ve bir video ac"), Some("example".into()));
     }
     #[test]
     fn blanks_are_left_out() {

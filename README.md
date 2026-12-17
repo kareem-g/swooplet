@@ -202,6 +202,7 @@ This needs the engine ([llama.cpp](https://github.com/ggml-org/llama.cpp)) in `a
 - [Earlybird-29M](https://huggingface.co/sahilmahendrakar/Earlybird-29M) for live words, made from Moonshine by Useful Sensors (MIT)
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) and [Tauri](https://tauri.app) (MIT, Apache 2.0)
 - [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache 2.0), the voice in the video
+- Freefall and MiniSkydive, whose agent-cursor and guide-highlight design inspired Swooplet's glass cursor and pointing marks (see [docs/NOTICES.md](docs/NOTICES.md))
 - The training data: GroundCUA, Screen2AX-Task, AgentNet, LibriTTS-R and VCTK, and Piper for made-up voices
 
 ## Licence

@@ -230,7 +230,7 @@ fn walk(e: &El, names: &CFArray<CFString>, view: &Rect, deep: u32, inside: &str,
         "AXCheckBox" | "AXSwitch" => (kind, name, value) = ("checkbox", named(&[2, 3, 9]), state()),
         "AXLink" => (kind, name) = ("link", named(&[2, 3, 9, 4])),
         "AXTextField" | "AXTextArea" | "AXComboBox" => {
-            kind = if sub == "AXSearchField" { "search field" } else { "field" };
+            kind = if sub == "AXSecureTextField" { "password field" } else if sub == "AXSearchField" { "search field" } else { "field" };
             name = named(&[2, 3, 8, 9]);
             let secret = sub == "AXSecureTextField"; // passwords are never read
             value = if secret { String::new() } else { Some(t(4)).filter(|s| !s.trim().is_empty()).unwrap_or("empty".into()) };
@@ -372,6 +372,10 @@ fn code(key: &str) -> Option<u16> {
         "home" => 115, "pageup" => 116, "forwarddelete" | "del" => 117, "end" => 119, "pagedown" => 121, "left" => 123, "right" => 124, "down" => 125, "up" => 126,
         _ => return None,
     })
+}
+/// The select-all chord, however it was spelled on its way here.
+fn is_select_all(k: &str) -> bool {
+    matches!(k.trim().to_lowercase().replace(' ', "").as_str(), "cmd+a" | "ctrl+a" | "command+a" | "control+a" | "selectall")
 }
 fn press(keys: &str) -> Result<(), String> {
     let mut flags = CGEventFlags::empty();
@@ -640,6 +644,7 @@ impl Native {
         s.menus = self.menus_of(pid, &e);
         if let Some(w) = window_of(&e) {
             s.title = w.text("AXTitle");
+            s.edited = w.get("AXDocumentEdited").as_ref().and_then(number) == Some(1.0);
             let found = read_window(&w, Instant::now() + Duration::from_millis(700));
             s.items = found.items;
             *self.places.borrow_mut() = found.places;
@@ -731,6 +736,15 @@ impl Native {
                 let field = self.target().and_then(|a| El::app(a.processIdentifier()).el("AXFocusedUIElement")).is_some_and(|e| matches!(e.text("AXRole").as_str(), "AXTextArea" | "AXTextField" | "AXComboBox"));
                 type_text(t, *soft, if field { 12 } else { 1 })
             }
+            Act::Key(k, n) if is_select_all(k) && !self.focused_field() => {
+                // No text field verified to hold the keyboard: cmd+a
+                // would select the whole page blue. Never send it;
+                // collapse any selection an earlier step left behind.
+                press("escape")?;
+                press("right")?;
+                press("left")?;
+                Err("I did not select all: no text field has the keyboard, so that would have selected the whole page. Click the field first".into())
+            }
             Act::Key(k, n) => {
                 for _ in 0..*n {
                     press(k)?;
@@ -740,6 +754,11 @@ impl Native {
             Act::Set(r, v) => self.set(r, v),
             Act::Window(w) => self.window(w),
         }
+    }
+    /// Is a text field verified to hold the keyboard right now? Only
+    /// then may a select-all chord be sent.
+    fn focused_field(&self) -> bool {
+        self.target().and_then(|a| El::app(a.processIdentifier()).el("AXFocusedUIElement")).is_some_and(|e| matches!(e.text("AXRole").as_str(), "AXTextArea" | "AXTextField" | "AXComboBox" | "AXSearchField"))
     }
     fn front_window(&self) -> Result<El, String> {
         self.target().map(|f| El::app(f.processIdentifier())).and_then(|a| window_of(&a)).ok_or_else(|| "No window is open".to_string())
@@ -817,12 +836,41 @@ impl Native {
                 Err(format!("{} has no {v}", r.name))
             }
             _ => {
-                if !e.set("AXFocused", &CFBoolean::true_value().as_CFType()) {
-                    click(How::Click, at.middle().0, at.middle().1)?;
+                // Semantically first, no keyboard at all.
+                if e.can_set("AXValue") && e.set("AXValue", &CFString::new(v).as_CFType()) && e.text("AXValue") == v {
+                    return Ok(());
                 }
-                std::thread::sleep(Duration::from_millis(40));
+                // Cmd+A only once this very field is verified focused.
+                // Setting AXFocused, or a click that landed on the page,
+                // used to be enough — and the chord then selected the
+                // whole page blue. Focus, verify; click, verify again;
+                // if neither verifies, select nothing.
+                let verified = |this: &Self| {
+                    let until = Instant::now() + Duration::from_millis(400);
+                    loop {
+                        let focused = this.target().and_then(|a| El::app(a.processIdentifier()).el("AXFocusedUIElement"));
+                        if focused.is_some_and(|f| matches!(f.text("AXRole").as_str(), "AXTextArea" | "AXTextField" | "AXComboBox" | "AXSearchField") && f.rect() == e.rect()) {
+                            return true;
+                        }
+                        if Instant::now() >= until {
+                            return false;
+                        }
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                };
+                e.set("AXFocused", &CFBoolean::true_value().as_CFType());
+                if !verified(self) {
+                    click(How::Click, at.middle().0, at.middle().1)?;
+                    e.set("AXFocused", &CFBoolean::true_value().as_CFType());
+                    if !verified(self) {
+                        press("escape")?;
+                        press("right")?;
+                        press("left")?;
+                        return Err(format!("I could not focus {}, so I selected nothing", r.name));
+                    }
+                }
                 press("cmd+a")?;
-                type_text(v, false, 12)
+                if v.is_empty() { press("delete") } else { type_text(v, false, 12) }
             }
         }
     }

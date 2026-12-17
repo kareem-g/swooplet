@@ -17,9 +17,19 @@
     }
     return all;
   }
-  function fit() {
-    const h = Math.min(400, $("inside").offsetHeight); if (h !== high) { high = h; if (T) T.core.invoke("card_size", { height: h }); }
+  // Rust anchors the card directly above the pill from this height, so a
+  // settled card always reports it again (force), even when it is the
+  // same height as before: the pill may have moved since.
+  function fit(force = false) {
+    const h = Math.min(400, $("inside").offsetHeight); if (force || h !== high) { high = h; if (T) T.core.invoke("card_size", { height: h }); }
     $("card").scrollTop = $("card").scrollHeight;
+  }
+  // The same "remember ..." step, or the same Remembered check line,
+  // never shows twice.
+  const rememberKey = (t) => { const k = (t || "").trim().toLowerCase(); return /^(remembered:|remember that |remember |افتكر)/.test(k) ? k : null; };
+  function once(list, keyOf) {
+    const seen = new Set();
+    return list.filter((x) => { const k = keyOf(x); if (!k || !seen.has(k)) { if (k) seen.add(k); return true; } return false; });
   }
   function time() { const s = (performance.now() - from) / 1000; return s < 9.95 ? s.toFixed(1) : Math.round(s); }
   function worked(busy) {
@@ -28,18 +38,42 @@
   }
   function show(list) { open = list; $("steps").hidden = !list; $("worked").setAttribute("aria-expanded", list); fit(); }
   function paint() {
-    $("steps").replaceChildren(...steps.map((s) => { const li = make("li", { className: s.state }); li.append(make("i"), make("span", { textContent: s.text })); if (ICON[s.state]) li.firstChild.innerHTML = `<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="${ICON[s.state]}"/></svg>`; return li; })); fit();
+    const shown = once(steps, (s) => (s.state === "done" ? rememberKey(s.text) : null));
+    $("steps").replaceChildren(...shown.map((s) => { const li = make("li", { className: s.state }); li.append(make("i"), make("span", { textContent: s.text })); if (ICON[s.state]) li.firstChild.innerHTML = `<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="${ICON[s.state]}"/></svg>`; return li; })); fit();
   }
   /** c: {ask, steps} */
+  /** u: {offers: [{kind, title, notes, size_text}]} — the glass update card */
+  function update(u) {
+    const box = $("update"), offers = (u && u.offers) || [];
+    box.hidden = !offers.length;
+    if (!offers.length) { fit(); return; }
+    $("asked").hidden = true; $("worked").hidden = true; $("steps").hidden = true; $("answer").replaceChildren(); $("sources").hidden = true;
+    box.replaceChildren(...offers.map((o) => {
+      const d = make("div", { className: "offer" });
+      const notes = make("div", { className: "notes" }); notes.replaceChildren(...read(o.notes || "No notes with this update."));
+      const acts = make("div", { className: "acts" });
+      for (const [label, action] of [["Update", "update"], ["Later", "later"], ["Skip", "skip"]]) {
+        const b = make("button", { textContent: label, className: action === "update" ? "go" : "" });
+        b.onclick = () => T && T.core.invoke("update_act", { action, kind: o.kind });
+        acts.append(b);
+      }
+      d.append(make("h2", { textContent: `${o.title} is ready` }),
+        make("div", { className: "meta", textContent: `${o.size_text} · your settings and memory are kept · the old version is backed up` }),
+        notes, acts);
+      return d;
+    }));
+    fit();
+  }
   function begin(c) {
-    steps = c.steps.map((text) => ({ text, state: "later" })); from = performance.now(); high = 0;
+    $("update").hidden = true; $("worked").hidden = false;
+    steps = once(c.steps, rememberKey).map((text) => ({ text, state: "later" })); from = performance.now(); high = 0;
     $("ask").textContent = c.ask; $("asked").hidden = !c.ask; $("seen").hidden = true; $("answer").replaceChildren(); $("answer").className = ""; $("sources").hidden = true; worked(true); show(true); paint();
   }
   /** s: {at, state: now | done | wrong, text} */
   function step(s) { const x = (steps[s.at] ||= { text: "" }); x.state = s.state; if (s.text) x.text = s.text; paint(); }
   /** More steps while the person is still talking. c: {ask, steps} */
-  function more(c) { if (!steps.length) return; $("ask").textContent = c.ask; c.steps.slice(steps.length).forEach((text) => steps.push({ text, state: "later" })); paint(); }
-  function end() { steps.forEach((s) => { if (s.state === "now") s.state = "later"; }); worked(false); paint(); }
+  function more(c) { if (!steps.length) return; $("ask").textContent = c.ask; once(c.steps, rememberKey).slice(steps.length).forEach((text) => steps.push({ text, state: "later" })); paint(); }
+  function end() { steps.forEach((s) => { if (s.state === "now") s.state = "later"; }); worked(false); paint(); fit(true); }
   function answer(a) {
     $("answer").replaceChildren(...read(a.text)); $("answer").className = a.finished ? "" : "coming"; if (open && steps.length < 2) show(false); // the answer matters more than how it was found
     if (a.finished) end(); else fit();
@@ -53,7 +87,7 @@
   addEventListener("keydown", (e) => { if (e.key === "Escape" && T) T.core.invoke("hide"); });
 
   if (T) {
-    for (const [name, f] of Object.entries({ card: begin, more, step, answer, sources, end })) T.event.listen(name, (e) => f(e.payload));
+    for (const [name, f] of Object.entries({ card: begin, more, step, answer, sources, end, update })) T.event.listen(name, (e) => f(e.payload));
     T.event.listen("seen", (e) => { $("seen").onload = fit; $("seen").src = e.payload; $("seen").hidden = false; });
     // Rust sends one picture of the biggest place the panel can take; the lower part of it is what is behind it now
     let back = null;
@@ -63,6 +97,12 @@
   } else {                                           // opened in a browser: card.html#steps shows a long task
     if (parent !== window && parent.behind && Glass.use({ radius: 26, margin: 18 })) parent.behind(frameElement, Glass.behind);
     const demo = () => {
+      if (location.hash === "#update") {
+        update({ offers: [
+          { kind: "model", title: "The model abcdef1", size_text: "1.3 GB", notes: "- Hears Arabic names better\n- Faster on small laptops" },
+          { kind: "app", title: "Swooplet 0.2.0", size_text: "84 MB", notes: "- Updates itself from now on" }] });
+        return;
+      }
       if (location.hash === "#web") {
         begin({ ask: "how tall is the Eiffel Tower?", steps: [""] }); from -= 3100; step({ at: 0, state: "done", text: "Searched Wikipedia for “how tall is the Eiffel Tower?”: 3 pages" });
         answer({ text: "The Eiffel Tower is 330 metres (1,083 ft) tall.", finished: true }); sources(["Eiffel Tower", "Gustave Eiffel", "Amazon Tall Tower Observatory"].map((title) => ({ title, url: "https://en.wikipedia.org/" }))); return;

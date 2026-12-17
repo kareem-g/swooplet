@@ -2,13 +2,18 @@
 //! It writes the prompts exactly as in training, reads the model's answers and tells the host what to do.
 //! Nothing in this crate touches the screen by itself, so all of it can be tested without a computer to control.
 pub mod bird;
+pub mod context;
+pub mod dialog;
+pub mod decide;
 pub mod ears;
 pub mod flow;
+pub mod guard;
 pub mod ink;
 pub mod memory;
 pub mod mind;
 pub mod net;
 pub mod run;
 pub mod sums;
+pub mod update;
 pub mod web;
 pub mod words;

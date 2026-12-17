@@ -1,5 +1,6 @@
 //! Swooplet: a small glass popup that does what you type or say.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod cursor;
 mod engine;
 mod host;
 mod live;
@@ -22,9 +23,10 @@ use swooplet_brain::mind::{Ask, Mind, VENDORS};
 use swooplet_brain::net::Stopper;
 use swooplet_brain::web::{Page, Web};
 use swooplet_brain::run::{Act, Brain, Host, Kind, Options, Outcome, Progress, Rect, Said, Spot, Tell};
+use swooplet_brain::update;
 use swooplet_brain::words::How;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, RunEvent, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, RunEvent, State, WindowEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
@@ -33,6 +35,12 @@ const PILL: (f64, f64) = (480.0, 52.0);
 const CARD: (f64, f64) = (560.0, 400.0);
 /// Windows and Linux: room around the glass for its shadow, which is drawn by the page.
 const EDGE: f64 = if cfg!(target_os = "macos") { 0.0 } else { 18.0 };
+/// the gap between the card and the pill, in points: small and always the same
+const CARD_GAP: f64 = 10.0;
+/// How far the pill floats above the bottom of the free part of the
+/// screen. On Linux the dock sits along the bottom of the main display
+/// and covered the pill's lower edge, so it floats clear above it.
+const PILL_LIFT: f64 = if cfg!(target_os = "linux") { 80.0 } else { 24.0 };
 
 enum Job {
     /// what was typed or said, and where the person was at that moment
@@ -72,6 +80,8 @@ struct App {
     round: AtomicU64,
     /// when the person stopped everything
     halted: Mutex<Option<Instant>>,
+    /// when this sentence began, for the speech-to-first-action latency log
+    speech_at: Mutex<Option<Instant>>,
     /// when the person last made a pause, and how many sounds were asked for
     still: Mutex<Option<Instant>>,
     chimes: AtomicU64,
@@ -91,6 +101,8 @@ struct App {
     live: live::Live,
     /// the running request has its own panel
     panel: AtomicBool,
+    /// how tall the card last said it is, so it can follow the pill
+    card_height: Mutex<f64>,
     /// web search, when it is switched on
     web: Mutex<Option<Web>>,
     /// where the last answer comes from; only these pages can be opened
@@ -98,6 +110,13 @@ struct App {
     /// what was wrong with the microphone
     trouble: Mutex<String>,
     phones: Arc<phone::Phones>,
+    /// long-term memory, shared with the brain; None when its folder or
+    /// file could not be opened
+    memory: Option<Arc<Mutex<swooplet_brain::memory::Memory>>>,
+    /// update offers, skips, backups: kept in updates.json beside the settings
+    updates: Mutex<update::State>,
+    update_file: PathBuf,
+    updating: AtomicBool,
 }
 impl App {
     fn set(&self) -> Settings {
@@ -169,11 +188,67 @@ fn is_open(app: &AppHandle) -> bool {
 
 // ---------- opening and closing ----------
 
-/// The free part of the screen that has the mouse: x, y, width, height in points.
-fn room(app: &AppHandle) -> Option<(f64, f64, f64, f64)> {
-    let m = app.cursor_position().ok().and_then(|p| app.monitor_from_point(p.x, p.y).ok().flatten()).or_else(|| app.primary_monitor().ok().flatten())?;
+/// The display the popup belongs to: the chosen one, else the main one.
+/// Never the mouse's display: with the mouse on a second screen the pill
+/// (and the glass picture behind the card) landed there, and the card
+/// itself was left at that screen's top left. x, y, width, height of the
+/// free part in points, and the display's scale.
+fn anchor(app: &AppHandle) -> Option<(f64, f64, f64, f64, f64)> {
+    let want = app.try_state::<App>().map(|s| s.set().display).unwrap_or_default();
+    let chosen: Vec<i32> = want.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+    let m = app.available_monitors().unwrap_or_default().into_iter()
+        .find(|m| chosen.len() == 4 && m.position().x == chosen[0] && m.position().y == chosen[1] && m.size().width as i32 == chosen[2] && m.size().height as i32 == chosen[3])
+        .or_else(|| app.primary_monitor().ok().flatten())
+        .or_else(|| app.available_monitors().ok().and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) }))?;
     let (k, a) = (m.scale_factor(), m.work_area());
-    Some((a.position.x as f64 / k, a.position.y as f64 / k, a.size.width as f64 / k, a.size.height as f64 / k))
+    Some((a.position.x as f64 / k, a.position.y as f64 / k, a.size.width as f64 / k, a.size.height as f64 / k, k))
+}
+fn room(app: &AppHandle) -> Option<(f64, f64, f64, f64)> {
+    anchor(app).map(|(x, y, wide, high, _)| (x, y, wide, high))
+}
+/// Where the pill window sits, in physical pixels: worked out from the
+/// anchor display, never read back from the window. A window that has
+/// not been shown yet reports 0,0, and anchoring the card (or its glass
+/// picture) to that put both at the top left of the leftmost display.
+fn pill_at(app: &AppHandle) -> Option<(i32, i32, i32, i32, f64)> {
+    let (x, y, wide, high, k) = anchor(app)?;
+    Some((
+        ((x + (wide - PILL.0) / 2.0 - EDGE) * k).round() as i32,
+        ((y + high - PILL.1 - PILL_LIFT - EDGE) * k).round() as i32,
+        ((PILL.0 + 2.0 * EDGE) * k).round() as i32,
+        ((PILL.1 + 2.0 * EDGE) * k).round() as i32,
+        k,
+    ))
+}
+fn place_pill(app: &AppHandle) {
+    if let (Some(w), Some((x, y, _, _, _))) = (window(app, "pill"), pill_at(app)) {
+        let _ = w.set_position(PhysicalPosition::new(x, y));
+    }
+    // the card belongs to the pill: if it is up, it moves with it
+    if window(app, "card").is_some_and(|c| c.is_visible().unwrap_or(false)) {
+        let height = *app.state::<App>().card_height.lock().unwrap();
+        place_card(app, height);
+    }
+}
+/// Showing a window is asynchronous on Linux (the GTK work is queued on
+/// the main thread), and a move asked for before the window is mapped is
+/// dropped: the desktop then maps it at 0,0 and no Moved event ever
+/// fires to correct it. So after every show, anchor everything again
+/// once it has really landed.
+fn settle(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        for ms in [60, 200, 500] {
+            std::thread::sleep(Duration::from_millis(ms));
+            if is_open(&app) {
+                place_pill(&app);
+            }
+            anchor_card(&app);
+            if window(&app, "settings").is_some_and(|w| w.is_visible().unwrap_or(false)) {
+                place_settings(&app);
+            }
+        }
+    });
 }
 fn talk_now(app: &AppHandle, on: bool) {
     let s = app.state::<App>();
@@ -199,9 +274,7 @@ fn talk_now(app: &AppHandle, on: bool) {
 fn open(app: &AppHandle, talk: bool) {
     let Some(w) = window(app, "pill") else { return };
     let s = app.state::<App>();
-    if let Some((x, y, wide, high)) = room(app) {
-        let _ = w.set_position(LogicalPosition::new(x + (wide - PILL.0) / 2.0 - EDGE, y + high - PILL.1 - 24.0 - EDGE));
-    }
+    place_pill(app);
     if cfg!(target_os = "linux") && !is_open(app) {
         // the app in front has to be known before the popup takes its place
         let _ = s.jobs.send(Job::Open(talk));
@@ -212,6 +285,7 @@ fn open(app: &AppHandle, talk: bool) {
 fn show(app: &AppHandle, w: &WebviewWindow, talk: bool) {
     let s = app.state::<App>();
     host::show(w, true);
+    settle(app);
     if s.mind.lock().unwrap().is_err() {
         let _ = s.engine.send(()); // try again: the person may have changed something
     }
@@ -272,14 +346,19 @@ fn choose_display(app: &AppHandle, id: &str) {
         return;
     }
     let mut set = s.set();
-    if set.display != id {
+    if set.display != id || !set.display_main_migrated {
         set.display = id.into();
+        set.display_main_migrated = true;
         let _ = set.save(&s.file);
         *s.settings.lock().unwrap() = set;
     }
     host::choose_display(id);
     s.phones.tell("displays", displays_payload(app));
     let _ = app.emit_to("settings", "changed", ());
+    if is_open(app) {
+        place_pill(app);
+    }
+    settle(app);
 }
 fn open_settings(app: &AppHandle) {
     if let Some(w) = window(app, "settings") {
@@ -288,6 +367,7 @@ fn open_settings(app: &AppHandle) {
             return;
         }
         // capture what is behind it before it shows, so the glass blurs the real desktop
+        place_settings(app);
         glass_behind(app, &w, true);
         return;
     }
@@ -302,10 +382,21 @@ fn open_settings(app: &AppHandle) {
         // the page draws its own blurred glass (glass.js), like the pill
         b = b.transparent(true).decorations(false).shadow(false);
     }
-    b = b.center();
     if let Ok(w) = b.build() {
+        place_settings(app);
         glass_behind(app, &w, true);
     }
+}
+/// Settings centred on the anchor display (the chosen one, else main),
+/// never wherever the desktop or the mouse would put it. Returns the
+/// place in physical pixels, for the glass picture.
+fn place_settings(app: &AppHandle) -> Option<Rect> {
+    let w = window(app, "settings")?;
+    let (x, y, wide, high, k) = anchor(app)?;
+    let (sw, sh) = w.outer_size().map(|z| (z.width as f64 / k, z.height as f64 / k)).unwrap_or((600.0, 700.0));
+    let (px, py) = (x + (wide - sw) / 2.0, y + (high - sh) / 2.0);
+    let _ = w.set_position(LogicalPosition::new(px, py));
+    Some(Rect { x: px * k, y: py * k, w: sw * k, h: sh * k })
 }
 /// Sends the settings page a picture of what is behind it, then shows it. On the Mac the window
 /// material does the blur itself, so it just shows.
@@ -317,16 +408,21 @@ fn glass_behind(app: &AppHandle, w: &WebviewWindow, show: bool) {
         }
         return;
     }
+    // the place it will really take, worked out from the anchor display:
+    // read back before its first show, a window reports 0,0 and the glass
+    // picture came from the top left of the leftmost display
+    let rect = place_settings(app);
     let (app, w) = (app.clone(), w.clone());
     std::thread::spawn(move || {
-        if let (Ok(p), Ok(z)) = (w.outer_position(), w.outer_size()) {
-            if let Some(b) = host::glimpse(Rect { x: p.x as f64, y: p.y as f64, w: z.width as f64, h: z.height as f64 }) {
+        if let Some(r) = rect {
+            if let Some(b) = host::glimpse(r) {
                 let _ = app.emit_to("settings", "behind", format!("data:image/jpeg;base64,{b}"));
             }
         }
         if show {
             let _ = w.show();
             let _ = w.set_focus();
+            settle(&app);
         }
     });
 }
@@ -346,6 +442,9 @@ fn ready() -> bool {
 }
 #[tauri::command]
 fn submit(app: AppHandle, s: State<App>, text: String) {
+    if update_spoken(&app, &text) {
+        return;
+    }
     if s.stopper.busy() && flow::stops(&text) {
         return halt(&app);
     }
@@ -363,16 +462,21 @@ fn talk(app: AppHandle, on: bool) {
 }
 #[tauri::command]
 fn stop(app: AppHandle, s: State<App>) {
+    let t = Instant::now();
     s.stop_all();
-    rest(app);
+    log(format_args!("latency: stop->halt {} ms", t.elapsed().as_millis()));
+    say(&app, "stopped", "Stopped");
 }
 /// The person said "stop", "never mind", "no wait" or something like it.
 fn halt(app: &AppHandle) {
     let s = app.state::<App>();
     *s.halted.lock().unwrap() = Some(Instant::now());
     s.speaking.store(false, SeqCst);
+    let t = Instant::now();
     s.stop_all();
-    say(app, "done", "Stopped");
+    log(format_args!("latency: stop->halt {} ms", t.elapsed().as_millis()));
+    *s.speech_at.lock().unwrap() = None;
+    say(app, "stopped", "Stopped");
     chime(app, Cue::No);
 }
 #[tauri::command]
@@ -390,24 +494,85 @@ fn rest(app: AppHandle) {
     let on = s.talking.load(SeqCst) || s.phones.talking.load(SeqCst) != 0;
     say(&app, if on { "listen" } else { "idle" }, "");
 }
-#[tauri::command]
-fn card_size(app: AppHandle, height: f64) {
-    let (Some(c), Some(p)) = (window(&app, "card"), window(&app, "pill")) else { return };
-    let k = p.scale_factor().unwrap_or(1.0);
-    let Ok(at) = p.outer_position().map(|p| p.to_logical::<f64>(k)) else { return };
+/// Puts the card directly above the pill: centred on it, a small fixed
+/// gap, growing upward as it gets taller. Worked out from where the
+/// windows really are and how big they really ended up (a window manager
+/// may not give the size that was asked for), in physical pixels so a
+/// second display's offset and scaling cannot drift it, and checked
+/// afterwards: a move the desktop dropped is simply made again.
+fn place_card(app: &AppHandle, height: f64) {
+    place_card_sized(app, height, true);
+}
+/// Re-anchor after the desktop really resized the card, or moved the pill:
+/// move only, from the size the card really has now.
+fn anchor_card(app: &AppHandle) {
+    if window(app, "card").is_some_and(|c| c.is_visible().unwrap_or(false)) {
+        let height = *app.state::<App>().card_height.lock().unwrap();
+        place_card_sized(app, height, false);
+    }
+}
+fn place_card_sized(app: &AppHandle, height: f64, resize: bool) {
+    let Some(c) = window(app, "card") else { return };
+    // the pill's place is worked out, not read back (see pill_at)
+    let Some((px, py, pw, _ph, k)) = pill_at(app) else { return };
     let height = height.clamp(40.0, CARD.1);
-    let x = at.x - (CARD.0 - PILL.0) / 2.0;
-    if !c.is_visible().unwrap_or(false) {
-        // the glass needs to know what is behind the biggest place it can take
-        let r = Rect { x: x * k, y: (at.y - CARD.1 - 10.0) * k, w: (CARD.0 + 2.0 * EDGE) * k, h: (CARD.1 + 2.0 * EDGE) * k };
-        if let Some(b) = host::glimpse(r) {
-            let _ = app.emit_to("card", "behind", b);
+    if resize {
+        let _ = c.set_size(LogicalSize::new(CARD.0 + 2.0 * EDGE, height + 2.0 * EDGE));
+    }
+    // A resize may not have landed yet when the size is read back (the
+    // card then grows from the wrong top and overlaps the pill), so a
+    // fresh resize is placed by the size that was asked for; the
+    // Resized event re-anchors it by its real size if the desktop
+    // gave it a different one.
+    let asked = (((CARD.0 + 2.0 * EDGE) * k).round() as i32, ((height + 2.0 * EDGE) * k).round() as i32);
+    let real = c.outer_size().map(|z| (z.width as i32, z.height as i32)).unwrap_or(asked);
+    let card = if resize { (real.0.max(asked.0), real.1.max(asked.1)) } else { real };
+    // centred on the pill, directly above it, growing upward
+    let (mut x, mut y) = (px + (pw - card.0) / 2, py - card.1 - ((CARD_GAP - 2.0 * EDGE) * k).round() as i32);
+    // CARD_GAP is between the glass surfaces; each window carries EDGE of
+    // shadow room around its glass, so the windows themselves overlap it.
+    // Never off the anchor display, and never on another one.
+    if let Some((ax, ay, aw, _ah, _)) = anchor(app) {
+        x = x.clamp((ax * k).round() as i32, ((ax + aw) * k).round() as i32 - card.0);
+        y = y.max((ay * k).round() as i32 + 4);
+    }
+    log(format_args!("card at {x},{y} size {},{} above pill {px},{py}", card.0, card.1));
+    if c.outer_position().is_ok_and(|now| (now.x - x).abs() <= 2 && (now.y - y).abs() <= 2) {
+        return; // already anchored: moving it again would only echo
+    }
+    for _ in 0..3 {
+        let _ = c.set_position(PhysicalPosition::new(x, y));
+        match c.outer_position() {
+            Ok(now) if (now.x - x).abs() <= 2 && (now.y - y).abs() <= 2 => break,
+            _ => continue,
         }
     }
-    let _ = c.set_size(LogicalSize::new(CARD.0 + 2.0 * EDGE, height + 2.0 * EDGE));
-    let _ = c.set_position(LogicalPosition::new(x, at.y - height - 10.0));
+}
+#[tauri::command]
+fn card_size(app: AppHandle, height: f64) {
+    let Some(c) = window(&app, "card") else { return };
+    let height = height.clamp(40.0, CARD.1);
+    *app.state::<App>().card_height.lock().unwrap() = height;
+    log(format_args!("card height {height}"));
+    if !c.is_visible().unwrap_or(false) {
+        // the glass needs to know what is behind the biggest place it can
+        // take, above the pill on the anchor display (see pill_at)
+        if let Some((px, py, pw, _ph, k)) = pill_at(&app) {
+            let (w, h) = ((CARD.0 + 2.0 * EDGE) * k, (CARD.1 + 2.0 * EDGE) * k);
+            let r = Rect { x: px as f64 + (pw as f64 - w) / 2.0, y: py as f64 - h - (CARD_GAP - 2.0 * EDGE) * k, w, h };
+            if let Some(b) = host::glimpse(r) {
+                log(format_args!("card glass behind {},{} {}x{} ({} bytes)", r.x, r.y, r.w, r.h, b.len()));
+                let _ = app.emit_to("card", "behind", b);
+            }
+        }
+    }
+    place_card(&app, height);
     if !c.is_visible().unwrap_or(false) && is_open(&app) {
         host::show(&c, false);
+        // showing is asynchronous and the desktop places an unmapped
+        // window at 0,0: anchor it again now, and once it has landed
+        place_card(&app, height);
+        settle(&app);
     }
 }
 /// The drawing page really painted this many things.
@@ -452,7 +617,7 @@ fn settings(app: AppHandle, s: State<App>) -> Value {
         "web_key": set.web && !settings::load_key(settings::SEARCH).is_empty(),
         "has_key": set.provider && !settings::load_key(&set.vendor).is_empty(),
         "accessibility": sees, "screen": shoots, "mac": cfg!(target_os = "macos"), "status": status, "settings": set,
-        "displays": displays(&app), "chosen": chosen_display(&app, &set.display),
+        "displays": displays(&app), "chosen": chosen_display(&app, &set.display), "updates": update_json(&app),
     })
 }
 #[tauri::command(async)]
@@ -538,6 +703,392 @@ fn test(s: State<App>) -> Result<f64, String> {
     m?.test()
 }
 
+
+// ---------- updates: the app, the model, the live words ----------
+
+fn update_prefs(s: &Settings) -> update::Prefs {
+    update::Prefs { auto: s.update_auto, interval: s.update_interval.clone(), channel: s.update_channel.clone() }
+}
+fn platform() -> &'static str {
+    if cfg!(target_os = "macos") { "macos" } else if cfg!(target_os = "windows") { "windows" } else { "linux" }
+}
+/// What the pages and the phone need to show the update state.
+fn update_json(app: &AppHandle) -> Value {
+    let s = app.state::<App>();
+    let st = s.updates.lock().unwrap();
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "offers": st.offers.iter().map(|o| o.json()).collect::<Vec<_>>(),
+        "last_check": st.last_check, "last_error": st.last_error,
+        "busy": s.updating.load(SeqCst),
+        "backups": ["app", "model", "voice"].iter().filter(|k| update::Kind::of(k).is_some_and(|kind| st.backup(kind).is_some())).collect::<Vec<_>>(),
+    })
+}
+fn tell_updates(app: &AppHandle) {
+    let p = update_json(app);
+    for w in ["pill", "card", "settings"] {
+        let _ = app.emit_to(w, "update", p.clone());
+    }
+    app.state::<App>().phones.tell("update", &p);
+}
+fn save_updates(app: &AppHandle) {
+    let s = app.state::<App>();
+    let _ = s.updates.lock().unwrap().save(&s.update_file);
+}
+/// The glass card and the pill ask; nothing installs by itself.
+fn alert_updates(app: &AppHandle) {
+    let s = app.state::<App>();
+    let first = s.updates.lock().unwrap().offers.first().cloned();
+    tell_updates(app);
+    let Some(o) = first else { return };
+    if s.stopper.busy() || s.speaking.load(SeqCst) || s.phones.far.load(SeqCst) {
+        return; // the dot, the settings and the phone still show it
+    }
+    if !is_open(app) {
+        let a = app.clone();
+        let _ = app.run_on_main_thread(move || open(&a, false));
+    }
+    s.panel.store(true, SeqCst);
+    let _ = app.emit_to("pill", "panel", true);
+    say(app, "update", &format!("{} update ready", o.kind.label()));
+    s.cue(Cue::Ask);
+}
+/// One check, in the background. Offline is quiet: the error waits in the
+/// settings, the popup is never interrupted for it.
+fn check_updates(app: AppHandle, manual: bool) {
+    let s = app.state::<App>();
+    if s.updating.swap(true, SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let s = app.state::<App>();
+        let set = s.set();
+        let (folder, beside) = folders(&app);
+        let locals = update::Locals {
+            model_dirs: vec![folder.clone(), beside.join("models")],
+            voice_dirs: vec![folder.join("voice"), beside.join("voice")],
+            custom_model: !set.model.is_empty() || !set.senses.is_empty(),
+        };
+        let mut st = s.updates.lock().unwrap().clone();
+        let found = update::Checker::default().check(&update_prefs(&set), platform(), env!("CARGO_PKG_VERSION"), &locals, &mut st, update::now());
+        *s.updates.lock().unwrap() = st;
+        save_updates(&app);
+        s.updating.store(false, SeqCst);
+        match found {
+            Ok(offers) if !offers.is_empty() => alert_updates(&app),
+            Ok(_) => {
+                tell_updates(&app);
+                if manual {
+                    say(&app, "done", "Everything is up to date");
+                }
+            }
+            Err(e) => {
+                tell_updates(&app);
+                if manual {
+                    say(&app, "sorry", &e);
+                }
+            }
+        }
+    });
+}
+/// Checks when the person's interval says so, for as long as the app runs.
+fn watch_updates(app: AppHandle) {
+    std::thread::sleep(Duration::from_secs(20));
+    loop {
+        let s = app.state::<App>();
+        if update::due(&update_prefs(&s.set()), &s.updates.lock().unwrap(), update::now()) {
+            check_updates(app.clone(), false);
+        }
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+#[tauri::command(async)]
+fn update_check(app: AppHandle) {
+    check_updates(app, true);
+}
+/// Update / Later / Skip, tapped on the pill, the card, the settings or the
+/// phone, or said out loud. `kind` empty: the first waiting offer.
+#[tauri::command(async)]
+fn update_act(app: AppHandle, action: String, kind: String) {
+    let act = match action.as_str() {
+        "update" => update::Action::Update,
+        "later" => update::Action::Later,
+        "skip" => update::Action::Skip,
+        _ => return,
+    };
+    update_answer(&app, act, &kind);
+}
+fn update_answer(app: &AppHandle, act: update::Action, kind: &str) {
+    let s = app.state::<App>();
+    let offer = {
+        let mut st = s.updates.lock().unwrap();
+        let at = st.offers.iter().position(|o| kind.is_empty() || o.kind.as_str() == kind);
+        let Some(at) = at else { return };
+        let offer = st.offers[at].clone();
+        match act {
+            update::Action::Later => {
+                st.snoozed_key = offer.key();
+                st.snoozed_until = update::now() + 86_400;
+                st.offers.remove(at);
+            }
+            update::Action::Skip => {
+                if !st.skipped.contains(&offer.key()) {
+                    st.skipped.push(offer.key());
+                }
+                st.offers.remove(at);
+            }
+            update::Action::Update => {}
+        }
+        offer
+    };
+    save_updates(app);
+    match act {
+        update::Action::Later => say(app, "done", "Later. I will ask again tomorrow"),
+        update::Action::Skip => say(app, "done", "Skipped. I will not ask about this one again"),
+        update::Action::Update => install_update(app.clone(), offer),
+    }
+    tell_updates(app);
+}
+/// "update", "later", "skip" said or typed while an offer waits. Whole short
+/// answers only, so a normal command is never stolen.
+fn update_spoken(app: &AppHandle, text: &str) -> bool {
+    let s = app.state::<App>();
+    if s.updates.lock().unwrap().offers.is_empty() || s.asked.lock().unwrap().is_some() {
+        return false;
+    }
+    match update::spoken(text) {
+        Some(act) => {
+            update_answer(app, act, "");
+            true
+        }
+        None => false,
+    }
+}
+/// Downloads (resuming, verified), backs the old files up, swaps, and only
+/// then says it worked. Settings and memory are never touched.
+fn install_update(app: AppHandle, offer: update::Offer) {
+    let s = app.state::<App>();
+    if s.updating.swap(true, SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let s = app.state::<App>();
+        let done = install_now(&app, &offer);
+        s.updating.store(false, SeqCst);
+        match done {
+            Ok(words) => {
+                s.updates.lock().unwrap().offers.retain(|o| o.key() != offer.key());
+                save_updates(&app);
+                say(&app, "done", &words);
+                s.cue(Cue::Done);
+            }
+            Err(e) => say(&app, "sorry", &e),
+        }
+        tell_updates(&app);
+    });
+}
+fn install_now(app: &AppHandle, offer: &update::Offer) -> Result<String, String> {
+    let s = app.state::<App>();
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let staged = data.join("updates").join(format!("{}-{}", offer.kind.as_str(), offer.id.chars().take(12).collect::<String>()));
+    let total = offer.size.max(1);
+    let mut before = 0u64;
+    for f in &offer.files {
+        let base = before;
+        let a = app.clone();
+        let label = offer.kind.label().to_string();
+        let mut shown = u64::MAX;
+        update::download(f, &staged, &mut |got, _| {
+            let pct = ((base + got) * 100 / total).min(100);
+            if pct != shown {
+                shown = pct;
+                say(&a, "think", &format!("Downloading {label} update: {pct}%"));
+            }
+        })?;
+        before += f.size;
+    }
+    let (folder, beside) = folders(app);
+    let backups = data.join("updates").join("backups");
+    match offer.kind {
+        update::Kind::Model => {
+            let backup = update::install_files(offer, &staged, &folder, &backups, update::now())?;
+            s.updates.lock().unwrap().backups.push(backup);
+            save_updates(app);
+            let _ = s.engine.send(()); // the new model starts
+            Ok("The model is updated".into())
+        }
+        update::Kind::Voice => {
+            let target = folder.join("voice");
+            let backup = update::install_files(offer, &staged, &target, &backups, update::now())?;
+            s.updates.lock().unwrap().backups.push(backup);
+            save_updates(app);
+            s.live.reload(vec![target, beside.join("voice")]);
+            Ok("Live words are updated".into())
+        }
+        update::Kind::App => install_app(app, offer, &staged, &backups),
+    }
+}
+/// The app itself: back the running copy up, swap, relaunch. The new copy
+/// clears the pending mark once it has started; if it keeps failing to, the
+/// person is offered the way back (see setup).
+fn install_app(app: &AppHandle, offer: &update::Offer, staged: &PathBuf, backups: &PathBuf) -> Result<String, String> {
+    let s = app.state::<App>();
+    let Some(first) = offer.files.first() else { return Err("This update has no file for this computer".into()) };
+    let file = staged.join(&first.name);
+    let dir = backups.join(format!("app-{}", update::now()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let bundle = exe.ancestors().nth(3).ok_or("I can't find the app bundle")?.to_path_buf();
+        let run = |cmd: &str, args: &[&std::ffi::OsStr]| {
+            std::process::Command::new(cmd).args(args).output().map_err(|e| e.to_string()).and_then(|o| {
+                if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).into_owned()) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
+            })
+        };
+        // back the running bundle up before anything moves
+        run("/usr/bin/ditto", &[bundle.as_os_str(), dir.join("Swooplet.app").as_os_str()])?;
+        let mount = run("/usr/bin/hdiutil", &["attach".as_ref(), "-nobrowse".as_ref(), "-plist".as_ref(), file.as_os_str()])?;
+        let at = mount.split("<string>/Volumes/").nth(1).and_then(|r| r.split("</string>").next()).map(|v| PathBuf::from(format!("/Volumes/{v}")));
+        let Some(at) = at else { return Err("The update disk did not open. Nothing was changed".into()) };
+        let fresh = at.join("Swooplet.app");
+        let aside = bundle.with_extension("old.app");
+        let swapped = (|| -> Result<(), String> {
+            run("/usr/bin/ditto", &[fresh.as_os_str(), bundle.with_extension("new.app").as_os_str()])?;
+            std::fs::rename(&bundle, &aside).map_err(|e| e.to_string())?;
+            if let Err(e) = std::fs::rename(bundle.with_extension("new.app"), &bundle) {
+                let _ = std::fs::rename(&aside, &bundle);
+                return Err(e.to_string());
+            }
+            Ok(())
+        })();
+        let _ = run("/usr/bin/hdiutil", &["detach".as_ref(), at.as_os_str()]);
+        swapped?;
+        let _ = std::fs::remove_dir_all(&aside);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // keep the package: it is the way back if the next one is worse
+        std::fs::copy(&file, dir.join(&first.name)).map_err(|e| e.to_string())?;
+        let ok = std::process::Command::new("pkexec").args(["apt-get", "install", "-y"]).arg(&file).status().map(|st| st.success()).unwrap_or(false);
+        if !ok {
+            return Err(format!("Downloaded and checked. Install it with: sudo apt install {}", file.display()));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        std::fs::copy(&exe, dir.join("swooplet.exe")).map_err(|e| e.to_string())?;
+        std::process::Command::new(&file).spawn().map_err(|e| e.to_string())?;
+    }
+    {
+        let mut st = s.updates.lock().unwrap();
+        st.backups.push(update::Backup { kind: update::Kind::App, id: offer.id.clone(), dir: dir.display().to_string(), present: vec![offer.files[0].name.clone()], files: vec![offer.files[0].name.clone()], created: update::now() });
+        st.pending_app = offer.id.clone();
+        st.pending_tries = 0;
+    }
+    save_updates(app);
+    #[cfg(target_os = "macos")]
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        if let Some(bundle) = exe.ancestors().nth(3) {
+            let _ = std::process::Command::new("/usr/bin/open").arg("-n").arg(bundle).spawn();
+        }
+        app.exit(0);
+    }
+    Ok("Swooplet is updated. It starts again with the new version".into())
+}
+/// Back to the files from before the last update of this kind.
+#[tauri::command(async)]
+fn update_rollback(app: AppHandle, kind: String) {
+    let Some(kind) = update::Kind::of(&kind) else { return };
+    std::thread::spawn(move || {
+        let s = app.state::<App>();
+        let backup = {
+            let st = s.updates.lock().unwrap();
+            if kind == update::Kind::App && cfg!(target_os = "linux") {
+                // each kept package is the one that was installed; going back
+                // means the one before it
+                let apps: Vec<_> = st.backups.iter().filter(|b| b.kind == kind).collect();
+                apps.get(apps.len().wrapping_sub(2)).map(|b| (*b).clone())
+            } else {
+                st.backup(kind).cloned()
+            }
+        };
+        let Some(backup) = backup else {
+            return say(&app, "sorry", "There is no earlier version to go back to");
+        };
+        let (folder, beside) = folders(&app);
+        let offer = update::Offer {
+            kind,
+            id: backup.id.clone(),
+            title: String::new(),
+            notes: String::new(),
+            size: 0,
+            page: String::new(),
+            files: if backup.files.is_empty() { &backup.present } else { &backup.files }.iter().map(|n| update::File { name: n.clone(), ..Default::default() }).collect(),
+        };
+        let done = match kind {
+            update::Kind::Model => update::rollback_files(&backup, &offer, &folder).map(|_| {
+                let _ = s.engine.send(());
+            }),
+            update::Kind::Voice => update::rollback_files(&backup, &offer, &folder.join("voice")).map(|_| {
+                s.live.reload(vec![folder.join("voice"), beside.join("voice")]);
+            }),
+            update::Kind::App => rollback_app(&app, &backup),
+        };
+        match done {
+            Ok(()) => say(&app, "done", "Back to the earlier version"),
+            Err(e) => say(&app, "sorry", &e),
+        }
+        tell_updates(&app);
+    });
+}
+fn rollback_app(app: &AppHandle, backup: &update::Backup) -> Result<(), String> {
+    let dir = PathBuf::from(&backup.dir);
+    #[cfg(target_os = "macos")]
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let bundle = exe.ancestors().nth(3).ok_or("I can't find the app bundle")?.to_path_buf();
+        let aside = bundle.with_extension("bad.app");
+        std::fs::rename(&bundle, &aside).map_err(|e| e.to_string())?;
+        let ok = std::process::Command::new("/usr/bin/ditto").arg(dir.join("Swooplet.app")).arg(&bundle).status().map(|st| st.success()).unwrap_or(false);
+        if !ok {
+            let _ = std::fs::remove_dir_all(&bundle);
+            let _ = std::fs::rename(&aside, &bundle);
+            return Err("Going back did not work. Nothing was changed".into());
+        }
+        let _ = std::fs::remove_dir_all(&aside);
+        let _ = std::process::Command::new("/usr/bin/open").arg("-n").arg(&bundle).spawn();
+        app.exit(0);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // the previous package we installed is the way back; without one
+        // there is nothing honest to offer
+        let deb = backup.present.first().map(|n| dir.join(n)).filter(|p| p.exists());
+        let Some(deb) = deb else { return Err("No earlier package was kept, so I can't go back by myself".into()) };
+        let ok = std::process::Command::new("pkexec").args(["apt-get", "install", "-y"]).arg(&deb).status().map(|st| st.success()).unwrap_or(false);
+        if !ok {
+            return Err(format!("Install the earlier package with: sudo apt install {}", deb.display()));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let old = exe.with_extension("old.exe");
+        std::fs::rename(&exe, &old).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::copy(dir.join("swooplet.exe"), &exe) {
+            let _ = std::fs::rename(&old, &exe);
+            return Err(e.to_string());
+        }
+        let _ = std::process::Command::new(&exe).spawn();
+        app.exit(0);
+    }
+    let _ = (app, dir);
+    Ok(())
+}
+
 // ---------- what the brain tells ----------
 
 struct Popup(AppHandle);
@@ -569,25 +1120,14 @@ impl Tell for Popup {
     }
     /// The answer comes from the buttons, the keyboard or the voice. No answer means no.
     fn confirm(&self, what: &str) -> bool {
-        let s = self.0.state::<App>();
-        let (tx, rx) = channel();
-        *s.asked.lock().unwrap() = Some(tx);
-        // someone with a phone answers there: nothing opens here, and the microphone stays off
-        if !s.phones.far.load(SeqCst) {
-            if !is_open(&self.0) {
-                let app = self.0.clone();
-                let _ = self.0.run_on_main_thread(move || open(&app, false));
-            }
-            let _ = s.mic.send(mic::Order::On);
-        }
-        let _ = s.mic.send(mic::Order::Forget);
-        s.cue(Cue::Ask);
-        say(&self.0, "ask", what);
-        let yes = rx.recv_timeout(Duration::from_secs(30)).unwrap_or(false);
-        s.asked.lock().unwrap().take();
-        let _ = s.mic.send(if s.talking.load(SeqCst) || s.phones.talking.load(SeqCst) != 0 { mic::Order::Forget } else { mic::Order::Off });
-        s.cue(if yes { Cue::Yes } else { Cue::No });
-        yes
+        self.confirm_inner(what, None)
+    }
+    /// The safety gate: same question, plus the typed risk and the live
+    /// target/recipient/amount, so the pill and the phone can render the
+    /// confirmation in the person's language. Extra fields are ignored by
+    /// older UIs, which still show `text`.
+    fn confirm_risk(&self, verdict: &swooplet_brain::guard::Verdict) -> bool {
+        self.confirm_inner(&verdict.text, Some(verdict))
     }
     fn answer(&self, text: &str, finished: bool) {
         if finished {
@@ -604,6 +1144,11 @@ impl Tell for Popup {
         show_all(&self.0, "card", "more", json!({"ask": steps.join(", then "), "steps": steps}));
     }
     fn step(&self, at: usize, how: Progress, text: &str) {
+        if how == Progress::Now {
+            if let Some(t) = self.0.state::<App>().speech_at.lock().unwrap().take() {
+                log(format_args!("latency: speech-start->first-action {} ms", t.elapsed().as_millis()));
+            }
+        }
         let how = match how { Progress::Now => "now", Progress::Done => "done", Progress::Wrong => "wrong" };
         log(format_args!("step {} {how}: {text}", at + 1));
         show_all(&self.0, "card", "step", json!({"at": at, "state": how, "text": text}));
@@ -615,11 +1160,42 @@ impl Tell for Popup {
         *self.0.state::<App>().sources.lock().unwrap() = pages.iter().map(|p| p.url.clone()).collect();
         show_all(&self.0, "card", "sources", pages.iter().map(|p| json!({"title": p.title, "url": p.url})).collect());
     }
+    fn remembered(&self, id: u64, text: &str) {
+        // the pill and the phone show an Undo chip for a few seconds
+        show_all(&self.0, "pill", "remembered", json!({"id": id, "text": text}));
+        let _ = self.0.emit_to("settings", "changed", ());
+    }
     fn done(&self, did: &[String], seconds: f64) {
         self.panel_ends();
         log(format_args!("done: {} ({seconds:.3} s)", did.join(", ")));
         show_all(&self.0, "pill", "pill", json!({"state": "done", "text": did.join(", "), "seconds": seconds}));
         chime(&self.0, Cue::Done);
+    }
+}
+impl Popup {
+    fn confirm_inner(&self, what: &str, verdict: Option<&swooplet_brain::guard::Verdict>) -> bool {
+        let s = self.0.state::<App>();
+        let (tx, rx) = channel();
+        *s.asked.lock().unwrap() = Some(tx);
+        // someone with a phone answers there: nothing opens here, and the microphone stays off
+        if !s.phones.far.load(SeqCst) {
+            if !is_open(&self.0) {
+                let app = self.0.clone();
+                let _ = self.0.run_on_main_thread(move || open(&app, false));
+            }
+            let _ = s.mic.send(mic::Order::On);
+        }
+        let _ = s.mic.send(mic::Order::Forget);
+        s.cue(Cue::Ask);
+        match verdict {
+            Some(v) => show_all(&self.0, "pill", "pill", json!({"state": "ask", "text": what, "risk": v.intent.risk.name(), "target": v.intent.target, "to": v.intent.to, "amount": v.intent.amount})),
+            None => say(&self.0, "ask", what),
+        }
+        let yes = rx.recv_timeout(Duration::from_secs(30)).unwrap_or(false);
+        s.asked.lock().unwrap().take();
+        let _ = s.mic.send(if s.talking.load(SeqCst) || s.phones.talking.load(SeqCst) != 0 { mic::Order::Forget } else { mic::Order::Off });
+        s.cue(if yes { Cue::Yes } else { Cue::No });
+        yes
     }
 }
 
@@ -630,20 +1206,20 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
     let s = app.state::<App>();
     let mut brain = Brain::new(host::Computer::new(app.clone()), Popup(app.clone()), None);
     brain.stopper = s.stopper.clone();
-    if let Ok(dir) = app.path().app_config_dir() {
-        let _ = std::fs::create_dir_all(&dir);
-        brain.memory = swooplet_brain::memory::Memory::open(&dir).ok();
-    }
+    brain.memory = s.memory.clone();
     web_search(&s);
     let mut done = (0, 0); // the sentence and how much of it was done
     loop {
         let job = jobs.recv_timeout(Duration::from_millis(600));
         let set = s.set();
-        brain.options = Options { careful: set.careful, practice: set.practice };
+        brain.options = Options { careful: set.careful, practice: set.practice, language: set.language.clone(), judge: false };
         brain.web = s.web.lock().unwrap().clone();
         match job {
             Ok(Job::Type(_, _, round) | Job::Hear(_, _, round) | Job::Follow(_, _, round)) if round != s.round() => {} // stopped before it began
             Ok(Job::Type(t, seen, _)) => {
+                if update_spoken(&app, &t) {
+                    continue;
+                }
                 brain.host.seen.set(Some(seen));
                 match brain.run(&Said::Text(t)) {
                     Outcome::Wait => Popup(app.clone()).status(Kind::Sorry, "I don't know what to do with that"),
@@ -663,6 +1239,11 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                 let key = (h.turn, h.from);
                 let Some(h) = h.after(done.0, done.1) else { continue };
                 let words = s.live.words(&h);
+                if h.last && words.as_deref().is_some_and(|w| update_spoken(&app, w)) {
+                    done = (h.turn, h.to());
+                    let _ = s.mic.send(mic::Order::Used(done.0, done.1));
+                    continue;
+                }
                 let said = match &brain.mind {
                     // the sound stays here: a provider only gets the words, and only once the sentence is over
                     Some(Mind::Provider(_)) => match words {
@@ -723,7 +1304,7 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                 brain.host.note();
                 let behind = room(&app).and_then(|(x, y, wide, high)| {
                     let k = w.scale_factor().unwrap_or(1.0);
-                    brain.host.behind(Rect { x: (x + (wide - PILL.0) / 2.0 - EDGE) * k, y: (y + high - PILL.1 - 24.0 - EDGE) * k, w: (PILL.0 + 2.0 * EDGE) * k, h: (PILL.1 + 2.0 * EDGE) * k })
+                    brain.host.behind(Rect { x: (x + (wide - PILL.0) / 2.0 - EDGE) * k, y: (y + high - PILL.1 - PILL_LIFT - EDGE) * k, w: (PILL.0 + 2.0 * EDGE) * k, h: (PILL.1 + 2.0 * EDGE) * k })
                 });
                 if let Some(b) = behind {
                     let _ = app.emit_to("pill", "behind", b);
@@ -754,6 +1335,7 @@ fn stopped(app: &AppHandle) {
 fn follow(app: AppHandle, news: Receiver<Talking>) {
     let s = app.state::<App>();
     let mut t = Talk::default();
+    let mut hold_at: Option<Instant> = None; // when a stop was first heard, for the stop->halt latency log
     for n in news {
         let other = |t: &Talk, turn| s.stopper.busy() && !t.own(turn);
         let (what, speech) = match n {
@@ -792,9 +1374,18 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
         let mut speech = speech;
         for d in what {
             match d {
-                Do::Hold => s.stopper.hold(),
-                Do::Go => s.stopper.go_on(),
+                Do::Hold => {
+                    hold_at.get_or_insert_with(Instant::now);
+                    s.stopper.hold();
+                }
+                Do::Go => {
+                    hold_at = None;
+                    s.stopper.go_on();
+                }
                 Do::Stop => {
+                    if let Some(t) = hold_at.take() {
+                        log(format_args!("latency: stop-heard->halt {} ms", t.elapsed().as_millis()));
+                    }
                     halt(&app);
                     if let Some((h, _)) = &speech {
                         // what comes after "no wait" may have begun already
@@ -839,6 +1430,7 @@ fn hear(app: &AppHandle, news: mic::News) {
             s.cue(Cue::Sorry);
         }
         mic::News::Heard(Heard::Start(turn)) => {
+            s.speech_at.lock().unwrap().get_or_insert_with(Instant::now);
             s.speaking.store(true, SeqCst);
             s.stopper.more_is_coming();
             if s.asked.lock().unwrap().is_none() {
@@ -942,6 +1534,85 @@ fn phone_code(s: State<App>, fresh: bool) -> Result<String, String> {
     let code = qrcode::QrCode::new(phone::link(&k, &computer_name())).map_err(|e| e.to_string())?;
     Ok(code.render::<qrcode::render::svg::Color>().min_dimensions(220, 220).build())
 }
+// ---------- memory ----------
+
+/// The memories as the settings page and the phone show them.
+fn memory_payload(s: &App) -> Value {
+    match &s.memory {
+        Some(m) => {
+            let m = m.lock().unwrap();
+            let mut v = m.snapshot();
+            v["available"] = json!(true);
+            v["path"] = json!(m.path().display().to_string());
+            v
+        }
+        None => json!({"available": false, "paused": false, "memories": [], "path": ""}),
+    }
+}
+/// After a change: the phones and the settings page hear about it, and
+/// the caller gets the fresh list.
+fn memory_changed(app: &AppHandle, s: &App) -> Value {
+    let v = memory_payload(s);
+    s.phones.tell("memory", &v);
+    let _ = app.emit_to("settings", "changed", ());
+    v
+}
+fn memory_kind(kind: &str) -> Result<swooplet_brain::memory::Kind, String> {
+    swooplet_brain::memory::Kind::parse(kind).ok_or_else(|| "That kind of memory is not known".to_string())
+}
+fn with_memory<T>(s: &App, f: impl FnOnce(&mut swooplet_brain::memory::Memory) -> Result<T, String>) -> Result<T, String> {
+    let m = s.memory.as_ref().ok_or("Memory could not be opened on this computer")?;
+    f(&mut m.lock().unwrap())
+}
+#[tauri::command(async)]
+fn memory_list(s: State<App>) -> Value {
+    memory_payload(&s)
+}
+#[tauri::command(async)]
+fn memory_add(app: AppHandle, s: State<App>, kind: String, text: String, tags: Vec<String>) -> Result<Value, String> {
+    let kind = memory_kind(&kind)?;
+    let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+    with_memory(&s, |m| m.remember(kind, &text, &tags).map(|_| ()))?;
+    Ok(memory_changed(&app, &s))
+}
+#[tauri::command(async)]
+fn memory_edit(app: AppHandle, s: State<App>, id: u64, kind: String, text: String, tags: Vec<String>) -> Result<Value, String> {
+    let kind = memory_kind(&kind)?;
+    let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+    if !with_memory(&s, |m| m.edit(id, kind, &text, &tags))? {
+        return Err("That memory is already gone".into());
+    }
+    Ok(memory_changed(&app, &s))
+}
+#[tauri::command(async)]
+fn memory_forget(app: AppHandle, s: State<App>, id: u64) -> Result<Value, String> {
+    with_memory(&s, |m| m.forget(id).map(|_| ()))?;
+    Ok(memory_changed(&app, &s))
+}
+#[tauri::command(async)]
+fn memory_clear(app: AppHandle, s: State<App>) -> Result<Value, String> {
+    with_memory(&s, |m| m.clear())?;
+    Ok(memory_changed(&app, &s))
+}
+#[tauri::command(async)]
+fn memory_pause(app: AppHandle, s: State<App>, paused: bool) -> Result<Value, String> {
+    with_memory(&s, |m| m.set_paused(paused))?;
+    Ok(memory_changed(&app, &s))
+}
+/// Writes all memories to a file the person chooses. None: they cancelled.
+#[tauri::command(async)]
+fn memory_export(app: AppHandle, s: State<App>) -> Result<Option<String>, String> {
+    let body = with_memory(&s, |m| Ok(m.export_json()))?;
+    let mut d = app.dialog().file().set_title("Export memories").set_file_name("swooplet-memory.json").add_filter("JSON", &["json"]);
+    if let Some(w) = window(&app, "settings") {
+        d = d.set_parent(&w);
+    }
+    let Some(file) = d.blocking_save_file() else { return Ok(None) };
+    let path = file.into_path().map_err(|e| e.to_string())?;
+    std::fs::write(&path, body).map_err(|e| format!("The memories could not be written there: {e}"))?;
+    Ok(Some(path.display().to_string()))
+}
+
 fn phone_door(s: &App) {
     let on = s.set().phone;
     s.phones.door(if on { secret(false).map_err(|e| eprintln!("phone: {e}")).ok() } else { None });
@@ -963,6 +1634,14 @@ fn tap_point(app: &AppHandle, x: f64, y: f64) -> (f64, f64) {
         (dx + x * w, dy + y * h)
     }
 }
+/// A memory change from the phone: everyone gets the fresh list, or the
+/// phone hears why it did not work.
+fn phone_memory(app: &AppHandle, s: &App, done: Result<(), String>) {
+    match done {
+        Ok(()) => drop(memory_changed(app, s)),
+        Err(e) => s.phones.tell("memory_error", e),
+    }
+}
 /// A phone wants something.
 fn from_phone(app: &AppHandle, id: u64, g: phone::Got) {
     use phone::Got;
@@ -971,13 +1650,18 @@ fn from_phone(app: &AppHandle, id: u64, g: phone::Got) {
         Got::Here => {
             let mut a = about(&s);
             a["name"] = computer_name().into();
+            a["update"] = update_json(app);
             s.phones.tell("hello", a);
             s.phones.tell("displays", displays_payload(app));
+            s.phones.tell("memory", memory_payload(&s));
         }
         Got::Display(id) => choose_display(app, &id),
         Got::Displays => s.phones.tell("displays", displays_payload(app)),
         Got::Text(t) => {
             log(format_args!("phone: {t}"));
+            if update_spoken(app, &t) {
+                return;
+            }
             if s.stopper.busy() && flow::stops(&t) {
                 return halt(app);
             }
@@ -1034,27 +1718,84 @@ fn from_phone(app: &AppHandle, id: u64, g: phone::Got) {
             rest(app.clone());
         }
         Got::Reply(yes) => drop(s.answer(yes)),
+        Got::Memory => s.phones.tell("memory", memory_payload(&s)),
+        Got::MemoryForget(id) => phone_memory(app, &s, with_memory(&s, |m| m.forget(id).map(|_| ()))),
+        Got::MemoryPause(paused) => phone_memory(app, &s, with_memory(&s, |m| m.set_paused(paused))),
+        Got::MemoryAdd(kind, text, tags) => {
+            let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+            phone_memory(app, &s, memory_kind(&kind).and_then(|k| with_memory(&s, |m| m.remember(k, &text, &tags).map(|_| ()))))
+        }
+        Got::MemoryEdit(id, kind, text, tags) => {
+            let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+            phone_memory(app, &s, memory_kind(&kind).and_then(|k| with_memory(&s, |m| m.edit(id, k, &text, &tags).map(|_| ()))))
+        Got::Update(action, kind) => {
+            let act = match action.as_str() { "update" => update::Action::Update, "later" => update::Action::Later, _ => update::Action::Skip };
+            update_answer(app, act, &kind);
+        }
         Got::Gone => from_phone(app, id, Got::Talk(false, false)),
     }
+}
+
+/// The glass cursor event, to every overlay window and paired phone.
+/// One switch (Settings) silences both; typed text never rides along.
+pub(crate) fn cursor_event(app: &AppHandle, e: &cursor::CursorEvent) {
+    let s = app.state::<App>();
+    if !s.set().agent_cursor { return; }
+    for label in app.webview_windows().keys().filter(|l| l.starts_with("cursor-")) {
+        let _ = app.emit_to(label, "cursor", e.json());
+    }
+    let set = s.set();
+    let chosen = host::displays(app).into_iter()
+        .find(|d| d["id"].as_str() == Some(set.display.as_str()))
+        .or_else(|| host::displays(app).into_iter().find(|d| d["main"] == true))
+        .map(|d| Rect { x: d["x"].as_f64().unwrap_or(0.0), y: d["y"].as_f64().unwrap_or(0.0), w: d["w"].as_f64().unwrap_or(0.0), h: d["h"].as_f64().unwrap_or(0.0) });
+    s.phones.tell("cursor", e.phone_json(chosen));
 }
 
 fn build(app: &AppHandle) -> tauri::Result<()> {
     for (name, title, page, size) in [("pill", "Swooplet", "pill.html", PILL), ("card", "Swooplet answer", "card.html", (CARD.0, 120.0))] {
         let mut b = WebviewWindowBuilder::new(app, name, WebviewUrl::App(page.into())).title(title).inner_size(size.0 + 2.0 * EDGE, size.1 + 2.0 * EDGE);
-        b = b.decorations(false).transparent(true).always_on_top(true).skip_taskbar(true).visible_on_all_workspaces(true).resizable(false).visible(false).focused(false).accept_first_mouse(true).shadow(cfg!(target_os = "macos"));
+        b = b.decorations(false).transparent(true).always_on_top(true).skip_taskbar(true).visible_on_all_workspaces(true).resizable(name == "card" && cfg!(target_os = "linux")).visible(false).focused(false).accept_first_mouse(true).shadow(cfg!(target_os = "macos"));
         #[cfg(target_os = "macos")]
         {
             use tauri::window::{Effect, EffectState, EffectsBuilder};
             // Apple's own Liquid Glass; older systems get the blurred glass of their time
             b = b.effects(EffectsBuilder::new().effects([Effect::LiquidGlassRegular, Effect::HudWindow]).state(EffectState::Active).radius(26.0).build());
         }
-        host::float(&b.build()?);
+        let w = b.build()?;
+        host::float(&w);
+        // the card follows the pill, and its own real size, wherever they land
+        let h = app.clone();
+        w.on_window_event(move |e| {
+            if matches!(e, WindowEvent::Resized(_) | WindowEvent::Moved(_)) {
+                anchor_card(&h);
+            }
+        });
     }
     let d = WebviewWindowBuilder::new(app, "draw", WebviewUrl::App("draw.html".into())).title("Swooplet drawing").decorations(false).transparent(true).always_on_top(true).skip_taskbar(true).visible_on_all_workspaces(true).visible(false).focused(false).shadow(false).build()?;
     #[cfg(target_os = "linux")]
     gtk::prelude::WidgetExt::realize(&d.gtk_window()?); // a window that was never shown can't let clicks through yet
     d.set_ignore_cursor_events(true)?;
     host::float(&d);
+    // The glass agent cursor: one click-through overlay per display,
+    // exactly covering it, told its own rect so it can localise events
+    // (main at 1920,0 included). It never takes focus or clicks.
+    for disp in host::displays(app) {
+        let (x, y, w, h) = (disp["x"].as_f64().unwrap_or(0.0), disp["y"].as_f64().unwrap_or(0.0), disp["w"].as_f64().unwrap_or(0.0), disp["h"].as_f64().unwrap_or(0.0));
+        if w <= 0.0 || h <= 0.0 { continue; }
+        let label = cursor::window_label(disp["id"].as_str().unwrap_or("main"));
+        if app.get_webview_window(&label).is_some() { continue; }
+        let cw = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("cursor.html".into()))
+            .title("Swooplet cursor").decorations(false).transparent(true).always_on_top(true)
+            .skip_taskbar(true).visible_on_all_workspaces(true).focused(false).shadow(false)
+            .position(x, y).inner_size(w, h).build()?;
+        #[cfg(target_os = "linux")]
+        gtk::prelude::WidgetExt::realize(&cw.gtk_window()?);
+        cw.set_ignore_cursor_events(true)?;
+        host::float(&cw);
+        let _ = cw.show();
+        let _ = app.emit_to(&label, "cursor-display", json!({"x": x, "y": y, "w": w, "h": h}));
+    }
     Ok(())
 }
 
@@ -1115,16 +1856,35 @@ fn main() {
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _, e| key(app, e.state == ShortcutState::Pressed)).build())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![ready, submit, talk, stop, reply, hide, rest, card_size, pen_done, drawn, settings_window, settings_hide, settings, set_settings, save_key, pick, permission, test, open_page, phone_code])
+        .invoke_handler(tauri::generate_handler![ready, submit, talk, stop, reply, hide, rest, card_size, pen_done, drawn, settings_window, settings_hide, settings, set_settings, save_key, pick, permission, test, open_page, phone_code, memory_list, memory_add, memory_edit, memory_forget, memory_clear, memory_pause, memory_export, update_check, update_act, update_rollback])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let file = app.path().app_config_dir()?.join("settings.json");
+            let memory = app.path().app_config_dir().ok().and_then(|dir| {
+                let _ = std::fs::create_dir_all(&dir);
+                swooplet_brain::memory::Memory::open(&dir).map_err(|e| eprintln!("memory: {e}")).ok()
+            }).map(|m| Arc::new(Mutex::new(m)));
             let set = Settings::load(&file);
+            let update_file = app.path().app_config_dir()?.join("updates.json");
+            let mut updates = update::State::load(&update_file);
+            // a freshly swapped-in app proves itself by reaching here; if it
+            // keeps dying before that, offer the way back instead of looping
+            let mut offer_rollback = false;
+            if !updates.pending_app.is_empty() {
+                updates.pending_tries += 1;
+                if updates.pending_tries > 2 {
+                    offer_rollback = true;
+                } else {
+                    updates.pending_app.clear();
+                    updates.pending_tries = 0;
+                }
+                let _ = updates.save(&update_file);
+            }
             let (folder, beside) = folders(app.handle());
             let pill = app.handle().clone();
             let (talk, talk_rx) = channel();
-            let live = live::Live::start(vec![beside.join("voice"), folder.join("voice")], move |key, w, new| {
+            let live = live::Live::start(vec![folder.join("voice"), beside.join("voice")], move |key, w, new| {
                 let s = pill.state::<App>();
                 if s.asked.lock().unwrap().is_some() {
                     return;
@@ -1135,8 +1895,30 @@ fn main() {
                     show_all(&pill, "pill", "pill", json!({"state": "hear", "text": w.text, "guess": w.guess}));
                 }
             });
-            app.manage(App { live, talk, round: AtomicU64::new(0), halted: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), panel: AtomicBool::new(false), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, mind: Mutex::new(Err("The model is starting".into())) });
+            app.manage(App { live, talk, round: AtomicU64::new(0), halted: Mutex::default(), speech_at: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), memory, panel: AtomicBool::new(false), card_height: Mutex::new(120.0), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, updates: Mutex::new(updates), update_file, updating: AtomicBool::new(false), mind: Mutex::new(Err("The model is starting".into())) });
             let h = app.handle().clone();
+            // Default display is the MAIN one everywhere (agent vision,
+            // phone stream, Settings, iOS). One-time migration: an old
+            // chosen second display is moved to main once; after that a
+            // person's own pick is remembered.
+            {
+                let s = h.state::<App>();
+                let list = displays(&h);
+                let main_id = list.iter().find(|d| d["main"] == true).or_else(|| list.first()).and_then(|d| d["id"].as_str()).unwrap_or_default().to_string();
+                let mut set = s.set();
+                if !set.display_main_migrated && !main_id.is_empty() {
+                    if set.display != main_id {
+                        eprintln!("[display] migrating chosen display {:?} -> main {main_id:?}", set.display);
+                    }
+                    set.display = main_id.clone();
+                    set.display_main_migrated = true;
+                    let _ = set.save(&s.file);
+                    *s.settings.lock().unwrap() = set;
+                }
+                let chosen = chosen_display(&h, &s.set().display);
+                eprintln!("[display] main {main_id:?} chosen {chosen:?} list {list:?}");
+                host::choose_display(&chosen);
+            }
             build(&h)?;
             let item = |id: &str, name: &str, keys: Option<&str>| MenuItem::with_id(app, id, name, true, keys);
             let line = PredefinedMenuItem::separator(app)?;
@@ -1161,9 +1943,19 @@ fn main() {
                 phone_door(&s);
                 let to = p.clone();
                 let look = to.clone();
-                phone::serve(s.phones.clone(), phone::PORT, move |id, g| from_phone(&to, id, g), move || host::glance(&look.state::<App>().set().display), |_| log(format_args!("phone: waiting")));
+                phone::serve(s.phones.clone(), phone::PORT, move |id, g| from_phone(&to, id, g), move || host::glance(&chosen_display(&look, &look.state::<App>().set().display)), |_| log(format_args!("phone: waiting")));
             });
             std::thread::spawn(move || follow(d, talk_rx));
+            let u = h.clone();
+            std::thread::spawn(move || watch_updates(u));
+            if offer_rollback {
+                let u = h.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(3));
+                    say(&u, "sorry", "The new version keeps failing to start. Roll back in Settings, under Updates");
+                    open_settings(&u);
+                });
+            }
             std::thread::spawn(move || mic::run(mic, mic_rx, |n| hear(&b, n)));
             std::thread::spawn(move || keep_engine(c, engine, change_rx));
             #[cfg(target_os = "linux")]

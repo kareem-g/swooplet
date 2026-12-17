@@ -50,10 +50,36 @@
     </div>
   </section>
 
+  <section id="memory">
+    <h2>Memory</h2>
+    <div class="group">
+      <label class="row"><span>Pause memory<small>While paused, Swooplet neither uses what it remembers nor stores anything new. Your list stays here</small></span><input type="checkbox" id="mem_pause" role="switch"></label>
+      <label class="row"><span>Learn from my screen<small>Not available yet: Swooplet does not learn from what is on your screen. If it ever does, it will stay off until you switch it on here</small></span><input type="checkbox" id="mem_screen" role="switch" disabled></label>
+      <div class="row"><span>What Swooplet remembers<small id="mem_count"></small></span><input id="mem_search" type="search" placeholder="Search memories" aria-label="Search memories" autocomplete="off"></div>
+      <div id="mem_list"></div>
+      <p class="hint" id="mem_empty" hidden></p>
+      <div class="row" id="mem_add_row">
+        <span class="mem-add"><input id="mem_new" placeholder="Teach Swooplet something" aria-label="New memory" autocomplete="off">
+        <select id="mem_new_kind" aria-label="Kind of memory"></select></span>
+        <button id="mem_add">Remember</button>
+      </div>
+      <div class="row"><span>Your memories, your file<small id="mem_path"></small></span><span class="pair"><button id="mem_clear">Forget everything</button><button id="mem_export">Export</button></span></div>
+      <p class="hint" id="mem_note" hidden></p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Language</h2>
+    <div class="group">
+      <div class="row"><span>Language<small>The words on screen, right to left in Arabic. Arabic commands work typed or from the iPhone</small></span><select id="lang"><option value="auto">Auto</option><option value="en">English</option><option value="ar">العربية</option></select></div>
+    </div>
+  </section>
+
   <section>
     <h2>Behaviour</h2>
     <div class="group">
       <label class="row"><span>Ask before risky things<small>Deleting, sending, buying, publishing. Answer by voice or with the buttons</small></span><input type="checkbox" id="careful" role="switch"></label>
+      <label class="row"><span>Show the glass cursor<small>Where Swooplet is acting, in its own glass orb — never your pointer</small></span><input type="checkbox" id="agent_cursor" role="switch"></label>
       <label class="row"><span>Work in the background<small>You keep your mouse, keyboard and window. Swooplet works beside you</small></span><input type="checkbox" id="background" role="switch"></label>
       <label class="row"><span>Web search<small>Answers questions from the web. Only the words of your question are sent</small></span><input type="checkbox" id="web" role="switch"></label>
       <div class="row" id="web_more"><label for="web_secret">Brave Search key<small id="web_key"></small></label><span class="pair"><input id="web_secret" type="password" autocomplete="off" placeholder="Optional"><button id="save_web_key">Save</button></span></div>
@@ -63,7 +89,22 @@
       <div class="row"><span>Shortcut<small>Tap to open, hold to talk</small></span><button id="key"></button></div>
     </div>
   </section>
+  <section>
+    <h2>Updates</h2>
+    <div class="group">
+      <label class="row"><span>Automatic updates<small>Checks by itself and tells you. Nothing installs until you tap or say Update. Your settings and memory are always kept</small></span><input type="checkbox" id="update_auto" role="switch"></label>
+      <div class="row"><label for="update_interval">Check</label><select id="update_interval">
+        <option value="hourly">Every hour</option><option value="daily">Every day</option>
+        <option value="weekly">Every week</option><option value="manual">Only when I ask</option></select></div>
+      <div class="row"><label for="update_channel">Channel</label><select id="update_channel">
+        <option value="stable">Stable</option><option value="beta">Beta (test builds)</option></select></div>
+      <div class="row"><span id="update_status">Swooplet</span><button id="update_check">Check now</button></div>
+      <div id="update_offers"></div>
+      <div id="update_backups"></div>
+    </div>
+  </section>
 </main>
+<script src="i18n.js"></script>
 <script src="glass.js"></script>
 <script src="settings.js"></script>
 </body>

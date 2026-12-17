@@ -28,6 +28,12 @@ use swooplet_brain::words::{How, Item, Row, Screen, tidy};
 use x::X;
 pub use x::{Seen, seen};
 
+/// The select-all chord, however it was spelled on its way here. This
+/// is the one chord that must never reach a page body.
+fn is_select_all(k: &str) -> bool {
+    matches!(k.trim().to_lowercase().replace(' ', "").as_str(), "ctrl+a" | "cmd+a" | "control+a" | "command+a" | "selectall")
+}
+
 /// A picture (JPEG in base64) of a part of the screen, for the glass behind a window.
 /// X11 reads it straight; on Wayland the desktop's screenshot door gives the whole screen and the part is cut out.
 pub fn glimpse(r: Rect) -> Option<String> {
@@ -45,6 +51,9 @@ pub fn glimpse(r: Rect) -> Option<String> {
 /// A live picture of the whole screen for the phone (JPEG), the same as the Mac sends: at most 1440 wide.
 /// X11 reads it straight; on Wayland the desktop's own screenshot door is used, so the person is asked as usual.
 pub fn glance(want: &str) -> Result<Vec<u8>, String> {
+    // Empty want = main display, always.
+    let want_owned;
+    let want = if want.is_empty() { want_owned = cast::main_display().unwrap_or_default(); &want_owned } else { want };
     // On GNOME the live PipeWire stream answers; a screenshot is only the fallback.
     if wayland() && cast::available() {
         if let Some(jpeg) = cast::glance(want) {
@@ -74,6 +83,13 @@ pub fn parse_display(id: &str) -> Option<[i64; 4]> {
 }
 pub fn choose_display(want: &str) {
     cast::choose(want);
+}
+/// Displays from Mutter itself (main first), empty when not GNOME/Wayland.
+pub fn displays_list() -> Vec<(String, String, i64, i64, i64, i64, bool)> {
+    if wayland() && cast::available() { cast::displays_list() } else { vec![] }
+}
+pub fn main_display() -> Option<String> {
+    cast::main_display()
 }
 /// Gets Swooplet's own popup out of the way before something is typed or clicked (true), and shows it again (false).
 pub type Aside = Box<dyn Fn(bool)>;
@@ -148,9 +164,14 @@ pub struct Linux {
     beside: RefCell<Beside>,
     /// the field that was chosen last
     field: RefCell<Option<Node>>,
+    /// "select all" was done in the background: the next typing replaces
+    sel_all: Cell<bool>,
     /// the popup gave the keyboard back
     given: Cell<bool>,
-    ax: Result<Ax, String>,
+    /// Accessibility, retried when it was down at startup: a bus that
+    /// was not ready at autostart must not blind the app forever.
+    ax: RefCell<Result<Ax, String>>,
+    ax_tried: Cell<Option<Instant>>,
     x: Option<X>,
     portal: RefCell<Option<Portal>>,
     memory: PathBuf,
@@ -178,7 +199,23 @@ impl Linux {
             x::tidy_up();
             x::follow();
         }
-        Linux { wayland, beside: RefCell::default(), field: RefCell::default(), given: Cell::new(false), ax: Ax::new(), x: if wayland { None } else { X::new().ok() }, portal: RefCell::default(), memory: folder.join("desktop-permission"), aside, front: RefCell::default(), window: RefCell::default(), places: RefCell::default(), menus: RefCell::default(), opening: RefCell::default(), place: RefCell::default(), all: apps::installed() }
+        Linux { wayland, beside: RefCell::default(), field: RefCell::default(), sel_all: Cell::default(), given: Cell::new(false), ax: RefCell::new(Ax::new()), ax_tried: Cell::new(Some(Instant::now())), x: if wayland { None } else { X::new().ok() }, portal: RefCell::default(), memory: folder.join("desktop-permission"), aside, front: RefCell::default(), window: RefCell::default(), places: RefCell::default(), menus: RefCell::default(), opening: RefCell::default(), place: RefCell::default(), all: apps::installed() }
+    }
+    /// Retry the accessibility connection if it failed earlier (throttled).
+    fn heal_ax(&self) {
+        let dead = self.ax.try_borrow().is_ok_and(|a| a.is_err());
+        if dead && self.ax_tried.get().is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            self.ax_tried.set(Some(Instant::now()));
+            match Ax::new() {
+                Ok(ax) => {
+                    eprintln!("[ax] accessibility recovered");
+                    if let Ok(mut slot) = self.ax.try_borrow_mut() {
+                        *slot = Ok(ax);
+                    }
+                }
+                Err(e) => eprintln!("[ax] still down: {e}"),
+            }
+        }
     }
     fn ahead(&self, ax: &Ax) -> Option<(Node, Node)> {
         ax.front(self.x.as_ref().and_then(|x| x.pid(x.front()?)))
@@ -190,7 +227,7 @@ impl Linux {
             let late = o.at.elapsed() > Duration::from_millis(1200);
             let Some(x) = &self.x else {
                 // Wayland does not tell which windows there are
-                if self.ax.as_ref().ok().and_then(|ax| self.ahead(ax)).is_some_and(|f| Some(f.0) != o.ahead) {
+                if self.ax.borrow().as_ref().ok().and_then(|ax| self.ahead(ax)).is_some_and(|f| Some(f.0) != o.ahead) {
                     std::thread::sleep(Duration::from_millis(250));
                     return None;
                 }
@@ -225,7 +262,9 @@ impl Linux {
             self.note();
             return;
         }
-        let (Some(x), Some(s), Ok(ax)) = (&self.x, seen, &self.ax) else {
+        self.heal_ax();
+        let ax_ref = self.ax.borrow();
+        let (Some(x), Some(s), Ok(ax)) = (&self.x, seen, ax_ref.as_ref()) else {
             self.note();
             return;
         };
@@ -281,6 +320,7 @@ impl Linux {
         b.waiting = None;
         note!("begin: person {:x} front {:x} chain {:x?} windows {:x?}", b.person.unwrap_or(0), x.and_then(X::front).unwrap_or(0), b.chain, b.known);
         self.given.set(false);
+        self.sel_all.set(false);
         *self.field.borrow_mut() = None;
     }
     pub fn end(&self) {
@@ -308,7 +348,9 @@ impl Linux {
     }
     /// Finds the window of the running task again, or the dialog that it opened.
     fn same(&self) -> Option<(Node, Node)> {
-        let ax = self.ax.as_ref().ok()?;
+        self.heal_ax();
+        let ax_ref = self.ax.borrow();
+        let ax = ax_ref.as_ref().ok()?;
         let Some(x) = &self.x else { return self.front.borrow().clone().filter(|f| !ax.gone(&f.1)) };
         let w = {
             let (open, mut b) = (x.windows(), self.beside.borrow_mut());
@@ -346,7 +388,9 @@ impl Linux {
         if let Some(w) = self.x.as_ref().and_then(X::front) {
             *self.window.borrow_mut() = Some(w);
         }
-        let ax = self.ax.as_ref().ok()?;
+        self.heal_ax();
+        let ax_ref = self.ax.borrow();
+        let ax = ax_ref.as_ref().ok()?;
         let mut old = self.front.borrow_mut();
         match self.ahead(ax) {
             Some(f) => *old = Some(f),
@@ -377,15 +421,34 @@ impl Linux {
     /// What has to be added to places that are counted from the window.
     fn start(&self, app: &Node) -> Option<(f64, f64)> {
         let w = (*self.window.borrow())?;
-        let ax = self.ax.as_ref().ok()?;
+        self.heal_ax();
+        let ax_ref = self.ax.borrow();
+        let ax = ax_ref.as_ref().ok()?;
         if !ax.knows_only_window(app) {
             return None;
         }
         self.x.as_ref()?.rect(w).map(|r| (r.x, r.y))
     }
     pub fn screen(&self) -> Option<Screen> {
-        let ax = self.ax.as_ref().ok()?;
+        self.heal_ax();
         let area = self.view_area();
+        let ax_ref = self.ax.borrow();
+        let ax = match ax_ref.as_ref() {
+            Ok(ax) => ax,
+            Err(e) => {
+                // Can't read the screen right now: still report the main
+                // display's size and the apps, so the planner/router work
+                // (keyboard site-open needs no eyes) instead of 0x0.
+                eprintln!("[screen] accessibility down ({e}); reporting main display {}x{} with no front app", area.w, area.h);
+                return Some(Screen {
+                    apps: self.all.iter().map(|a| a.name.clone()).collect(),
+                    all_apps: self.all.iter().map(|a| a.name.clone()).collect(),
+                    size: (area.w, area.h),
+                    scale: 1.0,
+                    ..Default::default()
+                });
+            }
+        };
         let mut open = vec![];
         for n in ax.open_apps() {
             if let Some(a) = self.all.iter().find(|a| a.is(&n)).filter(|a| !open.contains(&a.name)) {
@@ -435,14 +498,14 @@ impl Linux {
         let Some(x) = &self.x else { return old };
         let app = self.front.borrow().as_ref().map(|f| f.0.clone())?;
         let a = x.area();
-        self.ax.as_ref().ok()?.rect(&n, self.start(&app)).map(|r| Rect { x: r.x - a.x, y: r.y - a.y, ..r }).or(old)
+        self.ax.borrow().as_ref().ok()?.rect(&n, self.start(&app)).map(|r| Rect { x: r.x - a.x, y: r.y - a.y, ..r }).or(old)
     }
     /// Where a menu opens: the place of "File" for "File > New".
     pub fn menu_rect(&self, path: &str) -> Option<Rect> {
         let a = self.x.as_ref()?.area();
         let app = self.front.borrow().as_ref().map(|f| f.0.clone())?;
         let menus = self.menus.borrow();
-        let r = self.ax.as_ref().ok()?.title_rect(&menus.as_ref()?.bars, path.split(" > ").next()?, self.start(&app))?;
+        let r = self.ax.borrow().as_ref().ok()?.title_rect(&menus.as_ref()?.bars, path.split(" > ").next()?, self.start(&app))?;
         Some(Rect { x: r.x - a.x, y: r.y - a.y, ..r })
     }
     pub fn mouse(&self) -> (f64, f64) {
@@ -479,9 +542,42 @@ impl Linux {
             None => p,
         })
     }
-    /// A picture for the model: the one chosen display, or a part of it.
+    /// A picture for the model: the one chosen (default main) display, or
+    /// a part of it. The live cast frame answers first; a portal
+    /// screenshot is the fallback, retried once for a fresh frame.
     pub fn shot(&self, part: Option<[f64; 4]>, w: u32, h: u32, own: &[Rect]) -> Result<String, String> {
-        Ok(base64(&self.picture_of(part, own, true)?.resize(w as usize, h as usize).jpeg()?))
+        if self.x.is_none() && cast::available() {
+            let area = self.view_area();
+            if let Some(pic) = cast::picture("") {
+                if !pic.looks_black() {
+                    let pic = match part {
+                        Some([x, y, pw, ph]) => {
+                            let kx = pic.w as f64 / area.w.max(1.0);
+                            let ky = pic.h as f64 / area.h.max(1.0);
+                            pic.cut((x * kx).max(0.0) as usize, (y * ky).max(0.0) as usize, (pw * kx).max(1.0) as usize, (ph * ky).max(1.0) as usize)
+                        }
+                        None => pic,
+                    };
+                    return Ok(base64(&pic.resize(w.max(1) as usize, h.max(1) as usize).jpeg()?));
+                }
+                eprintln!("[shot] cast frame black; falling back to screenshot");
+            } else {
+                eprintln!("[shot] no cast frame; falling back to screenshot");
+            }
+        }
+        let mut last = String::new();
+        for attempt in 0..2 {
+            match self.picture_of(part, own, true) {
+                Ok(pic) if !pic.looks_black() => {
+                    return Ok(base64(&pic.resize(w.max(1) as usize, h.max(1) as usize).jpeg()?));
+                }
+                Ok(_) => last = "the picture of the screen came back black".into(),
+                Err(e) => last = e,
+            }
+            eprintln!("[shot] attempt {attempt} failed: {last}");
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        Err(format!("I can't see the screen right now ({last})"))
     }
 
     // ---------- doing ----------
@@ -489,7 +585,7 @@ impl Linux {
     /// Runs with the app in front again instead of Swooplet's popup.
     fn there(&self, f: impl FnOnce(Hands) -> Result<(), String>) -> Result<(), String> {
         if self.is_beside() {
-            let x = self.x.as_ref().ok_or("Wayland has only one mouse and keyboard, and this step needs them. Switch off \"Work in the background\"")?;
+            let x = self.x.as_ref().ok_or_else(|| Self::bg_err("That step"))?;
             let w = self.window.borrow().ok_or("The window I worked in is closed")?;
             self.give_front_back(false); // notices where the person is before the desktop gets confused
             x.work_beside(Some(w))?;
@@ -594,7 +690,28 @@ impl Linux {
     /// Goes to a cell of a spreadsheet and looks whether it got there, so that nothing is ever written into the wrong one.
     /// None: the program has no box that can be read for this. Then its keys have to do.
     pub fn cell(&self, keys: &str, cell: &str) -> Option<Result<(), String>> {
-        let ax = self.ax.as_ref().ok()?;
+        self.heal_ax();
+        let ax_ref = self.ax.borrow();
+        let ax = ax_ref.as_ref().ok()?;
+        if self.bg() {
+            // the name box itself: fill it and activate it, no keys at all
+            let place = self.place.borrow().clone()?;
+            let go = || -> Result<(), String> {
+                *self.field.borrow_mut() = Some(place.clone());
+                if !(ax.fill(&place, cell) && ax.text_of(&place).is_some_and(|t| t.eq_ignore_ascii_case(cell))) {
+                    self.sel_all.set(true);
+                    self.type_beside(ax, cell, true)?;
+                }
+                self.key_beside(ax, "enter")?;
+                std::thread::sleep(Duration::from_millis(200));
+                if ax.says(&place).0.eq_ignore_ascii_case(cell) {
+                    Ok(())
+                } else {
+                    Err(format!("I could not get to {cell}, so I wrote nothing"))
+                }
+            };
+            return Some(go());
+        }
         let place = self.place.borrow().clone()?;
         let there = || ax.says(&place).0.eq_ignore_ascii_case(cell);
         let within = |ms: u64, is: &dyn Fn() -> bool| {
@@ -653,8 +770,17 @@ impl Linux {
         r
     }
     fn do_it(&self, a: &Act) -> Result<(), String> {
-        let ax = self.ax.as_ref().map_err(Clone::clone)?;
+        // Accessibility down must not block the keyboard: Key/Type/Open
+        // go through the portal and work blind. Only row/menu/set acts
+        // truly need the accessibility tree.
+        self.heal_ax();
+        let ax_ref = self.ax.borrow();
+        let ax_opt = ax_ref.as_ref().ok();
+        let ax = ax_opt;
         self.wait_for_opened(&|| true);
+        if self.bg() {
+            return self.do_beside(a);
+        }
         match a {
             Act::Open(name) => {
                 let app = self.all.iter().find(|a| a.name == *name).ok_or(format!("{name} is not installed"))?;
@@ -668,21 +794,22 @@ impl Linux {
                 // Already running on Wayland: focus its window, never launch it
                 // again (Chromium would open a new tab instead of switching).
                 if self.x.is_none() {
-                    if let Some((a, w)) = ax.app_window(&app.name) {
+                    if let Some((a, w)) = ax.and_then(|ax| ax.app_window(&app.name)) {
                         eprintln!("[open] {} already running; focusing its window", app.name);
-                        ax.focus(&w);
+                        ax.unwrap().focus(&w);
                         *self.front.borrow_mut() = Some((a, w));
                         std::thread::sleep(Duration::from_millis(400));
                         return Ok(());
                     }
                 }
                 let x = self.x.as_ref();
-                let before = Opening { at: Instant::now(), windows: x.map(X::windows).unwrap_or_default(), front: x.and_then(X::front), ahead: self.ahead(ax).map(|f| f.0) };
+                let before = Opening { at: Instant::now(), windows: x.map(X::windows).unwrap_or_default(), front: x.and_then(X::front), ahead: ax.and_then(|ax| self.ahead(ax)).map(|f| f.0) };
                 app.start()?;
                 *self.opening.borrow_mut() = Some(before);
                 Ok(())
             }
             Act::Menu(path) => {
+                let ax = ax.ok_or("I can't read the menus right now")?;
                 let n = self.menus.borrow().as_ref().and_then(|m| m.all.iter().find(|x| tidy(&x.0) == *path).map(|x| x.1.clone()));
                 let ok = ax.press(&n.ok_or("That menu is gone")?, false);
                 *self.menus.borrow_mut() = None; // its names and what is greyed out may change
@@ -690,6 +817,7 @@ impl Linux {
             }
             Act::Click(how, spot) => {
                 if let Spot::Row(r) = spot {
+                    let ax = ax.ok_or("I can't see that right now")?;
                     let (n, _) = self.node(r.id).ok_or("I lost sight of that")?;
                     let quiet = match how {
                         How::Click if r.role.ends_with("field") => ax.focus(&n),
@@ -729,13 +857,22 @@ impl Linux {
                 self.there(|h| h.scroll(way, *by, middle))
             }
             Act::Type(t, _) if self.x.is_none() && self.is_beside() => {
+                let ax = ax.ok_or("I can't write in the background right now")?;
                 let only = || self.places.borrow().iter().map(|p| p.0.clone()).find(|n| ax.can_write(n));
                 let n = self.field.borrow().clone().or_else(only).ok_or("Which field? Say \"click\" and its name first")?;
                 if ax.insert(&n, t) { Ok(()) } else { Err("This field can't be filled in the background on Wayland".into()) }
             }
             Act::Type(t, soft) => self.there(|h| h.write(t, *soft)),
+            Act::Key(k, n) if is_select_all(k) && !self.select_all_verified(ax) => {
+                // The keyboard is not verified to be in a text field, so
+                // this chord would select the whole page blue. Never send
+                // it; collapse any selection an earlier step left behind
+                // and say why nothing was selected.
+                self.clear_page_selection();
+                Err("I did not select all: no text field has the keyboard, so that would have selected the whole page. Click the field first".into())
+            }
             Act::Key(k, n) => self.there(|h| (0..*n).try_for_each(|_| h.press(k))),
-            Act::Set(r, v) => self.set(ax, r, v),
+            Act::Set(r, v) => self.set(ax.ok_or("I can't see that right now")?, r, v),
             Act::Window(what) => match (&self.x, self.window.borrow().or_else(|| self.x.as_ref()?.windows().last().copied())) {
                 (Some(x), Some(w)) if what == "next" && self.is_beside() => {
                     let other = x.windows().into_iter().rev().find(|o| *o != w).ok_or("There is no other window")?;
@@ -748,6 +885,470 @@ impl Linux {
                 _ => self.there(|h| h.press(match what.as_str() { "left" => "win+left", "right" => "win+right", "full" => "win+up", "minimize" => "win+h", _ => "alt+f4" })),
             },
         }
+    }
+    // ---------- working beside the person on Wayland ----------
+    // Wayland has one mouse and one keyboard and they are the person's. The
+    // portal (libei) seat, GrabFocus and bringing a window to the front all
+    // steal them, so in the background none of those is ever used here: every
+    // step is done by talking to the program itself through AT-SPI (press,
+    // insert, set value, move its scroll bar, hit-test inside its window), or
+    // it is refused with the way out named, never silently done in front.
+    fn bg(&self) -> bool {
+        self.x.is_none() && self.is_beside()
+    }
+    fn bg_err(what: &str) -> String {
+        format!("{what} can't be done in the background on Wayland: it needs your mouse or keyboard. Switch off \"Work in the background\" and ask again, and I will do it in front")
+    }
+    fn target_window(&self) -> Option<Node> {
+        self.front.borrow().as_ref().map(|f| f.1.clone())
+    }
+    /// The field typing goes into: the one chosen last, else the one the
+    /// program has chosen, else the only writable one, else its search field.
+    /// Never just the first of many: that is how text landed in the wrong box.
+    fn field_node(&self, ax: &Ax) -> Result<Node, String> {
+        if let Some(n) = self.field.borrow().clone().filter(|n| !ax.gone(n) && ax.can_write(n)) {
+            return Ok(n);
+        }
+        if let Some(w) = self.target_window() {
+            if let Some(n) = ax.focused_editable(&w) {
+                return Ok(n);
+            }
+        }
+        let places = self.places.borrow();
+        let writable: Vec<&(Node, Option<Rect>)> = places.iter().filter(|(n, _)| ax.can_write(n)).collect();
+        match writable.len() {
+            1 => Ok(writable[0].0.clone()),
+            0 => Err("Which field? Say \"click\" and its name first".into()),
+            _ => {
+                let search = writable.iter().find(|(n, _)| ax.names(n).to_lowercase().contains("search"));
+                match search {
+                    Some((n, _)) => Ok((*n).clone()),
+                    None => Err("There is more than one field here. Say \"click\" and the name of the one you mean first".into()),
+                }
+            }
+        }
+    }
+    fn do_beside(&self, a: &Act) -> Result<(), String> {
+        self.heal_ax();
+        let ax_ref = self.ax.borrow();
+        let ax = ax_ref.as_ref().map_err(Clone::clone)?;
+        match a {
+            Act::Open(name) => self.open_beside_wayland(ax, name),
+            Act::Menu(path) => {
+                let n = self.menus.borrow().as_ref().and_then(|m| m.all.iter().find(|x| tidy(&x.0) == *path).map(|x| x.1.clone()));
+                let ok = ax.press(&n.ok_or("That menu is gone")?, false);
+                *self.menus.borrow_mut() = None;
+                if ok { Ok(()) } else { Err("The menu did not open".into()) }
+            }
+            Act::Click(how, spot) => self.click_beside(ax, *how, spot),
+            Act::Move(_) => Err(Self::bg_err("Moving your pointer")),
+            Act::Drag(..) => Err(Self::bg_err("Dragging")),
+            Act::Scroll(way, by) => {
+                let w = self.target_window().ok_or("I lost sight of that window")?;
+                if ax.scroll(&w, way, *by) { Ok(()) } else { Err(Self::bg_err("Scrolling here")) }
+            }
+            Act::Type(t, soft) => self.type_beside(ax, t, *soft),
+            Act::Key(k, n) => (0..*n).try_for_each(|_| self.key_beside(ax, k)),
+            Act::Set(r, v) => self.set_beside(ax, r, v),
+            Act::Window(what) => self.window_beside(ax, what),
+        }
+    }
+    /// Opens a program without taking the front: one that is already open is
+    /// simply worked in where it is; a new one is started behind (an old
+    /// startup time, so the desktop keeps the person's window in front) and
+    /// adopted through AT-SPI when its window appears.
+    fn open_beside_wayland(&self, ax: &Ax, name: &str) -> Result<(), String> {
+        let app = self.all.iter().find(|a| a.name == name).ok_or(format!("{name} is not installed"))?;
+        if let Some((a, w)) = ax.app_window(&app.name) {
+            note!("beside: {} already open, working in it where it is", app.name);
+            *self.front.borrow_mut() = Some((a, w));
+            *self.field.borrow_mut() = None;
+            return Ok(());
+        }
+        app.start_behind()?;
+        let until = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(150));
+            if let Some((a, w)) = ax.app_window(&app.name) {
+                note!("beside: {} opened behind", app.name);
+                *self.front.borrow_mut() = Some((a, w));
+                *self.field.borrow_mut() = None;
+                std::thread::sleep(Duration::from_millis(300)); // it listens a moment after it can be seen
+                return Ok(());
+            }
+        }
+        Err(format!("{} does not open", app.name))
+    }
+    fn click_beside(&self, ax: &Ax, how: How, spot: &Spot) -> Result<(), String> {
+        match spot {
+            Spot::Row(r) => {
+                let (n, _) = self.node(r.id).ok_or("I lost sight of that")?;
+                if ax.gone(&n) {
+                    return Err("That is gone".into());
+                }
+                if how == How::Click && r.role.ends_with("field") {
+                    // chosen, not focused: GrabFocus would bring its window to
+                    // the front and take the person's keyboard with it
+                    *self.field.borrow_mut() = Some(n.clone());
+                    if let Some(t) = ax.text_of(&n) {
+                        ax.set_caret(&n, t.chars().count() as i32);
+                    }
+                    return Ok(());
+                }
+                if how == How::Show {
+                    return Err(Self::bg_err("Hovering over it"));
+                }
+                let ok = match how {
+                    How::Right => ax.press(&n, true),
+                    How::Double => ax.press(&n, false) && (ax.gone(&n) || ax.press(&n, false)),
+                    How::Click => ax.press(&n, false),
+                    How::Show => false, // refused above
+                };
+                if ok {
+                    if r.role.ends_with("field") {
+                        *self.field.borrow_mut() = Some(n);
+                    }
+                    Ok(())
+                } else {
+                    Err(Self::bg_err(&format!("Pressing {}", r.name)))
+                }
+            }
+            Spot::At(x, y) => {
+                if how == How::Show {
+                    return Err(Self::bg_err("Hovering over it"));
+                }
+                // found by looking: first the known things whose place holds
+                // the point (smallest first), then a hit-test inside the
+                // target window only, so the press can never land in the
+                // person's covering window
+                let known = self
+                    .places
+                    .borrow()
+                    .iter()
+                    .filter_map(|(n, r)| r.filter(|r| *x >= r.x && *x <= r.x + r.w && *y >= r.y && *y <= r.y + r.h).map(|r| (r.w * r.h, n.clone())))
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, n)| n)
+                    .filter(|n| !ax.gone(n));
+                if let Some(n) = known {
+                    if ax.can_write(&n) && how == How::Click {
+                        *self.field.borrow_mut() = Some(n);
+                        return Ok(());
+                    }
+                    if ax.press(&n, how == How::Right) {
+                        return Ok(());
+                    }
+                }
+                let w = self.target_window().ok_or("I lost sight of that window")?;
+                let mut n = ax.at_point(&w, *x, *y).ok_or_else(|| Self::bg_err("Pressing that place"))?;
+                for _ in 0..5 {
+                    if ax.usable(&n) {
+                        break;
+                    }
+                    match ax.parent(&n) {
+                        Some(p) if p != w => n = p,
+                        _ => break,
+                    }
+                }
+                if ax.can_write(&n) && how == How::Click {
+                    *self.field.borrow_mut() = Some(n);
+                    return Ok(());
+                }
+                if ax.press(&n, how == How::Right) {
+                    Ok(())
+                } else {
+                    Err(Self::bg_err("Pressing that place"))
+                }
+            }
+        }
+    }
+    fn type_beside(&self, ax: &Ax, t: &str, soft: bool) -> Result<(), String> {
+        let n = self.field_node(ax)?;
+        *self.field.borrow_mut() = Some(n.clone());
+        if self.sel_all.replace(false) {
+            // "select all" then typing replaces, as it would with a keyboard
+            let first = t.split('\n').next().unwrap_or(t);
+            if !ax.fill(&n, first) || !ax.text_of(&n).is_some_and(|a| a == first) {
+                return Err(Self::bg_err("Filling this field"));
+            }
+            if t.contains('\n') && !soft {
+                return self.key_beside(ax, "enter");
+            }
+            return Ok(());
+        }
+        if let Some((from, to)) = ax.selection(&n) {
+            ax.delete_range(&n, from, to);
+        }
+        let lines: Vec<&str> = t.split('\n').collect();
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                if soft {
+                    if !ax.insert_verified(&n, "\n") {
+                        return Err(Self::bg_err("Filling this field"));
+                    }
+                } else {
+                    self.key_beside(ax, "enter")?;
+                }
+            }
+            if !line.is_empty() && !ax.insert_verified(&n, line) {
+                return Err(Self::bg_err("Filling this field"));
+            }
+        }
+        Ok(())
+    }
+    /// A key, done by its meaning instead of on the person's keyboard:
+    /// enter activates the field, backspace deletes, arrows move the cursor,
+    /// shortcuts press the button or menu item that does the same thing.
+    fn key_beside(&self, ax: &Ax, k: &str) -> Result<(), String> {
+        let window = self.target_window();
+        let press_named = |names: &[&str]| window.as_ref().and_then(|w| ax.find_named(w, names)).is_some_and(|n| ax.press(&n, false));
+        let menu = |path: &str| {
+            let n = self.menus.borrow().as_ref().and_then(|m| m.all.iter().find(|x| tidy(&x.0) == path).map(|x| x.1.clone()));
+            n.is_some_and(|n| ax.press(&n, false))
+        };
+        match k {
+            "enter" => {
+                if let Ok(n) = self.field_node(ax) {
+                    if ax.press(&n, false) {
+                        return Ok(());
+                    }
+                    // a writing field with no activate takes the new line itself
+                    if ax.insert_verified(&n, "\n") {
+                        return Ok(());
+                    }
+                }
+                if press_named(&["ok", "search", "go", "send", "submit", "apply"]) {
+                    return Ok(());
+                }
+                Err(Self::bg_err("Pressing Enter here"))
+            }
+            "shift+enter" => {
+                let n = self.field_node(ax)?;
+                if ax.insert_verified(&n, "\n") { Ok(()) } else { Err(Self::bg_err("A new line here")) }
+            }
+            "escape" => {
+                if press_named(&["cancel", "close"]) {
+                    Ok(())
+                } else {
+                    Err(Self::bg_err("Pressing Escape here"))
+                }
+            }
+            "tab" | "shift+tab" => {
+                // the next field becomes the one typing goes into; no focus moves
+                let fields: Vec<Node> = self.places.borrow().iter().map(|(n, _)| n.clone()).filter(|n| ax.can_write(n)).collect();
+                if fields.is_empty() {
+                    return Err(Self::bg_err("Tabbing here"));
+                }
+                let now = self.field.borrow().clone().and_then(|f| fields.iter().position(|n| *n == f)).unwrap_or(0);
+                let next = if k == "tab" { (now + 1) % fields.len() } else { (now + fields.len() - 1) % fields.len() };
+                *self.field.borrow_mut() = Some(fields[next].clone());
+                Ok(())
+            }
+            "backspace" | "delete" | "del" => {
+                let n = self.field_node(ax)?;
+                if let Some((from, to)) = ax.selection(&n) {
+                    return if ax.delete_range(&n, from, to) { Ok(()) } else { Err(Self::bg_err("Deleting here")) };
+                }
+                let caret = ax.caret(&n);
+                let (from, to) = if k == "backspace" { (caret - 1, caret) } else { (caret, caret + 1) };
+                if caret < 0 || from < 0 || !ax.delete_range(&n, from, to) {
+                    return Err(Self::bg_err("Deleting here"));
+                }
+                ax.set_caret(&n, from);
+                Ok(())
+            }
+            "left" | "right" | "home" | "end" | "ctrl+left" | "ctrl+right" | "up" | "down" => {
+                let n = self.field_node(ax)?;
+                let text = ax.text_of(&n).unwrap_or_default();
+                let len = text.chars().count() as i32;
+                let caret = ax.caret(&n).clamp(0, len);
+                let chars: Vec<char> = text.chars().collect();
+                let at = match k {
+                    "left" => caret - 1,
+                    "right" => caret + 1,
+                    "home" => chars[..caret as usize].iter().rposition(|c| *c == '\n').map_or(0, |i| i as i32 + 1),
+                    "end" => chars[caret as usize..].iter().position(|c| *c == '\n').map_or(len, |i| caret + i as i32),
+                    "ctrl+left" => chars[..caret as usize].iter().rposition(|c| c.is_whitespace()).map_or(0, |i| i as i32),
+                    "ctrl+right" => chars[caret as usize..].iter().position(|c| c.is_whitespace()).map_or(len, |i| caret + i as i32 + 1),
+                    _ => {
+                        // up/down: the same place in the line above/below
+                        let start = chars[..caret as usize].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1);
+                        let column = caret as usize - start;
+                        if k == "up" {
+                            if start == 0 { caret } else {
+                                let prev = chars[..start - 1].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1);
+                                (prev + column.min(start - 1 - prev)) as i32
+                            }
+                        } else {
+                            match chars[caret as usize..].iter().position(|c| *c == '\n') {
+                                Some(i) => {
+                                    let next = caret as usize + i + 1;
+                                    let line = chars[next..].iter().position(|c| *c == '\n').map_or(len as usize, |j| next + j);
+                                    (next + column).min(line) as i32
+                                }
+                                None => len,
+                            }
+                        }
+                    }
+                };
+                if ax.set_caret(&n, at.clamp(0, len)) { Ok(()) } else { Err(Self::bg_err("Moving the cursor here")) }
+            }
+            "ctrl+a" => {
+                let n = self.field_node(ax)?;
+                let len = ax.text_of(&n).map_or(0, |t| t.chars().count() as i32);
+                ax.select(&n, 0, len); // some programs refuse; typing still replaces
+                self.sel_all.set(true);
+                Ok(())
+            }
+            "ctrl+c" | "ctrl+x" => {
+                let n = self.field_node(ax)?;
+                let text = ax.text_of(&n).unwrap_or_default();
+                let (from, to) = if self.sel_all.get() { (0, text.chars().count() as i32) } else { ax.selection(&n).ok_or("Nothing is selected to copy")? };
+                let picked: String = text.chars().skip(from as usize).take((to - from) as usize).collect();
+                clipboard_put(&picked)?;
+                if k == "ctrl+x" {
+                    ax.delete_range(&n, from, to);
+                    self.sel_all.set(false);
+                }
+                Ok(())
+            }
+            "ctrl+v" => {
+                let text = clipboard_get()?;
+                self.type_beside(ax, &text, true)
+            }
+            "ctrl+s" if menu("file > save") || press_named(&["save"]) => Ok(()),
+            "ctrl+f" | "ctrl+l" => {
+                // the search/address field becomes the typing field
+                let places = self.places.borrow();
+                let found = places.iter().find(|(n, _)| {
+                    let name = ax.names(n).to_lowercase();
+                    ax.can_write(n) && (name.contains("search") || name.contains("address") || name.contains("url") || name.contains("find"))
+                });
+                match found {
+                    Some((n, _)) => {
+                        *self.field.borrow_mut() = Some(n.clone());
+                        Ok(())
+                    }
+                    None => Err(Self::bg_err("Finding here")),
+                }
+            }
+            "ctrl+t" if press_named(&["new tab"]) => Ok(()),
+            "ctrl+r" | "f5" if press_named(&["reload", "refresh"]) => Ok(()),
+            "alt+left" if press_named(&["back"]) => Ok(()),
+            "alt+right" if press_named(&["forward"]) => Ok(()),
+            "ctrl+b" if press_named(&["bold"]) => Ok(()),
+            "ctrl+i" if press_named(&["italic"]) => Ok(()),
+            "ctrl+tab" | "ctrl+shift+tab" => {
+                let tabs = window.as_ref().map(|w| ax.tabs(w)).unwrap_or_default();
+                if tabs.len() < 2 {
+                    return Err(Self::bg_err("Switching tabs here"));
+                }
+                // the chosen tab is the one whose name the window carries
+                let title = window.as_ref().map(|w| ax.names(w)).unwrap_or_default();
+                let now = tabs.iter().position(|t| title.contains(&ax.names(t))).unwrap_or(0);
+                let next = if k == "ctrl+tab" { (now + 1) % tabs.len() } else { (now + tabs.len() - 1) % tabs.len() };
+                if ax.press(&tabs[next], false) { Ok(()) } else { Err(Self::bg_err("Switching tabs here")) }
+            }
+            _ if k.strip_prefix("ctrl+").is_some_and(|d| d.len() == 1 && d.as_bytes()[0].is_ascii_digit()) => {
+                let want = k[5..].parse::<usize>().unwrap_or(0);
+                let tabs = window.as_ref().map(|w| ax.tabs(w)).unwrap_or_default();
+                let tab = tabs.get(want.saturating_sub(1)).or(tabs.last());
+                match tab {
+                    Some(t) if ax.press(t, false) => Ok(()),
+                    _ => Err(Self::bg_err("Switching tabs here")),
+                }
+            }
+            _ if k.chars().count() == 1 => self.type_beside(ax, k, true),
+            "space" => self.type_beside(ax, " ", true),
+            _ => Err(Self::bg_err(&format!("Pressing {k} here"))),
+        }
+    }
+    fn set_beside(&self, ax: &Ax, r: &Row, v: &str) -> Result<(), String> {
+        let (n, _) = self.node(r.id).ok_or("I lost sight of that")?;
+        match r.role {
+            "checkbox" => {
+                if ax.checked(&n) == (v == "on") || ax.press(&n, false) {
+                    Ok(())
+                } else {
+                    Err(Self::bg_err(&format!("Setting {}", r.name)))
+                }
+            }
+            "slider" => {
+                let to: f64 = v.trim_end_matches('%').trim().parse().map_err(|_| format!("{v} is not a number"))?;
+                if ax.slide(&n, to) { Ok(()) } else { Err(Self::bg_err(&format!("Setting {}", r.name))) }
+            }
+            "dropdown" => {
+                if let Some(c) = ax.below(&n, v) {
+                    if ax.press(&c, false) {
+                        return Ok(());
+                    }
+                }
+                ax.press(&n, false);
+                let until = Instant::now() + Duration::from_millis(1200);
+                let window = self.target_window();
+                while Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(60));
+                    if let Some(c) = ax.below(&n, v).or_else(|| ax.below(window.as_ref()?, v)) {
+                        return if ax.press(&c, false) { Ok(()) } else { Err(format!("{v} could not be chosen")) };
+                    }
+                }
+                Err(format!("{} has no {v}", r.name))
+            }
+            _ => {
+                *self.field.borrow_mut() = Some(n.clone());
+                if ax.fill(&n, v) && ax.text_of(&n).is_some_and(|a| a == v) {
+                    return Ok(());
+                }
+                self.sel_all.set(true);
+                self.type_beside(ax, v, true)
+            }
+        }
+    }
+    fn window_beside(&self, ax: &Ax, what: &str) -> Result<(), String> {
+        match what {
+            "next" => {
+                // work in the next window where it is; nothing comes to the front
+                let all = ax.all_windows();
+                if all.len() < 2 {
+                    return Err("There is no other window".into());
+                }
+                let now = self.target_window();
+                let i = all.iter().position(|(_, w, _)| Some(w) == now.as_ref()).unwrap_or(0);
+                let (a, w, _) = &all[(i + 1) % all.len()];
+                *self.front.borrow_mut() = Some((a.clone(), w.clone()));
+                *self.field.borrow_mut() = None;
+                Ok(())
+            }
+            "minimize" | "close" => {
+                let w = self.target_window().ok_or("I lost sight of that window")?;
+                let name = if what == "minimize" { "minimize" } else { "close" };
+                match ax.find_named(&w, &[name]) {
+                    Some(n) if ax.press(&n, false) => Ok(()),
+                    _ => Err(Self::bg_err(&format!("{} this window", if what == "minimize" { "Minimizing" } else { "Closing" }))),
+                }
+            }
+            _ => Err(Self::bg_err("Arranging this window")),
+        }
+    }
+
+    /// Is a text field verified to hold the keyboard right now? The
+    /// remembered field first, then every place from the last screen
+    /// read (address bar, search box), then a search of the front
+    /// window. Only then may a select-all chord be sent.
+    fn select_all_verified(&self, ax: &Ax) -> bool {
+        if self.field.borrow().as_ref().is_some_and(|n| ax.verified_field(n)) {
+            return true;
+        }
+        let places: Vec<Node> = self.places.borrow().iter().map(|p| p.0.clone()).collect();
+        if ax.focused_among(&places) {
+            return true;
+        }
+        self.front.borrow().as_ref().is_some_and(|f| ax.focused_editable(&f.1).is_some())
+    }
+    /// Collapses a page selection an earlier step may have left blue:
+    /// Escape, then an arrow pair that cancels out. Only called when no
+    /// text field has the keyboard, so no caret is moved.
+    fn clear_page_selection(&self) {
+        let _ = self.there(|h| h.press("escape").and_then(|_| h.press("right")).and_then(|_| h.press("left")));
     }
     fn set(&self, ax: &Ax, r: &Row, v: &str) -> Result<(), String> {
         let (n, _) = self.node(r.id).ok_or("I lost sight of that")?;
@@ -789,18 +1390,52 @@ impl Linux {
                 if ax.fill(&n, v) {
                     return Ok(());
                 }
-                if !ax.focus(&n) {
+                // Ctrl+A only once this very field is verified focused
+                // (role + editable + focused). GrabFocus saying true, or
+                // a click that landed on the page, used to be enough —
+                // and the chord then selected the whole page blue while
+                // the typed text went nowhere. Focus, verify; click,
+                // verify again; if neither verifies, select nothing.
+                let verified = |ax: &Ax| {
+                    let until = Instant::now() + Duration::from_millis(400);
+                    loop {
+                        if ax.verified_field(&n) {
+                            return true;
+                        }
+                        if Instant::now() >= until {
+                            return false;
+                        }
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                };
+                ax.focus(&n);
+                if !verified(ax) {
                     let p = self.place(&Spot::Row(r.clone()))?;
                     self.there(|h| h.click(How::Click, p))?;
+                    ax.focus(&n);
+                    if !verified(ax) {
+                        self.clear_page_selection();
+                        return Err(format!("I could not focus {}, so I selected nothing", r.name));
+                    }
                 }
-                self.there(|h| h.press("ctrl+a").and_then(|_| h.write(v, false)))
+                *self.field.borrow_mut() = Some(n.clone());
+                self.there(|h| {
+                    h.press("ctrl+a")?;
+                    if v.is_empty() {
+                        h.press("delete")
+                    } else {
+                        h.write(v, false)
+                    }
+                })
             }
         }
     }
     /// Waits until the window in front stays the same for a moment.
     /// `go`: false as soon as the person stopped everything.
     pub fn settle(&self, go: &dyn Fn() -> bool) {
-        let Ok(ax) = &self.ax else { return };
+        self.heal_ax();
+        let ax_ref = self.ax.borrow();
+        let Ok(ax) = ax_ref.as_ref() else { return };
         self.wait_for_opened(go);
         let sign = || if self.is_beside() { self.same() } else { self.ahead(ax) }.map(|(_, w)| (ax.sign(&w), w));
         let until = Instant::now() + Duration::from_millis(3000);
@@ -898,9 +1533,44 @@ impl Hands<'_> {
     }
 }
 
+
+/// The clipboard, through the X11 side of the desktop (Mutter keeps it in
+/// step with Wayland's). It needs no focus and moves no pointer, which is
+/// what copy/paste in the background can honestly use; wl-copy would need
+/// the keyboard focus that background work must not take.
+fn clipboard_put(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut child = std::process::Command::new("xclip")
+        .args(["-selection", "clipboard", "-i"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| Linux::bg_err("Copying here"))?;
+    child.stdin.take().ok_or("Copying did not work")?.write_all(text.as_bytes()).map_err(|_| "Copying did not work".to_string())?;
+    std::thread::sleep(Duration::from_millis(80)); // xclip forks and holds the selection
+    Ok(())
+}
+fn clipboard_get() -> Result<String, String> {
+    let out = std::process::Command::new("xclip")
+        .args(["-selection", "clipboard", "-o"])
+        .output()
+        .map_err(|_| Linux::bg_err("Pasting here"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err("There is nothing to paste".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn select_all_chord_is_recognised() {
+        assert!(["ctrl+a", "cmd+a", "Ctrl+A", "control + a", "selectall"].iter().all(|k| is_select_all(k)));
+        assert!(["ctrl+l", "ctrl+t", "ctrl+shift+a", "a", "alt+a"].iter().all(|k| !is_select_all(k)));
+    }
     #[test]
     fn the_person_keeps_their_window() {
         // 1: the person's, 2: where Swooplet works, 3: another one of theirs, 9: the program that opens

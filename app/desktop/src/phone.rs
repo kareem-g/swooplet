@@ -36,11 +36,23 @@ pub enum Got {
     /// a scroll on the picture: fractions, and lines (down is positive)
     Scroll(f64, f64, i32),
     Text(String),
+    /// the phone wants the memories, to show them
+    Memory,
+    /// forget this memory
+    MemoryForget(u64),
+    /// pause memory, or switch it back on
+    MemoryPause(bool),
+    /// add a memory from the phone: kind, text, tags
+    MemoryAdd(String, String, Vec<String>),
+    /// change a memory from the phone: id, kind, text, tags
+    MemoryEdit(u64, String, String, Vec<String>),
     /// listening begins, or ends; `true` at the end: do what was said so far
     Talk(bool, bool),
     Sound(Vec<f32>),
     Stop,
     Reply(bool),
+    /// an update answer from the phone: "update" | "later" | "skip", and the kind
+    Update(String, String),
     Gone,
 }
 
@@ -325,8 +337,30 @@ fn meet(phones: &Arc<Phones>, key: &Key, line: TcpStream, mut from: Seal, mut to
                 }
             }
             "talk" => got(id, Got::Talk(yes("on"), yes("finish"))),
+            // memory, from a newer phone; an older computer just ignores
+            // these, and an older phone ignores the "memory" answer
+            "memory" => got(id, Got::Memory),
+            "memory_forget" => {
+                if let Some(n) = v["id"].as_u64() {
+                    got(id, Got::MemoryForget(n));
+                }
+            }
+            "memory_pause" => got(id, Got::MemoryPause(yes("paused"))),
+            "memory_add" | "memory_edit" => {
+                let kind: String = v["kind"].as_str().unwrap_or_default().chars().take(24).collect();
+                let text: String = v["text"].as_str().unwrap_or_default().trim().chars().take(500).collect();
+                let tags: Vec<String> = v["tags"].as_array().map(|a| a.iter().filter_map(|t| t.as_str()).take(8).map(|t| t.chars().take(40).collect()).collect()).unwrap_or_default();
+                if !text.is_empty() {
+                    if v["do"] == "memory_add" {
+                        got(id, Got::MemoryAdd(kind, text, tags));
+                    } else if let Some(n) = v["id"].as_u64() {
+                        got(id, Got::MemoryEdit(n, kind, text, tags));
+                    }
+                }
+            }
             "stop" => got(id, Got::Stop),
             "reply" => got(id, Got::Reply(yes("yes"))),
+            "update" => got(id, Got::Update(v["action"].as_str().unwrap_or_default().into(), v["kind"].as_str().unwrap_or_default().into())),
             "look" => drop(ask.try_send(())),
             "display" => got(id, Got::Display(v["id"].as_str().unwrap_or_default().into())),
             "displays" => got(id, Got::Displays),
@@ -396,7 +430,7 @@ mod tests {
         let ((tx, rx), (ptx, prx), p) = (channel(), channel(), phones.clone());
         std::thread::spawn(move || {
             let say = move |_, g| {
-                let _ = tx.send(match g { Got::Here => "here".into(), Got::Text(t) => t, Got::Talk(a, b) => format!("talk {a} {b}"), Got::Sound(x) => format!("sound {x:?}"), Got::Stop => "stop".into(), Got::Reply(y) => format!("reply {y}"), Got::Gone => "gone".to_string() });
+                let _ = tx.send(match g { Got::Here => "here".into(), Got::Text(t) => t, Got::Talk(a, b) => format!("talk {a} {b}"), Got::Sound(x) => format!("sound {x:?}"), Got::Stop => "stop".into(), Got::Reply(y) => format!("reply {y}"), Got::Update(a, k) => format!("update {a} {k}"), Got::Gone => "gone".to_string(), Got::Memory => "memory".into(), Got::MemoryForget(n) => format!("forget {n}"), Got::MemoryPause(p) => format!("pause {p}"), Got::MemoryAdd(k, t, _) => format!("add {k} {t}"), Got::MemoryEdit(n, k, t, _) => format!("edit {n} {k} {t}"), _ => "other".into() });
             };
             serve(p, 0, say, || Ok(vec![9, 9]), move |a| { let _ = ptx.send(a); })
         });
@@ -424,6 +458,10 @@ mod tests {
         assert_eq!(back.read(&mut s, 9999).unwrap(), [1, 9, 9]);
         s.write_all(&out.close(br#"{"do":"look"}"#)).unwrap();
         assert_eq!(back.read(&mut s, 9999).unwrap(), br#"{"e":"same"}"#);
+        for (m, want) in [(r#"{"do":"memory"}"#, "memory"), (r#"{"do":"memory_forget","id":7}"#, "forget 7"), (r#"{"do":"memory_pause","paused":true}"#, "pause true"), (r#"{"do":"memory_add","kind":"rule","text":"Use Firefox","tags":["browser"]}"#, "add rule Use Firefox"), (r#"{"do":"memory_edit","id":7,"kind":"rule","text":"Use Firefox always"}"#, "edit 7 rule Use Firefox always")] {
+            s.write_all(&out.close(m.as_bytes())).unwrap();
+            assert_eq!(next(&rx), want);
+        }
         // the same message once more is thrown out
         s.write_all(&order).unwrap();
         assert_eq!(next(&rx), "gone");

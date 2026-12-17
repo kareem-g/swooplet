@@ -75,6 +75,7 @@ mod state {
     pub const CHECKED: u64 = 1 << 4;
     pub const DEFUNCT: u64 = 1 << 6;
     pub const EDITABLE: u64 = 1 << 7;
+    pub const FOCUSED: u64 = 1 << 12;
     pub const MULTI_LINE: u64 = 1 << 17;
     pub const PRESSED: u64 = 1 << 20;
     pub const SENSITIVE: u64 = 1 << 24;
@@ -215,7 +216,16 @@ impl Ax {
                 !n.is_empty() && (n.contains(&want) || want.contains(&n))
             })?;
             let windows = self.kids(&apps[i]).await;
-            windows.into_iter().next().map(|w| (apps[i].clone(), w))
+            // The first window is often a pinned WhatsApp window; keys
+            // sent there never reach the browser tab the person meant.
+            let mut scored = Vec::new();
+            for w in windows {
+                let (st, name) = join(self.state(&w), self.name(&w)).await;
+                let score = (st & state::ACTIVE != 0) as i32 * 4 - name.to_lowercase().contains("pinned") as i32 * 2;
+                scored.push((score, w));
+            }
+            scored.sort_by_key(|(score, _)| -*score);
+            scored.into_iter().next().map(|(_, w)| (apps[i].clone(), w))
         })
     }
     /// Adds text where the cursor of a field is, without the keyboard.
@@ -335,17 +345,18 @@ impl Ax {
                 role::SLIDER => "slider",
                 role::MENU_ITEM | role::RADIO_MENU_ITEM => "menu item",
                 role::DESKTOP_ICON | role::ICON | role::IMAGE => "icon",
-                role::PASSWORD | role::SPIN_BUTTON | role::TERMINAL => "field",
+                role::PASSWORD => "password field",
+                role::SPIN_BUTTON | role::TERMINAL => "field",
                 role::ENTRY | role::TEXT if editable => "field",
                 role::LABEL | role::HEADING | role::STATIC | role::TEXT | role::ENTRY => "text",
                 _ if editable && now & state::MULTI_LINE != 0 => "field",
                 _ => "",
             };
-            let whole = matches!(role, "link" | "text" | "checkbox" | "slider" | "dropdown" | "field") || (matches!(role, "button" | "menu item" | "icon") && !name.trim().is_empty());
+            let whole = matches!(role, "link" | "text" | "checkbox" | "slider" | "dropdown" | "field" | "password field") || (matches!(role, "button" | "menu item" | "icon") && !name.trim().is_empty());
             let kids = if whole { vec![] } else { self.kids(&n).await };
             let mut inside: Vec<Found> = join_all(kids.into_iter().map(|k| self.walk(k, w, deep + 1))).await.into_iter().flatten().collect();
             if role.is_empty() || now & state::SENSITIVE == 0 {
-                if matches!(role, "field" | "text" | "dropdown") {
+                if matches!(role, "field" | "password field" | "text" | "dropdown") {
                     // right after it has started, a spreadsheet program shows its boxes in grey
                     self.keep_place(&n, w).await;
                 }
@@ -375,7 +386,7 @@ impl Ax {
                         value = format!("{:.0}", if b > a { (v - a) / (b - a) * 100.0 } else { v });
                     }
                 }
-                "field" => {
+                "field" | "password field" => {
                     let secret = kind == role::PASSWORD; // passwords are never read
                     if name.trim().is_empty() {
                         name = self.label(&n).await.unwrap_or(if secret { "Password" } else if kind == role::TERMINAL { "Terminal" } else if now & state::MULTI_LINE != 0 { "Text" } else { "Field" }.into());
@@ -494,6 +505,49 @@ impl Ax {
     pub fn can_write(&self, n: &Node) -> bool {
         zbus::block_on(self.state(n)) & state::EDITABLE != 0
     }
+    /// Is this node, right now, a text field that really has the
+    /// keyboard? Role, editable and focused must all say so. GrabFocus
+    /// answering true is not proof: Chromium can accept it while the
+    /// page body keeps the keyboard, and a Ctrl+A sent on that word
+    /// selects the whole page blue. A terminal is left out on purpose:
+    /// Ctrl+A there means "start of line", not select all.
+    pub fn verified_field(&self, n: &Node) -> bool {
+        zbus::block_on(self.verified(n))
+    }
+    async fn verified(&self, n: &Node) -> bool {
+        let (kind, now) = join(self.call::<_, u32>(n, ACCESSIBLE, "GetRole", &()), self.state(n)).await;
+        let field = matches!(kind, Some(role::ENTRY | role::TEXT | role::PASSWORD | role::SPIN_BUTTON | role::COMBO_BOX));
+        field && now & (state::EDITABLE | state::FOCUSED) == state::EDITABLE | state::FOCUSED
+    }
+    /// Any of these nodes a verified focused field? The places from the
+    /// last screen read include the address bar and the page's search
+    /// box, however deep in the page they sit.
+    pub fn focused_among(&self, nodes: &[Node]) -> bool {
+        zbus::block_on(async { join_all(nodes.iter().map(|n| self.verified(n))).await.into_iter().any(|v| v) })
+    }
+    async fn below_all(&self, root: &Node, deep: u32) -> Vec<Node> {
+        let mut all = vec![root.clone()];
+        let mut edge = vec![root.clone()];
+        for _ in 0..deep {
+            let kids: Vec<Node> = join_all(edge.iter().map(|k| self.kids(k))).await.into_iter().flatten().take(600).collect();
+            if kids.is_empty() || all.len() > 2400 {
+                break;
+            }
+            all.extend(kids.iter().cloned());
+            edge = kids;
+        }
+        all
+    }
+    /// The field the program itself has chosen in this window, if any:
+    /// focused, editable, and a text-field role. None means the keyboard
+    /// is on the page body or a button, where Ctrl+A must never go.
+    pub fn focused_editable(&self, window: &Node) -> Option<Node> {
+        zbus::block_on(async {
+            let all = self.below_all(window, 14).await;
+            let yes = join_all(all.iter().map(|n| self.verified(n))).await;
+            all.into_iter().zip(yes).find(|(_, v)| *v).map(|(n, _)| n)
+        })
+    }
     pub fn checked(&self, n: &Node) -> bool {
         zbus::block_on(self.state(n)) & (state::CHECKED | state::PRESSED) != 0
     }
@@ -523,6 +577,248 @@ impl Ax {
             None
         })
     }
+    // ---------- working beside the person (no mouse, no keyboard, no focus) ----------
+    // Everything below talks to the app itself through AT-SPI. None of it moves
+    // the person's pointer, takes their keyboard, or brings a window to the
+    // front: that is what makes it usable in the background on Wayland, where
+    // the portal/libei seat input and GrabFocus would steal all three.
+
+    /// The whole text of a field (never a password: those are not read).
+    pub fn text_of(&self, n: &Node) -> Option<String> {
+        zbus::block_on(async {
+            if self.call::<_, u32>(n, ACCESSIBLE, "GetRole", &()).await == Some(role::PASSWORD) {
+                return None;
+            }
+            let many: i32 = self.get(n, TEXT, "CharacterCount").await.unwrap_or(0);
+            if many <= 0 {
+                return Some(String::new());
+            }
+            self.call(n, TEXT, "GetText", &(0i32, many.min(200_000))).await
+        })
+    }
+    pub fn caret(&self, n: &Node) -> i32 {
+        zbus::block_on(self.get(n, TEXT, "CaretOffset")).unwrap_or(-1)
+    }
+    pub fn set_caret(&self, n: &Node, at: i32) -> bool {
+        zbus::block_on(self.call(n, TEXT, "SetCaretOffset", &(at.max(0),))).unwrap_or(false)
+    }
+    /// What is selected in a field, as (from, to) character places.
+    pub fn selection(&self, n: &Node) -> Option<(i32, i32)> {
+        zbus::block_on(async {
+            let many: i32 = self.get(n, TEXT, "NSelections").await.unwrap_or(0);
+            if many <= 0 {
+                return None;
+            }
+            self.call::<_, (i32, i32)>(n, TEXT, "GetSelection", &(0i32,)).await.filter(|(a, b)| b > a)
+        })
+    }
+    pub fn select(&self, n: &Node, from: i32, to: i32) -> bool {
+        zbus::block_on(async {
+            self.call::<_, bool>(n, TEXT, "SetSelection", &(0i32, from, to)).await.unwrap_or(false)
+                || self.call::<_, bool>(n, TEXT, "AddSelection", &(from, to)).await.unwrap_or(false)
+        })
+    }
+    pub fn delete_range(&self, n: &Node, from: i32, to: i32) -> bool {
+        zbus::block_on(self.call(n, "org.a11y.atspi.EditableText", "DeleteText", &(from.max(0), to.max(0)))).unwrap_or(false)
+    }
+    /// Puts text into a field at its cursor and checks that it really landed.
+    /// Some programs (web fields above all) answer InsertText with true and do
+    /// nothing, or refuse it while their window is not in front; then the whole
+    /// text is set instead, spliced at the cursor. False only when neither worked.
+    pub fn insert_verified(&self, n: &Node, t: &str) -> bool {
+        let before = self.text_of(n);
+        let at = match (self.caret(n), &before) {
+            (c, _) if c >= 0 => c,
+            (_, Some(s)) => s.chars().count() as i32, // no cursor known: at the end, never the start
+            _ => 0,
+        };
+        if self.insert_at(n, t, at) {
+            std::thread::sleep(Duration::from_millis(60));
+            match (&before, self.text_of(n)) {
+                (Some(b), Some(a)) if a.chars().count() >= b.chars().count() + t.chars().count() => return true,
+                (None, _) => return true, // a password: it said yes, and it is not read back
+                _ => {}
+            }
+        }
+        let Some(old) = before else { return false };
+        let cut = old.char_indices().nth(at as usize).map_or(old.len(), |(i, _)| i);
+        let new = format!("{}{t}{}", &old[..cut], &old[cut..]);
+        if self.fill(n, &new) {
+            std::thread::sleep(Duration::from_millis(60));
+            return self.text_of(n).is_some_and(|a| a == new);
+        }
+        false
+    }
+    fn insert_at(&self, n: &Node, t: &str, at: i32) -> bool {
+        zbus::block_on(self.call(n, "org.a11y.atspi.EditableText", "InsertText", &(at.max(0), t, t.chars().count() as i32))).unwrap_or(false)
+    }
+    /// The thing at a place on the screen, inside this window only: a click
+    /// found by looking (grounding) can then never land in the person's window,
+    /// even when theirs covers this one. Screen places first, then places
+    /// counted from the window (GTK 4 only knows those).
+    pub fn at_point(&self, window: &Node, x: f64, y: f64) -> Option<Node> {
+        zbus::block_on(async {
+            let hit = |x: i32, y: i32, kind: u32| async move {
+                let (bus, path): (String, OwnedObjectPath) = self.call(window, COMPONENT, "GetAccessibleAtPoint", &(x, y, kind)).await?;
+                let n = Node { bus, path: path.as_str().to_string() };
+                (n != *window && !n.path.ends_with("/accessible/root")).then_some(n)
+            };
+            let mut hits = vec![];
+            if let Some(n) = hit(x as i32, y as i32, 0).await {
+                hits.push(n);
+            }
+            if let Some((wx, wy, _, _)) = self.call::<_, (i32, i32, i32, i32)>(window, COMPONENT, "GetExtents", &(0u32,)).await {
+                if let Some(n) = hit(x as i32 - wx, y as i32 - wy, 1).await {
+                    if !hits.contains(&n) {
+                        hits.push(n);
+                    }
+                }
+            }
+            // the usable one wins: the other counting often lands on a filler
+            for n in &hits {
+                let (now, many) = join(self.state(n), self.get::<i32>(n, ACTION, "NActions")).await;
+                if now & state::EDITABLE != 0 || many.unwrap_or(0) > 0 {
+                    return Some(n.clone());
+                }
+            }
+            hits.into_iter().next()
+        })
+    }
+    pub fn parent(&self, n: &Node) -> Option<Node> {
+        zbus::block_on(async {
+            let (bus, path): (String, OwnedObjectPath) = self.get(n, ACCESSIBLE, "Parent").await?;
+            let p = Node { bus, path: path.as_str().to_string() };
+            (!p.path.ends_with("/accessible/root")).then_some(p)
+        })
+    }
+    /// Can this be pressed, or written in? (What a found-by-looking click needs.)
+    pub fn usable(&self, n: &Node) -> bool {
+        zbus::block_on(async {
+            let (now, many) = join(self.state(n), self.get::<i32>(n, ACTION, "NActions")).await;
+            now & state::SENSITIVE != 0 && (now & state::EDITABLE != 0 || many.unwrap_or(0) > 0)
+        })
+    }
+    async fn below_all(&self, root: &Node, deep: u32) -> Vec<Node> {
+        let mut all = vec![root.clone()];
+        let mut edge = vec![root.clone()];
+        for _ in 0..deep {
+            let kids: Vec<Node> = join_all(edge.iter().map(|k| self.kids(k))).await.into_iter().flatten().take(600).collect();
+            if kids.is_empty() {
+                break;
+            }
+            all.extend(kids.iter().cloned());
+            edge = kids;
+        }
+        all
+    }
+    /// A button, tab, link or menu item with one of these names in this window,
+    /// so that a shortcut (save, reload, back…) can be done by pressing the
+    /// thing itself instead of sending keys to the person's keyboard.
+    pub fn find_named(&self, window: &Node, names: &[&str]) -> Option<Node> {
+        zbus::block_on(async {
+            let all = self.below_all(window, 8).await;
+            let of = join_all(all.iter().map(|n| join3(self.call::<_, u32>(n, ACCESSIBLE, "GetRole", &()), self.state(n), self.name(n)))).await;
+            let pressable = |k: u32| matches!(k, role::BUTTON | role::MENU_BUTTON | role::TOGGLE_BUTTON | role::MENU_ITEM | role::PAGE_TAB | role::LINK | role::CHECK_BOX | role::RADIO_BUTTON | role::LIST_ITEM | role::TREE_ITEM);
+            let mut found: Option<(usize, Node)> = None;
+            for (n, (kind, now, name)) in all.into_iter().zip(of) {
+                let (kind, name) = (kind.unwrap_or(0), name.trim().to_lowercase());
+                if !pressable(kind) || now & (state::SENSITIVE | state::SHOWING) != state::SENSITIVE | state::SHOWING {
+                    continue;
+                }
+                if let Some(i) = names.iter().position(|w| name == *w || name.starts_with(&format!("{w} ")) || name.starts_with(&format!("{w}("))) {
+                    if found.as_ref().is_none_or(|(j, _)| i < *j) {
+                        found = Some((i, n));
+                    }
+                }
+            }
+            found.map(|(_, n)| n)
+        })
+    }
+    /// The tabs of a window, in order.
+    pub fn tabs(&self, window: &Node) -> Vec<Node> {
+        zbus::block_on(async {
+            let all = self.below_all(window, 6).await;
+            let kinds = join_all(all.iter().map(|n| self.call::<_, u32>(n, ACCESSIBLE, "GetRole", &()))).await;
+            all.into_iter().zip(kinds).filter(|(_, k)| *k == Some(role::PAGE_TAB)).map(|(n, _)| n).collect()
+        })
+    }
+    /// The field the program itself has chosen in this window, if any.
+    pub fn focused_editable(&self, window: &Node) -> Option<Node> {
+        zbus::block_on(async {
+            let all = self.below_all(window, 8).await;
+            let states = join_all(all.iter().map(|n| self.state(n))).await;
+            all.into_iter().zip(states).find(|(_, s)| s & state::FOCUSED != 0 && s & state::EDITABLE != 0).map(|(n, _)| n)
+        })
+    }
+    /// Every writable field in this window, in order.
+    pub fn editables(&self, window: &Node) -> Vec<Node> {
+        zbus::block_on(async {
+            let all = self.below_all(window, 8).await;
+            let states = join_all(all.iter().map(|n| self.state(n))).await;
+            all.into_iter().zip(states).filter(|(_, s)| s & state::EDITABLE != 0 && s & state::SENSITIVE != 0).map(|(n, _)| n).collect()
+        })
+    }
+    /// Scrolls this window by moving its scroll bar: no wheel, no pointer.
+    /// `by` counts wheel clicks as elsewhere; 0 with top/bottom goes to the end.
+    /// True also when it is already at that end (nothing more to scroll).
+    pub fn scroll(&self, window: &Node, way: &str, by: u32) -> bool {
+        zbus::block_on(async {
+            let all = self.below_all(window, 8).await;
+            let kinds = join_all(all.iter().map(|n| self.call::<_, u32>(n, ACCESSIBLE, "GetRole", &()))).await;
+            let bars: Vec<Node> = all.into_iter().zip(kinds).filter(|(_, k)| *k == Some(role::SCROLL_BAR)).map(|(n, _)| n).collect();
+            let across = matches!(way, "left" | "right");
+            let mut best: Option<(f64, Node, f64, f64, f64)> = None; // span, bar, low, high, now
+            for b in bars {
+                let (Some((low, high, now)), Some(r)) = (self.range(&b).await, self.extents(&b, 0, (0.0, 0.0)).await.or(self.extents(&b, 1, (0.0, 0.0)).await)) else { continue };
+                if high <= low || (r.w > r.h) != across {
+                    continue;
+                }
+                if best.as_ref().is_none_or(|(span, ..)| high - low > *span) {
+                    best = Some((high - low, b, low, high, now));
+                }
+            }
+            let Some((span, bar, low, high, now)) = best else { return false };
+            let step: f64 = self.get(&bar, VALUE, "MinimumIncrement").await.unwrap_or(0.0);
+            let delta = match (way, by) {
+                ("top" | "left", 0) => low - now,
+                ("bottom" | "right", 0) => high - now,
+                _ => {
+                    let one = if step > 0.0 { step * 3.0 } else { span / 50.0 };
+                    one * by.max(1) as f64 * if matches!(way, "up" | "left") { -1.0 } else { 1.0 }
+                }
+            };
+            let want = (now + delta).clamp(low, high);
+            if (want - now).abs() < f64::EPSILON {
+                return true; // already at the end
+            }
+            if self.call::<_, ()>(&bar, PROPERTIES, "Set", &(VALUE, "CurrentValue", Value::from(want))).await.is_none() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+            self.range(&bar).await.is_some_and(|(_, _, v)| (v - now).abs() > f64::EPSILON)
+        })
+    }
+    /// Every window of every program: (program, window, title). Swooplet and
+    /// the desktop's own frames do not count.
+    pub fn all_windows(&self) -> Vec<(Node, Node, String)> {
+        let root = Node { bus: "org.a11y.atspi.Registry".into(), path: "/org/a11y/atspi/accessible/root".into() };
+        let me = std::process::id();
+        zbus::block_on(async {
+            let apps = self.kids(&root).await;
+            let all = join_all(apps.into_iter().map(|a| async move {
+                let (pid, name) = join(self.pid(&a.bus), self.name(&a)).await;
+                if pid == me || NOT_APPS.contains(&name.as_str()) {
+                    return vec![];
+                }
+                let windows = self.kids(&a).await;
+                let names = join_all(windows.iter().map(|w| self.name(w))).await;
+                windows.into_iter().zip(names).map(|(w, t)| (a.clone(), w, t)).collect::<Vec<_>>()
+            }))
+            .await;
+            all.into_iter().flatten().collect()
+        })
+    }
+
     /// Changes when the window shows something else.
     pub fn sign(&self, window: &Node) -> (String, usize, usize) {
         zbus::block_on(async {

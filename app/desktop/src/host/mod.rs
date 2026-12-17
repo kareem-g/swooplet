@@ -37,6 +37,11 @@ pub fn glimpse(r: Rect) -> Option<String> {
     #[cfg(not(target_os = "linux"))]
     return Some(r).and(None);
 }
+fn next_seq() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    SEQ.fetch_add(1, Ordering::SeqCst) + 1
+}
 pub struct Computer {
     app: AppHandle,
     native: native::Native,
@@ -78,6 +83,27 @@ impl Host for Computer {
         self.native.shot(part, w, h)
     }
     fn act(&self, a: &Act) -> Result<(), String> {
+        // the glass cursor swoops to where this will land, as it lands
+        {
+            let seq = next_seq();
+            let k = if cfg!(target_os = "macos") { 1.0 } else { self.app.primary_monitor().ok().flatten().map_or(1.0, |m| m.scale_factor()) };
+            let resolve = |spot: &Spot| -> Option<((f64, f64), Option<Rect>)> {
+                let r = match spot {
+                    Spot::At(x, y) => Rect { x: *x, y: *y, w: 0.0, h: 0.0 },
+                    Spot::Row(r) if r.role == "menu" => self.native.menu_rect(&r.name)?,
+                    Spot::Row(r) => self.native.rect(r.id)?,
+                };
+                let r = Rect { x: r.x / k, y: r.y / k, w: r.w / k, h: r.h / k };
+                Some(((r.x + r.w / 2.0, r.y + r.h / 2.0), Some(r)))
+            };
+            if let Some(mut e) = crate::cursor::for_act(a, seq, resolve) {
+                let set = self.app.state::<crate::App>().set();
+                e.lang = crate::cursor::lang_of("", &set.language);
+                e.background = set.background;
+                e.ghost_enabled = set.agent_cursor_ghost;
+                crate::cursor_event(&self.app, &e);
+            }
+        }
         self.native.act(a)
     }
     #[cfg(target_os = "linux")]
@@ -92,6 +118,7 @@ impl Host for Computer {
         self.native.begin(beside);
     }
     fn end(&self) {
+        crate::cursor_event(&self.app, &crate::cursor::CursorEvent::new("hide", next_seq()));
         self.native.end();
     }
     fn draw(&self, marks: &[Mark]) {
@@ -108,6 +135,20 @@ impl Host for Computer {
                 Some(json!({"x": r.x / k, "y": r.y / k, "w": r.w / k, "h": r.h / k, "label": m.label, "shape": m.shape.name(), "color": m.color}))
             })
             .collect();
+        for m in marks {
+            let r = match &m.spot {
+                Spot::At(x, y) => Some(Rect { x: *x, y: *y, w: 0.0, h: 0.0 }),
+                Spot::Row(r) if r.role == "menu" => self.native.menu_rect(&r.name),
+                Spot::Row(r) => self.native.rect(r.id),
+            };
+            if let Some(r) = r {
+                let mut e = crate::cursor::CursorEvent::new(if m.shape.name() == "point" { "guide" } else { "highlight" }, next_seq());
+                e.at = Some(((r.x + r.w / 2.0) / k, (r.y + r.h / 2.0) / k));
+                e.rect = Some(Rect { x: r.x / k, y: r.y / k, w: r.w / k, h: r.h / k });
+                e.name = m.label.clone();
+                crate::cursor_event(&self.app, &e);
+            }
+        }
         let Some(w) = self.paper() else { return };
         let _ = self.app.emit_to("draw", "draw", &list);
         if marks.is_empty() {
@@ -136,6 +177,25 @@ impl Host for Computer {
 pub fn displays(app: &AppHandle) -> Vec<serde_json::Value> {
     #[cfg(target_os = "macos")]
     return native::displays();
+    #[cfg(target_os = "linux")]
+    {
+        // Mutter's primary flag is the truth on GNOME; Tauri/XWayland
+        // monitor order put the second display first for this user.
+        let list = swooplet_linux::displays_list();
+        if !list.is_empty() {
+            let main_at = list.iter().find(|d| d.6).map(|d| (d.2, d.3));
+            return list.iter().enumerate().map(|(i, d)| {
+                let hint = match (d.6, main_at) {
+                    (true, _) => String::new(),
+                    (false, Some((mx, my))) if (d.2 - mx).abs() >= (d.3 - my).abs() => if d.2 < mx { " · left".into() } else { " · right".into() },
+                    (false, Some((_, my))) => if d.3 < my { " · above".into() } else { " · below".into() },
+                    _ => String::new(),
+                };
+                let label = if d.6 { format!("Main display · {}×{}", d.4, d.5) } else { format!("Display {} · {}×{}{}", i + 1, d.4, d.5, hint) };
+                serde_json::json!({"id": d.0, "label": label, "w": d.4, "h": d.5, "x": d.2, "y": d.3, "main": d.6})
+            }).collect();
+        }
+    }
     #[cfg(not(target_os = "macos"))]
     {
         let main = app.primary_monitor().ok().flatten();

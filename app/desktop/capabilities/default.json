@@ -2,6 +2,15 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "The popup may only listen to events and call Swooplet's own commands",
-  "windows": ["pill", "card", "draw", "settings"],
-  "permissions": ["core:event:default", "core:window:allow-start-dragging"]
+  "windows": [
+    "pill",
+    "card",
+    "draw",
+    "settings",
+    "cursor-*"
+  ],
+  "permissions": [
+    "core:event:default",
+    "core:window:allow-start-dragging"
+  ]
 }

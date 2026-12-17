@@ -7,13 +7,14 @@
 </head>
 <body>
 <main id="pill" data-state="idle" data-go="talk">
-  <button id="mark" aria-label="Settings"><svg class="i" viewBox="0 0 24 24"><path class="tail" d="M3.5 5.5c5-.9 8.600 1.500 9.900 6.100"/><path d="m11.400 11.500 9.100 3.300-4 1.900-1.900 4z" fill="currentColor"/></svg></button>
+  <button id="mark" aria-label="Settings"><svg class="i" viewBox="0 0 24 24"><path class="tail" d="M3.5 5.5c5-.9 8.600 1.500 9.900 6.100"/><path d="m11.400 11.500 9.100 3.300-4 1.900-1.900 4z" fill="currentColor"/></svg><i id="dot" hidden></i></button>
   <div id="line">
     <input id="text" aria-label="Tell Swooplet what to do" placeholder="Type or say what to do" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
     <div id="said" role="status" hidden></div>
   </div>
   <span id="time" hidden></span>
-  <span id="choice" hidden><button id="no">No</button><button id="yes">Yes</button></span>
+  <button id="undo" hidden>Undo</button>
+  <span id="choice" hidden><button id="skip" hidden>Skip</button><button id="no">No</button><button id="yes">Yes</button></span>
   <button id="go" aria-label="Talk">
     <svg class="i g-talk" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10.500v3M8 7.500v9M12 4.500v15M16 8v8M20 10.500v3"/></svg>
     <svg class="i g-send" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5.500M6 11l6-6 6 6"/></svg>
@@ -21,6 +22,7 @@
     <span class="g-live"><i></i><i></i><i></i><i></i><i></i></span>
   </button>
 </main>
+<script src="i18n.js"></script>
 <script src="glass.js"></script>
 <script src="pill.js"></script>
 </body>

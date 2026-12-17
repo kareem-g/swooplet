@@ -17,10 +17,17 @@ pub struct Settings {
     pub url: String,
     /// ask before deleting, sending, buying or publishing
     pub careful: bool,
+    /// language for safety confirmations ("ar", "tr", "de", …); empty is English
+    pub language: String,
     /// only show what would happen
     pub practice: bool,
     /// work beside the person: their mouse, keyboard and window in front are left alone
     pub background: bool,
+    /// show Swooplet's own glass cursor where it acts (never your pointer)
+    #[serde(default = "yes")]
+    pub agent_cursor: bool,
+    #[serde(default = "yes")]
+    pub agent_cursor_ghost: bool,
     /// answer questions from the web; only the words of the question leave the computer
     pub web: bool,
     pub sounds: bool,
@@ -30,8 +37,20 @@ pub struct Settings {
     pub phone: bool,
     /// which display the phone is shown, by its place and size ("1920,0,2560,1440"); empty: the main one
     pub display: String,
+    /// one-time migration done: the default display is the MAIN one.
+    /// After this, a display the person picks is remembered as picked.
+    #[serde(default)]
+    pub display_main_migrated: bool,
     pub key: String,
+    /// check for app/model/voice updates by itself and alert; installing
+    /// always waits until the person taps or says Update
+    pub update_auto: bool,
+    /// "hourly" | "daily" | "weekly" | "manual"
+    pub update_interval: String,
+    /// "stable" | "beta"
+    pub update_channel: String,
 }
+fn yes() -> bool { true }
 impl Default for Settings {
     fn default() -> Self {
         let v = &VENDORS[0];
@@ -44,14 +63,21 @@ impl Default for Settings {
             vendor_model: v.model.into(),
             url: v.url.into(),
             careful: true,
+            language: String::new(),
             practice: false,
             background: false,
+            agent_cursor: true,
+            agent_cursor_ghost: true,
             web: false,
             sounds: true,
             listen: true,
             phone: false,
             display: String::new(),
+            display_main_migrated: false,
             key: if cfg!(target_os = "macos") { "Alt+Space" } else { "Ctrl+Alt+Space" }.into(),
+            update_auto: true,
+            update_interval: "daily".into(),
+            update_channel: "stable".into(),
         }
     }
 }

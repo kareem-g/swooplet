@@ -2,6 +2,12 @@
 //! in one JSON file in a folder the host chooses, and recalled as a short
 //! text block the planner can read before it acts.
 //!
+//! Enabled by default on every platform (desktop Linux/Mac, and the phone,
+//! whose commands run in this same brain): no setup, no opt-in. The host
+//! just opens it at startup. (A screen archive, if added, is separate and
+//! opt-in; this typed memory is not.) A corrupt or truncated file never
+//! disables memory: it is quarantined and the latest good backup restored.
+//!
 //! Clean-room implementation inspired by the "Computer Memory" concept in
 //! Freefall (MIT) and MiniSkydive (Apache-2.0). No code was copied from
 //! either project; only the idea of typed, recallable memories is borrowed.
@@ -15,6 +21,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// File inside the memory folder.
 pub const FILE_NAME: &str = "memory.json";
+/// Core typed memory is on by default everywhere; hosts must not gate
+/// opening it behind a setting or first-run setup.
+pub const ENABLED_BY_DEFAULT: bool = true;
+/// Current on-disk schema. Version 1 (no checksum) still loads and is
+/// migrated on the next save.
+pub const SCHEMA_VERSION: u64 = 2;
+/// Rotating backups kept beside the main file (memory.json.bak1..bak3).
+pub const BACKUPS_KEPT: usize = 3;
 /// A good default size for the block injected into the planner prompt.
 pub const DEFAULT_RECALL_CHARS: usize = 1200;
 const MAX_ENTRIES: usize = 500;
@@ -104,6 +118,8 @@ pub struct Memory {
     folder: PathBuf,
     entries: Vec<MemoryEntry>,
     next_id: u64,
+    /// switched off by the person: nothing is recalled or stored
+    paused: bool,
 }
 
 fn now() -> u64 {
@@ -112,6 +128,27 @@ fn now() -> u64 {
 
 fn tidy(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The words that make a memory itself, for telling "the same thing again"
+/// from a new thing: case, spacing and end punctuation do not matter, nor
+/// does the "(before, it wrongly did: ...)" a correction carries, nor a
+/// leading "no," / "remember that" the person happened to say it with.
+fn memory_key(text: &str) -> String {
+    let mut t = tidy(text).to_lowercase();
+    if let Some(at) = t.find(" (before, it wrongly did:") {
+        t.truncate(at);
+    }
+    for pre in ["remember that ", "remember ", "no, ", "nope, ", "لا، ", "افتكر ان ", "افتكر "] {
+        if let Some(rest) = t.strip_prefix(pre) {
+            t = rest.to_string();
+            break;
+        }
+    }
+    t.trim_end_matches(['.', '!', '?', '؟', ' ']).to_string()
+}
+fn same_memory(a: &str, b: &str) -> bool {
+    !memory_key(a).is_empty() && memory_key(a) == memory_key(b)
 }
 
 fn cut(s: &str, most: usize) -> String {
@@ -187,54 +224,191 @@ fn same_word(a: &str, b: &str) -> bool {
         || (b.chars().count() >= 4 && a.starts_with(b))
 }
 
+
+/// FNV-1a over a canonical rendering of the entries: enough to notice a
+/// torn or tampered file, no dependency needed.
+fn checksum(entries: &[MemoryEntry], next_id: u64) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for b in bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(next_id.to_string().as_bytes());
+    for e in entries {
+        feed(format!("\n{}|{}|{}|{}|{}|{}|{}", e.id, e.kind.as_str(), e.text,
+                     e.tags.join(","), e.created, e.last_used, e.uses).as_bytes());
+    }
+    format!("{h:016x}")
+}
+
+/// Parse and sanitize one memory file body (any schema version we know).
+/// Broken entries are dropped, secrets never resurrect, a checksum
+/// mismatch (when present) rejects the whole body so the caller can
+/// fall back to a backup.
+fn parse(raw: &str) -> Result<(Vec<MemoryEntry>, u64, bool), String> {
+    let v: Value = serde_json::from_str(raw).map_err(|e| format!("not readable memory: {e}"))?;
+    if !v.is_object() {
+        return Err("memory file is not an object".into());
+    }
+    if v["version"].as_u64().unwrap_or(1) > SCHEMA_VERSION {
+        return Err("memory file is from a newer Swooplet".into());
+    }
+    let mut entries: Vec<MemoryEntry> = Vec::new();
+    let mut next_id = v["next_id"].as_u64().unwrap_or(1).max(1);
+    if let Some(list) = v["memories"].as_array() {
+        for item in list {
+            let (Some(id), Some(kind), Some(text)) = (
+                item["id"].as_u64(),
+                item["kind"].as_str().and_then(Kind::parse),
+                item["text"].as_str(),
+            ) else { continue };
+            let text = cut(&tidy(text), MAX_TEXT_CHARS);
+            if text.is_empty() || looks_secret(&text) || entries.iter().any(|e| e.id == id) {
+                continue;
+            }
+            let mut tags: Vec<String> = Vec::new();
+            if let Some(a) = item["tags"].as_array() {
+                for t in a.iter().filter_map(|t| t.as_str()) {
+                    let t = cut(&tidy(t).to_lowercase(), 40);
+                    if !t.is_empty() && !looks_secret(&t) && !tags.contains(&t) && tags.len() < MAX_TAGS {
+                        tags.push(t);
+                    }
+                }
+            }
+            entries.push(MemoryEntry {
+                id, kind, text, tags,
+                created: item["created"].as_u64().unwrap_or(0),
+                last_used: item["last_used"].as_u64().unwrap_or(0),
+                uses: item["uses"].as_u64().unwrap_or(0),
+            });
+            next_id = next_id.max(id + 1);
+            if entries.len() >= MAX_ENTRIES { break; }
+        }
+    }
+    if let Some(want) = v["checksum"].as_str() {
+        if want != checksum(&entries, next_id) {
+            return Err("memory checksum mismatch".into());
+        }
+    }
+    // One thing remembered twice is one memory: merge duplicates an
+    // older build stored, whatever kind they were filed under.
+    let mut kept: Vec<MemoryEntry> = Vec::new();
+    for e in entries {
+        if let Some(old) = kept.iter_mut().find(|k| same_memory(&k.text, &e.text)) {
+            for tag in e.tags {
+                if !old.tags.contains(&tag) && old.tags.len() < MAX_TAGS { old.tags.push(tag); }
+            }
+            old.uses += e.uses;
+            old.last_used = old.last_used.max(e.last_used);
+            old.created = old.created.min(e.created);
+        } else { kept.push(e); }
+    }
+    Ok((kept, next_id, v["paused"].as_bool().unwrap_or(false)))
+}
+
+/// Cross-process write lock: a create-new lock file, spun on briefly,
+/// broken when stale, and given up on (proceeding unlocked) rather than
+/// ever blocking or crashing memory.
+struct FileLock { path: PathBuf, held: bool }
+impl FileLock {
+    fn acquire(folder: &Path) -> FileLock {
+        let path = folder.join(".memory.lock");
+        for _ in 0..500 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return FileLock { path, held: true };
+                }
+                Err(_) => {
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .map(|t| t.elapsed().map(|d| d.as_secs() > 15).unwrap_or(false))
+                        .unwrap_or(false);
+                    if stale { let _ = std::fs::remove_file(&path); continue; }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+        eprintln!("swooplet memory: write lock busy, saving without it");
+        FileLock { path, held: false }
+    }
+}
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        if self.held { let _ = std::fs::remove_file(&self.path); }
+    }
+}
+
 impl Memory {
-    /// Open (creating if needed) the memory folder and load what is there.
-    /// A corrupt file is an error rather than being silently overwritten.
+    /// Open (creating if needed) the memory folder and load what is
+    /// there. On by default: a fresh folder just works, and a corrupt
+    /// or truncated file is quarantined with the latest good backup
+    /// restored instead of memory silently turning off. Only a folder
+    /// that cannot be created is an error.
     pub fn open(folder: &Path) -> Result<Memory, String> {
         std::fs::create_dir_all(folder)
             .map_err(|e| format!("cannot make the memory folder {}: {e}", folder.display()))?;
-        let path = folder.join(FILE_NAME);
-        let mut memory = Memory { folder: folder.to_path_buf(), entries: Vec::new(), next_id: 1 };
-        let raw = match std::fs::read_to_string(&path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(memory),
-            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-        };
-        if raw.trim().is_empty() {
-            return Ok(memory);
-        }
-        let v: Value = serde_json::from_str(&raw)
-            .map_err(|e| format!("{} is not readable memory: {e}", path.display()))?;
-        memory.next_id = v["next_id"].as_u64().unwrap_or(1).max(1);
-        if let Some(list) = v["memories"].as_array() {
-            for item in list {
-                let (Some(id), Some(kind), Some(text)) = (
-                    item["id"].as_u64(),
-                    item["kind"].as_str().and_then(Kind::parse),
-                    item["text"].as_str(),
-                ) else {
-                    continue; // skip a broken entry, keep the rest
-                };
-                if looks_secret(text) {
-                    continue; // never resurrect a secret, however it got in
+        let mut memory = Memory { folder: folder.to_path_buf(), entries: Vec::new(), next_id: 1, paused: false };
+        let path = memory.path();
+        match std::fs::read_to_string(&path) {
+            Ok(raw) if !raw.trim().is_empty() => match parse(&raw) {
+                Ok((entries, next_id, paused)) => {
+                    memory.entries = entries;
+                    memory.next_id = next_id;
+                    memory.paused = paused;
+                    // Migrate an old plain (v1, no checksum) file in place.
+                    if !raw.contains("\"checksum\"") {
+                        let _lock = FileLock::acquire(folder);
+                        let _ = memory.save();
+                    }
+                    return Ok(memory);
                 }
-                let tags = item["tags"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|t| t.as_str().map(str::to_string)).collect())
-                    .unwrap_or_default();
-                memory.entries.push(MemoryEntry {
-                    id,
-                    kind,
-                    text: text.to_string(),
-                    tags,
-                    created: item["created"].as_u64().unwrap_or(0),
-                    last_used: item["last_used"].as_u64().unwrap_or(0),
-                    uses: item["uses"].as_u64().unwrap_or(0),
-                });
-                memory.next_id = memory.next_id.max(id + 1);
+                Err(e) => {
+                    eprintln!("swooplet memory: {} is corrupt ({e}); recovering", path.display());
+                    let quarantine = folder.join(format!(
+                        "{FILE_NAME}.corrupt-{}-{}", now(), std::process::id()));
+                    let _ = std::fs::rename(&path, &quarantine);
+                }
+            },
+            Ok(_) => {} // empty file: fresh, or truncated to nothing; backups below decide
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("swooplet memory: cannot read {}: {e}; recovering", path.display()),
+        }
+        // Main file missing/corrupt/empty: restore the latest good backup.
+        for n in 1..=BACKUPS_KEPT {
+            let bak = folder.join(format!("{FILE_NAME}.bak{n}"));
+            if let Ok(raw) = std::fs::read_to_string(&bak) {
+                if let Ok((entries, next_id, paused)) = parse(&raw) {
+                    eprintln!("swooplet memory: restored {} memories from {}", entries.len(), bak.display());
+                    memory.entries = entries;
+                    memory.next_id = next_id;
+                    memory.paused = paused;
+                    let _lock = FileLock::acquire(folder);
+                    let _ = memory.save();
+                    return Ok(memory);
+                }
             }
         }
-        Ok(memory)
+        Ok(memory) // nothing good to restore: start empty, memory stays on
+    }
+
+    /// Re-read the file under the write lock so two processes (or
+    /// threads with their own handle) remembering at once merge
+    /// instead of overwriting each other. Best effort: an unreadable
+    /// file keeps the in-memory state, which the next save rewrites.
+    fn reload(&mut self) {
+        if let Ok(raw) = std::fs::read_to_string(self.path()) {
+            if !raw.trim().is_empty() {
+                if let Ok((entries, next_id, paused)) = parse(&raw) {
+                    self.entries = entries;
+                    self.next_id = next_id;
+                    self.paused = paused;
+                }
+            }
+        }
     }
 
     /// The file the memories live in (for showing in Settings).
@@ -255,10 +429,101 @@ impl Memory {
         &self.entries
     }
 
-    /// Remember one thing. Returns its id. Remembering the same kind and
-    /// text again merges tags and counts as a use instead of duplicating.
+    /// Paused by the person: [`Memory::recall`] says nothing and nothing
+    /// new is stored until it is switched back on.
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn set_paused(&mut self, paused: bool) -> Result<(), String> {
+        if self.paused == paused {
+            return Ok(());
+        }
+        self.paused = paused;
+        if let Err(e) = self.save() {
+            self.paused = !paused;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Change one memory. False when there was no such id. The same
+    /// secret rule as [`Memory::remember`] applies.
+    pub fn edit(&mut self, id: u64, kind: Kind, text: &str, tags: &[&str]) -> Result<bool, String> {
+        let text = cut(&tidy(text), MAX_TEXT_CHARS);
+        if text.is_empty() {
+            return Err("a memory cannot be empty".to_string());
+        }
+        if looks_secret(&text) || tags.iter().any(|t| looks_secret(t)) {
+            return Err("that looks like a secret, so it was not saved".to_string());
+        }
+        if self.entries.iter().any(|e| e.id != id && same_memory(&e.text, &text)) {
+            return Err("that is already remembered".to_string());
+        }
+        let mut clean_tags: Vec<String> = Vec::new();
+        for tag in tags {
+            let tag = cut(&tidy(tag).to_lowercase(), 40);
+            if !tag.is_empty() && !clean_tags.contains(&tag) && clean_tags.len() < MAX_TAGS {
+                clean_tags.push(tag);
+            }
+        }
+        let before = self.entries.clone();
+        let Some(e) = self.entries.iter_mut().find(|e| e.id == id) else {
+            return Ok(false);
+        };
+        e.kind = kind;
+        e.text = text;
+        e.tags = clean_tags;
+        e.last_used = now();
+        if let Err(err) = self.save() {
+            self.entries = before;
+            return Err(err);
+        }
+        Ok(true)
+    }
+
+    /// Forget everything at once. The pause choice stays as it is.
+    pub fn clear(&mut self) -> Result<(), String> {
+        let before = std::mem::take(&mut self.entries);
+        if let Err(e) = self.save() {
+            self.entries = before;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// All of it as one JSON document, the same shape as the file, for
+    /// exporting or for showing on the phone.
+    pub fn snapshot(&self) -> Value {
+        json!({
+            "paused": self.paused,
+            "memories": self.entries.iter().map(|e| json!({
+                "id": e.id,
+                "kind": e.kind.as_str(),
+                "text": e.text,
+                "tags": e.tags,
+                "created": e.created,
+                "last_used": e.last_used,
+                "uses": e.uses,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// The export file's contents.
+    pub fn export_json(&self) -> String {
+        let mut v = self.snapshot();
+        v["version"] = json!(1);
+        serde_json::to_string_pretty(&v).unwrap_or_default()
+    }
+
+    /// Remember one thing. Returns its id. Remembering the same thing
+    /// again (same words, any kind) merges tags and counts as a use
+    /// instead of duplicating.
     /// Text that looks like a secret is refused.
     pub fn remember(&mut self, kind: Kind, text: &str, tags: &[&str]) -> Result<u64, String> {
+        if self.paused {
+            return Err("Memory is paused, so that was not remembered. Switch it back on in Settings".to_string());
+        }
         let text = cut(&tidy(text), MAX_TEXT_CHARS);
         if text.is_empty() {
             return Err("nothing to remember".to_string());
@@ -273,12 +538,14 @@ impl Memory {
                 clean_tags.push(tag);
             }
         }
+        let _lock = FileLock::acquire(&self.folder);
+        self.reload();
         let before = self.entries.clone();
         let at = now();
         let id = if let Some(old) = self
             .entries
             .iter_mut()
-            .find(|e| e.kind == kind && e.text.eq_ignore_ascii_case(&text))
+            .find(|e| same_memory(&e.text, &text))
         {
             for tag in clean_tags {
                 if !old.tags.contains(&tag) && old.tags.len() < MAX_TAGS {
@@ -323,6 +590,8 @@ impl Memory {
 
     /// Forget one memory by id. False when there was no such id.
     pub fn forget(&mut self, id: u64) -> Result<bool, String> {
+        let _lock = FileLock::acquire(&self.folder);
+        self.reload();
         let before = self.entries.clone();
         self.entries.retain(|e| e.id != id);
         if self.entries.len() == before.len() {
@@ -341,7 +610,7 @@ impl Memory {
     /// Included memories count as used. Pass [`DEFAULT_RECALL_CHARS`] for
     /// the usual planner-sized block.
     pub fn recall(&mut self, query: &str, max_chars: usize) -> String {
-        if max_chars == 0 || self.entries.is_empty() {
+        if self.paused || max_chars == 0 || self.entries.is_empty() {
             return String::new();
         }
         let asked = words(query);
@@ -407,42 +676,140 @@ impl Memory {
         if used.is_empty() {
             return String::new();
         }
-        for i in used {
-            self.entries[i].uses += 1;
-            self.entries[i].last_used = at;
+        let used_ids: Vec<u64> = used.iter().map(|&i| self.entries[i].id).collect();
+        {
+            let _lock = FileLock::acquire(&self.folder);
+            self.reload();
+            for e in self.entries.iter_mut().filter(|e| used_ids.contains(&e.id)) {
+                e.uses += 1;
+                e.last_used = at;
+            }
+            let _ = self.save(); // use counts are nice to keep, never vital
         }
-        let _ = self.save(); // use counts are nice to keep, never vital
         block
     }
 
-    /// Learn from a correction. `said` is what the person said, `did` is
-    /// what Swooplet had just done (may be empty). When `said` sounds like
-    /// a correction ("no, use Firefox", "always ask first", "لا، مش كده")
-    /// it is stored as a [`Kind::Correction`] and its id is returned;
-    /// otherwise nothing is stored and `None` comes back. A correction
-    /// carrying a secret is quietly dropped, never stored.
+    /// Learn on its own, with no "remember that" needed. `said` is what
+    /// the person said, `did` is what Swooplet had just done (may be
+    /// empty). A correction ("no, use Firefox", "always ask first",
+    /// "لا، مش كده") is stored as a [`Kind::Correction`], a plain
+    /// preference ("I prefer the main display") as a
+    /// [`Kind::Preference`], and its id is returned; anything else
+    /// stores nothing and `None` comes back. The same correction said
+    /// again merges into the one entry, even when what it wrongly did
+    /// before was different. A secret is quietly dropped, never stored.
     pub fn learn_from_correction(&mut self, said: &str, did: &str) -> Result<Option<u64>, String> {
         let said = tidy(said);
-        if said.is_empty() || !sounds_like_correction(&said) {
+        let kind = if sounds_like_correction(&said) {
+            Kind::Correction
+        } else if sounds_like_preference(&said) {
+            Kind::Preference
+        } else {
+            return Ok(None);
+        };
+        // Not a lesson: a stop phrase, a bare yes/no, or a question.
+        let low = said.to_lowercase();
+        let words = said.split_whitespace().count();
+        let arabic = said.chars().any(|c| ('\u{600}'..='\u{6ff}').contains(&c));
+        if self.paused
+            || said.is_empty()
+            || said.ends_with('?')
+            || said.ends_with('؟')
+            || words < if arabic { 2 } else { 3 }
+            || ["never mind", "no wait", "forget it", "stop", "cancel", "no", "yes", "لا", "خلاص"]
+                .iter()
+                .any(|stop| low.trim_end_matches(['.', '!']) == *stop)
+        {
             return Ok(None);
         }
+        // Already known: one entry, and saying it again is just a use.
+        if let Some((id, kind, text)) = self
+            .entries
+            .iter()
+            .find(|e| same_memory(&e.text, &said))
+            .map(|e| (e.id, e.kind, e.text.clone()))
+        {
+            return Ok(Some(self.remember(kind, &text, &[]).unwrap_or(id)));
+        }
         let did = tidy(did);
-        let text = if did.is_empty() {
+        let text = if did.is_empty() || kind == Kind::Preference {
             said.clone()
         } else {
             format!("{said} (before, it wrongly did: {})", cut(&did, 160))
         };
-        match self.remember(Kind::Correction, &text, &[]) {
+        match self.remember(kind, &text, &[]) {
             Ok(id) => Ok(Some(id)),
             Err(e) if e.contains("secret") => Ok(None),
             Err(e) => Err(e),
         }
     }
 
+    /// Learn from a failure so the same failure is not repeated
+    /// (the Freefall/MiniSkydive "Computer Memory" loop): what was
+    /// asked, why it failed, and a concrete next-time hint, stored as
+    /// a standing correction the planner recalls before retrying.
+    /// Repeating the identical failure merges and counts as a use.
+    pub fn learn_from_failure(&mut self, said: &str, why: &str, did: &[String]) -> Result<Option<u64>, String> {
+        let (said, why) = (tidy(said), tidy(why));
+        if said.is_empty() || why.is_empty() {
+            return Ok(None);
+        }
+        let low = format!("{} {}", said.to_lowercase(), why.to_lowercase());
+        let hint = if low.contains("whatsapp") || low.contains("chat") {
+            "switch to the existing WhatsApp window or tab first, verify the chat name, and only then type; do not open a new browser window"
+        } else if low.contains("http") || low.contains("website") || low.contains("site")
+            || low.contains(".com") || low.contains(".org") || low.contains(".net") {
+            "site-open recipe: focus the existing browser window, press Ctrl+L (Cmd+L on Mac) for the address bar, type the URL, press Enter, wait for the load, then verify the page title"
+        } else if ["browser", "chrome", "chromium", "tab", "window", "switch"]
+            .iter().any(|w| low.contains(w)) {
+            "switch to the existing browser window or tab first instead of opening a new one, and verify by the window or tab title"
+        } else if low.contains("can't find") || low.contains("could not find") || low.contains("not there") {
+            "look again and check the windows and tabs that are already open before giving up; verify by title and visible text, not by position"
+        } else {
+            "check what is already open and verify each step, instead of repeating the same attempt"
+        };
+        let mut text = format!("When asked \"{}\", it failed: {}. Next time: {hint}.",
+                               cut(&said, 160), cut(&why, 160));
+        if !did.is_empty() {
+            text.push_str(&format!(" (It had done: {})", cut(&did.join(", "), 120)));
+        }
+        match self.remember(Kind::Correction, &text, &topic_tags(&low)) {
+            Ok(id) => Ok(Some(id)),
+            Err(e) if e.contains("secret") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Learn a proven recipe from a success, so a repeated job starts
+    /// from what already worked. Only for repeatable jobs (opening,
+    /// switching, sending, sites); one-off chatter stores nothing.
+    pub fn learn_from_success(&mut self, said: &str, did: &[String]) -> Result<Option<u64>, String> {
+        let said = tidy(said);
+        let low = said.to_lowercase();
+        const JOBS: [&str; 10] = ["open", "switch", "go to", "send", "play",
+            "fullscreen", "full screen", "website", "site", "tab"];
+        if said.is_empty() || did.is_empty() || !JOBS.iter().any(|w| low.contains(w)) {
+            return Ok(None);
+        }
+        let text = format!("Recipe that worked for \"{}\": {}.",
+                           cut(&said, 140), cut(&did.join("; "), 240));
+        match self.remember(Kind::Procedure, &text, &topic_tags(&low)) {
+            Ok(id) => Ok(Some(id)),
+            Err(e) if e.contains("secret") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Atomic save: rotate the current good file into the backups,
+    /// write a unique temp file beside it, fsync, rename over, fsync
+    /// the folder. A crash anywhere leaves either the old or the new
+    /// complete file, plus backups. Callers hold the write lock.
     fn save(&self) -> Result<(), String> {
         let v = json!({
-            "version": 1,
+            "version": SCHEMA_VERSION,
             "next_id": self.next_id,
+            "paused": self.paused,
+            "checksum": checksum(&self.entries, self.next_id),
             "memories": self.entries.iter().map(|e| json!({
                 "id": e.id,
                 "kind": e.kind.as_str(),
@@ -454,15 +821,32 @@ impl Memory {
             })).collect::<Vec<_>>(),
         });
         let body = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
-        // Write beside the real file, then rename over it, so a crash
-        // mid-write can never leave half a memory file behind.
-        let tmp = self.folder.join(format!(".{FILE_NAME}.tmp-{}", std::process::id()));
+        // Rotate backups, but only from a main file that still parses,
+        // so a corrupt main can never evict a good backup.
+        if let Ok(raw) = std::fs::read_to_string(self.path()) {
+            if parse(&raw).is_ok() {
+                for n in (1..BACKUPS_KEPT).rev() {
+                    let _ = std::fs::rename(
+                        self.folder.join(format!("{FILE_NAME}.bak{n}")),
+                        self.folder.join(format!("{FILE_NAME}.bak{}", n + 1)));
+                }
+                let _ = std::fs::copy(self.path(), self.folder.join(format!("{FILE_NAME}.bak1")));
+            }
+        }
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP: AtomicU64 = AtomicU64::new(0);
+        let tmp = self.folder.join(format!(
+            ".{FILE_NAME}.tmp-{}-{}", std::process::id(), TMP.fetch_add(1, Ordering::Relaxed)));
         let write = (|| -> std::io::Result<()> {
             use std::io::Write;
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(body.as_bytes())?;
             f.sync_all()?;
-            std::fs::rename(&tmp, self.path())
+            drop(f);
+            std::fs::rename(&tmp, self.path())?;
+            #[cfg(unix)]
+            std::fs::File::open(&self.folder)?.sync_all()?;
+            Ok(())
         })();
         if let Err(e) = write {
             let _ = std::fs::remove_file(&tmp);
@@ -472,14 +856,33 @@ impl Memory {
     }
 }
 
+/// Tags for the topics a request touches, so recall finds the lesson
+/// even when the next request is phrased differently.
+fn topic_tags(low: &str) -> Vec<&'static str> {
+    const TOPICS: [&str; 12] = ["whatsapp", "chromium", "chrome", "browser",
+        "youtube", "telegram", "tab", "window", "website", "site", "chat", "fullscreen"];
+    TOPICS.iter().copied().filter(|t| low.contains(t)).collect()
+}
+
 fn sounds_like_correction(said: &str) -> bool {
     let low = format!(" {} ", said.to_lowercase());
-    const CUES: [&str; 26] = [
+    const CUES: [&str; 34] = [
         " no ", " no,", " nope", " not that", " wrong", " instead",
         " always ", " never ", " don't ", " do not ", " remember ",
         " from now on", " i said ", " i meant ", " use the other",
+        " i prefer ", " i like ", " my favorite", " my favourite",
         "لا،", " لا ", "مش كده", "غلط", "بدل ", "دايما", "دائماً",
-        "أبداً", "ابدا", "افتكر", "تذكر",
+        "أبداً", "ابدا", "افتكر", "تذكر", "بحب", "بفضل", "المفضل", "أفضل",
+    ];
+    CUES.iter().any(|c| low.contains(c))
+}
+
+fn sounds_like_preference(said: &str) -> bool {
+    let low = format!(" {} ", said.to_lowercase());
+    const CUES: [&str; 13] = [
+        " i prefer ", " i like ", " i don't like ", " i do not like ",
+        " i hate ", " my favourite ", " my favorite ",
+        " please always ", "بحب ", "ما بحبش ", "بفضل ", "أفضل ", "المفضل ",
     ];
     CUES.iter().any(|c| low.contains(c))
 }
@@ -626,10 +1029,107 @@ mod tests {
         assert_eq!(e.kind, Kind::Correction);
         assert!(e.text.contains("Firefox") && e.text.contains("Chrome"), "{}", e.text);
         assert!(m.learn_from_correction("لا، مش كده، افتح فايرفوكس", "").unwrap().is_some());
+        // The same correction again, after a different mistake, is the
+        // same one memory, not a second copy.
+        let again = m
+            .learn_from_correction("No, use Firefox instead.", "opened Safari")
+            .unwrap()
+            .expect("correction recognised again");
+        assert_eq!(again, id);
+        assert_eq!(m.list().iter().filter(|e| e.text.contains("Firefox")).count(), 1);
+        // A plain preference is learned with no "remember that" either,
+        // and saying it again does not duplicate it.
+        let pref = m.learn_from_correction("I prefer the main display", "").unwrap().expect("preference stored");
+        assert_eq!(m.learn_from_correction("i prefer the main display.", "").unwrap(), Some(pref));
+        assert_eq!(m.list().iter().filter(|e| e.text.to_lowercase().contains("main display")).count(), 1);
+        // Stop phrases and questions are not lessons.
+        assert_eq!(m.learn_from_correction("never mind", "").unwrap(), None);
+        assert_eq!(m.learn_from_correction("no", "").unwrap(), None);
+        assert_eq!(m.learn_from_correction("why do you always do that?", "").unwrap(), None);
         // A correction carrying a secret stores nothing and does not fail.
         let before = m.len();
         assert_eq!(m.learn_from_correction("no, the password is hunter2", "").unwrap(), None);
         assert_eq!(m.len(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pause_stops_recall_and_storing_and_survives_reopen() {
+        let dir = folder("paused");
+        let mut m = Memory::open(&dir).unwrap();
+        m.remember(Kind::Rule, "Use Firefox as the browser", &["browser"]).unwrap();
+        m.set_paused(true).unwrap();
+        assert!(m.paused());
+        assert_eq!(m.recall("open the browser", DEFAULT_RECALL_CHARS), "");
+        assert!(m.remember(Kind::Rule, "Ask before deleting", &[]).is_err());
+        assert_eq!(m.learn_from_correction("no, use Firefox instead", "").unwrap(), None);
+        assert_eq!(m.len(), 1, "nothing new was stored while paused");
+        // editing and forgetting still work while paused: it is the
+        // person's own list either way
+        let id = m.list()[0].id;
+        assert!(m.edit(id, Kind::Rule, "Use Firefox, always", &["browser"]).unwrap());
+        drop(m);
+        let mut m = Memory::open(&dir).unwrap();
+        assert!(m.paused(), "the pause choice is kept in the file");
+        m.set_paused(false).unwrap();
+        assert!(m.recall("browser", DEFAULT_RECALL_CHARS).contains("Firefox"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_changes_one_memory_and_keeps_the_rules() {
+        let dir = folder("edit");
+        let mut m = Memory::open(&dir).unwrap();
+        let id = m.remember(Kind::Preference, "Answers in Arabic", &["language"]).unwrap();
+        m.remember(Kind::Rule, "Ask before sending email", &[]).unwrap();
+        assert!(m.edit(id, Kind::Preference, "Answers in Egyptian Arabic", &["language", "arabic"]).unwrap());
+        let e = m.list().iter().find(|e| e.id == id).unwrap();
+        assert_eq!(e.text, "Answers in Egyptian Arabic");
+        assert_eq!(e.tags.len(), 2);
+        assert!(!m.edit(9999, Kind::Rule, "nothing", &[]).unwrap(), "no such id");
+        assert!(m.edit(id, Kind::Rule, "the password is hunter2", &[]).is_err(), "secrets stay out");
+        assert!(m.edit(id, Kind::Rule, "ask before sending email", &[]).is_err(), "no duplicates by editing");
+        assert!(m.edit(id, Kind::Preference, "  ", &[]).is_err(), "not empty");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_and_clear() {
+        let dir = folder("export");
+        let mut m = Memory::open(&dir).unwrap();
+        m.remember(Kind::Person, "Mesut likes short answers", &["mesut"]).unwrap();
+        let v: Value = serde_json::from_str(&m.export_json()).unwrap();
+        assert_eq!(v["version"], 1);
+        assert_eq!(v["paused"], false);
+        assert_eq!(v["memories"][0]["kind"], "person");
+        assert_eq!(v["memories"][0]["text"], "Mesut likes short answers");
+        m.clear().unwrap();
+        assert!(m.is_empty());
+        drop(m);
+        assert!(Memory::open(&dir).unwrap().is_empty(), "clearing is saved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_install_is_on_and_a_corrupt_file_is_moved_aside() {
+        let dir = folder("corrupt");
+        let m = Memory::open(&dir).unwrap();
+        assert!(!m.paused(), "memory is on by default");
+        drop(m);
+        std::fs::write(dir.join(FILE_NAME), "{not json, truncated").unwrap();
+        let mut m = Memory::open(&dir).unwrap();
+        assert!(m.is_empty() && !m.paused());
+        // the damaged file is kept, not overwritten
+        let kept: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt")).collect();
+        assert_eq!(kept.len(), 1);
+        assert!(std::fs::read_to_string(kept[0].path()).unwrap().contains("truncated"));
+        // and memory works again straight away
+        m.remember(Kind::Rule, "Use the blue Chromium for WhatsApp", &["chromium", "whatsapp"]).unwrap();
+        drop(m);
+        let mut m = Memory::open(&dir).unwrap();
+        assert!(m.recall("message Mesut on WhatsApp", DEFAULT_RECALL_CHARS).contains("blue Chromium"),
+            "recall after restart reaches the planner block");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -642,6 +1142,206 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(m.len(), 1);
         assert_eq!(m.list()[0].tags.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_install_memory_is_on_by_default() {
+        assert!(ENABLED_BY_DEFAULT);
+        let dir = folder("default-on");
+        // No setup, no opt-in: open a brand-new folder and it just works.
+        let mut m = Memory::open(&dir).unwrap();
+        assert!(m.is_empty());
+        m.remember(Kind::Preference, "The blue Chromium is the browser to use", &["chromium"]).unwrap();
+        assert!(m.recall("open the browser", DEFAULT_RECALL_CHARS).contains("blue Chromium"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_recall_reaches_the_planner_block() {
+        let dir = folder("restart");
+        {
+            let mut m = Memory::open(&dir).unwrap();
+            m.remember(Kind::App, "Use the blue Chromium, not Chrome", &["browser", "chromium"]).unwrap();
+            m.remember(Kind::Person, "Mesut likes the cat story told short", &["mesut", "whatsapp"]).unwrap();
+        }
+        // After a restart the recalled block the planner prompt carries
+        // still names both, for a WhatsApp-to-Mesut style request.
+        let mut m = Memory::open(&dir).unwrap();
+        let block = m.recall("open WhatsApp and tell Mesut the cat story", DEFAULT_RECALL_CHARS);
+        assert!(block.contains("Mesut"), "{block}");
+        let block = m.recall("open the browser", DEFAULT_RECALL_CHARS);
+        assert!(block.contains("blue Chromium"), "{block}");
+        // Forget survives a restart too.
+        let id = m.list().iter().find(|e| e.text.contains("Mesut")).unwrap().id;
+        assert!(m.forget(id).unwrap());
+        let mut m = Memory::open(&dir).unwrap();
+        assert!(!m.recall("tell Mesut", DEFAULT_RECALL_CHARS).contains("cat story"));
+        assert_eq!(m.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_or_truncated_file_recovers_from_backup() {
+        for (name, wreck) in [("corrupt", "not json at all {{{"), ("truncated", "{\"version\":2,\"memor")] {
+            let dir = folder(name);
+            {
+                let mut m = Memory::open(&dir).unwrap();
+                m.remember(Kind::Rule, "Always ask before sending", &[]).unwrap();
+                m.remember(Kind::Preference, "Answers in Arabic", &[]).unwrap();
+            }
+            std::fs::write(dir.join(FILE_NAME), wreck).unwrap();
+            let mut m = Memory::open(&dir).unwrap(); // never an error, never off
+            assert!(m.len() >= 1, "{name}: backup restored, got {}", m.len());
+            assert!(m.recall("sending", DEFAULT_RECALL_CHARS).contains("Always ask"), "{name}");
+            // The wreck was quarantined, not silently overwritten.
+            let quarantined = std::fs::read_dir(&dir).unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
+            assert!(quarantined, "{name}: corrupt file quarantined");
+            // And memory keeps working afterwards.
+            m.remember(Kind::Rule, "Ask before deleting", &[]).unwrap();
+            assert_eq!(Memory::open(&dir).unwrap().len(), m.len());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn corrupt_with_no_backup_starts_empty_but_on() {
+        let dir = folder("corrupt-nobak");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FILE_NAME), "garbage").unwrap();
+        let mut m = Memory::open(&dir).unwrap();
+        assert!(m.is_empty());
+        m.remember(Kind::Preference, "Tea without sugar", &[]).unwrap();
+        assert_eq!(Memory::open(&dir).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tampered_file_fails_checksum_and_recovers() {
+        let dir = folder("tamper");
+        {
+            let mut m = Memory::open(&dir).unwrap();
+            m.remember(Kind::Rule, "Always ask before sending", &[]).unwrap();
+            m.remember(Kind::Rule, "Never delete without asking", &[]).unwrap();
+        }
+        let path = dir.join(FILE_NAME);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, raw.replace("Never delete", "Always delete")).unwrap();
+        let m = Memory::open(&dir).unwrap();
+        assert!(m.list().iter().all(|e| !e.text.contains("Always delete")),
+            "tampered entry must not load: {:?}", m.list());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_plain_v1_file_loads_and_migrates() {
+        let dir = folder("v1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FILE_NAME),
+            r#"{"version":1,"next_id":7,"memories":[{"id":6,"kind":"person","text":"Mesut likes short answers","tags":["mesut"],"created":1,"last_used":1,"uses":2}]}"#).unwrap();
+        let mut m = Memory::open(&dir).unwrap();
+        assert_eq!(m.len(), 1);
+        assert!(m.recall("mesut", DEFAULT_RECALL_CHARS).contains("short answers"));
+        let raw = std::fs::read_to_string(m.path()).unwrap();
+        assert!(raw.contains("\"checksum\"") && raw.contains("\"version\": 2"), "{raw}");
+        let id = m.remember(Kind::Rule, "Ask first", &[]).unwrap();
+        assert!(id >= 7, "ids continue from the old file, got {id}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backups_rotate_and_stay_bounded() {
+        let dir = folder("backups");
+        let mut m = Memory::open(&dir).unwrap();
+        for i in 0..6 {
+            m.remember(Kind::Episode, &format!("Thing number {i} happened"), &[]).unwrap();
+        }
+        for n in 1..=BACKUPS_KEPT {
+            assert!(dir.join(format!("{FILE_NAME}.bak{n}")).exists(), "bak{n} exists");
+        }
+        assert!(!dir.join(format!("{FILE_NAME}.bak{}", BACKUPS_KEPT + 1)).exists());
+        // The newest backup is the state before the last save.
+        let bak = std::fs::read_to_string(dir.join(format!("{FILE_NAME}.bak1"))).unwrap();
+        assert!(bak.contains("Thing number 4") && !bak.contains("Thing number 5"), "{bak}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_remembers_all_survive() {
+        let dir = folder("concurrent");
+        Memory::open(&dir).unwrap();
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let dir = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut m = Memory::open(&dir).unwrap();
+                for i in 0..5 {
+                    m.remember(Kind::Episode, &format!("Thread {t} note {i}"), &[]).unwrap();
+                }
+            }));
+        }
+        for h in handles { h.join().unwrap(); }
+        let m = Memory::open(&dir).unwrap();
+        assert_eq!(m.len(), 40, "no concurrent remember lost: {}", m.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failure_becomes_a_lesson_recalled_next_time() {
+        let dir = folder("failure-loop");
+        {
+            let mut m = Memory::open(&dir).unwrap();
+            let id = m.learn_from_failure(
+                "open WhatsApp and tell Mesut the cat story",
+                "I could not find the Mesut chat",
+                &["Opened Chrome".to_string()]).unwrap().expect("lesson stored");
+            // The same failure again merges instead of piling up.
+            let again = m.learn_from_failure(
+                "open WhatsApp and tell Mesut the cat story",
+                "I could not find the Mesut chat",
+                &["Opened Chrome".to_string()]).unwrap().unwrap();
+            assert_eq!(id, again);
+            assert_eq!(m.len(), 1);
+            assert_eq!(m.list()[0].kind, Kind::Correction);
+        }
+        // After a restart, the planner block for the same job carries
+        // the lesson: existing WhatsApp window first, no new window.
+        let mut m = Memory::open(&dir).unwrap();
+        let block = m.recall("open WhatsApp and tell Mesut the cat story", DEFAULT_RECALL_CHARS);
+        assert!(block.contains("existing WhatsApp"), "{block}");
+        assert!(block.contains("do not open a new browser window"), "{block}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proven_recipes_are_recalled_for_their_jobs() {
+        let dir = folder("recipes");
+        let mut m = Memory::open(&dir).unwrap();
+        // Taught once (by correction / explicit remember), then recalled.
+        m.learn_from_correction("no, Chrome is the main browser, use Chrome", "opened Firefox").unwrap();
+        m.learn_from_correction(
+            "no, WhatsApp is in the blue Chromium window, switch to the existing window",
+            "opened a new Chrome window").unwrap();
+        m.remember(Kind::Procedure,
+            "Site-open recipe: focus the existing browser, Ctrl+L address bar, type the URL, Enter, wait, verify the title",
+            &["website", "site", "browser"]).unwrap();
+        m.learn_from_success("open the YouTube tab and make it fullscreen",
+            &["Switched to the existing YouTube tab".into(), "Pressed f for fullscreen".into()]).unwrap();
+
+        let block = m.recall("open the browser", DEFAULT_RECALL_CHARS);
+        assert!(block.contains("Chrome is the main browser"), "{block}");
+        let block = m.recall("open WhatsApp and message Mesut", DEFAULT_RECALL_CHARS);
+        assert!(block.contains("blue Chromium"), "{block}");
+        assert!(block.contains("switch to the existing window"), "{block}");
+        let block = m.recall("open the website example.com", DEFAULT_RECALL_CHARS);
+        assert!(block.contains("Ctrl+L"), "{block}");
+        let block = m.recall("make the YouTube tab fullscreen", DEFAULT_RECALL_CHARS);
+        assert!(block.contains("Recipe that worked"), "{block}");
+        assert!(block.contains("existing YouTube tab"), "{block}");
+        // One-off chatter is not learned as a recipe.
+        assert_eq!(m.learn_from_success("thanks, that was nice", &["Said you are welcome".into()]).unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

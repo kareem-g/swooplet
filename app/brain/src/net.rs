@@ -214,6 +214,16 @@ impl Model {
         });
         Ok((v["content"].as_str().unwrap_or("").trim().to_string(), hint))
     }
+    /// The first token's top logprobs, for judging by logits (decide.rs):
+    /// one token generated, nothing parsed from prose.
+    pub fn first_logits(&self, prompt: &str, stop: &Stopper) -> Result<Vec<(String, f64)>, String> {
+        let mut body: Value = serde_json::from_str(&Self::body(prompt, &[], 1, false)).map_err(|e| e.to_string())?;
+        body["n_probs"] = json!(24);
+        let mut t = String::new();
+        self.send("POST", "/completion", &body.to_string(), Some(stop), 30)?.read_to_string(&mut t).map_err(|e| e.to_string())?;
+        let v: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
+        Ok(v["completion_probabilities"][0]["top_logprobs"].as_array().into_iter().flatten().filter_map(|t| Some((t["token"].as_str()?.to_string(), t["logprob"].as_f64()?))).collect())
+    }
     /// Reads a new screen before anybody asks, so that the answer comes quickly later.
     pub fn read(&self, prompt: &str, stop: &Stopper) -> Result<(), String> {
         self.ask(prompt, &[], 0, stop).map(|_| ())

@@ -54,11 +54,11 @@ const GUIDE: &str = "You control a computer for a person. You get a numbered lis
 click 012 = click row 012 of the list (always three digits). double 012, right 012 = double click, right click. show 012 = point at it without clicking, when the person asks where something is.
 drag 012 015 = drag one row onto another. set 012 VALUE = slider 0-100, checkbox on or off, a dropdown's choice, a field's new text.
 scroll down 5, scroll up 5, scroll top, scroll bottom. type TEXT = type one short line exactly as dictated.
-key NAME = copy, paste, cut, undo, redo, save, selectall, find, newtab, closetab, back, forward, reload, bold, italic, enter, escape, tab, or a combination such as ctrl+shift+k; a number repeats it: key down 5.
+key NAME = copy, paste, cut, undo, redo, save, selectall, find, newtab, closetab, back, forward, reload, bold, italic, enter, escape, tab, or a combination such as ctrl+shift+k; a number repeats it: key down 5. Never use selectall before typing into an address bar or search box: a new tab is already focused and the address shortcut selects the address itself, so just type over it; selectall with the page focused selects the whole page.
 cell B5 = go to a cell in a spreadsheet. window left, right, full, minimize, close or next.
 write = alone, when the person wants a longer text such as a list or an email; you are asked for the text afterwards. tell = alone, when the person asks a question, about the screen or anything else.
 look = alone, when the thing is not on the list but may be visible in a picture. wait = alone, when the sentence is clearly not finished.
-next WORDS = last line: the rest of the request, when the screen has to change first (for example after opening an app).
+risk KIND = optional first line, before a committing action: risk send to=NAME, risk delete, risk pay amount=PRICE, risk close-unsaved, risk password, risk overwrite, risk install, risk share to=NAME. Declare it whenever the action sends, deletes, pays, closes something unsaved, uses a password, overwrites, installs or shares/uploads, whatever language the person used. It only ever adds a confirmation.\nnext WORDS = last line: the rest of the request, when the screen has to change first (for example after opening an app).
 When you get a picture instead of a list, use click 250 730, double, right or show with the position in thousandths of the picture's width and height from the top left, 000 to 999, always three digits.";
 
 impl Provider {
@@ -219,14 +219,24 @@ impl Mind {
             Mind::Provider(p) => p.chat(READER, &format!("Search results:\n\n{found}\n\nThe question: {question}"), None, 500, stop, piece),
         }
     }
-    /// Was that a yes or a no? None: neither, ask again.
+    /// The local judge (decide.rs), when the model is on this computer.
+    /// A provider is never used for judging: screen labels stay local.
+    pub fn decider(&self) -> Option<crate::decide::LocalDecider> {
+        match self {
+            Mind::Local(m) => Some(crate::decide::LocalDecider { model: m.clone(), ensemble: false }),
+            Mind::Provider(_) => None,
+        }
+    }
+    /// Was that a yes or a no? None: neither, ask again. Deliberately
+    /// deterministic: this answer can consent to a risky action, and
+    /// consent must be said, not inferred (see decide::consent).
     pub fn yes_or_no(&self, a: &Ask, stop: &Stopper) -> Option<bool> {
         if yes(a.words) || no(a.words) {
             return Some(!no(a.words));
         }
         // without words, Swooplet's model hears which of the two buttons the person means
         let (Mind::Local(_), Some(_)) = (self, a.sound) else { return None };
-        match parse(&self.act("001 button Yes\n002 button No", a, stop).ok()?).first() {
+        match parse(&self.act("001 button Yes\n002 button No", a, stop).ok()?).iter().find(|s| !matches!(s, Step::Risk(_))) {
             Some(Step::Click(How::Click, To::Row(1))) => Some(true),
             Some(Step::Click(How::Click, To::Row(2))) => Some(false),
             _ => None,
@@ -236,7 +246,7 @@ impl Mind {
     pub fn test(&self) -> Result<f64, String> {
         let (t, stop) = (Instant::now(), Stopper::default());
         let a = self.act("001 button Save\n002 button Cancel", &Ask { words: "save it", sound: None }, &stop)?;
-        match parse(&a).first() {
+        match parse(&a).iter().find(|s| !matches!(s, Step::Risk(_))) {
             Some(Step::Click(How::Click, To::Row(1))) => Ok(t.elapsed().as_secs_f64()),
             _ => Err(format!("It answers, but not with actions: {}", a.chars().take(80).collect::<String>())),
         }

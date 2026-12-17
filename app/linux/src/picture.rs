@@ -1,4 +1,5 @@
 //! Makes a picture of the screen smaller and turns it into a JPEG.
+#[derive(Clone)]
 pub struct Picture {
     pub w: usize,
     pub h: usize,
@@ -50,6 +51,19 @@ impl Picture {
             }
         }
         Picture { w, h, rgb }
+    }
+    /// A capture that came back all black is a failed capture, not a screen.
+    pub fn looks_black(&self) -> bool {
+        if self.rgb.is_empty() {
+            return true;
+        }
+        let mut sum = 0u64;
+        let mut n = 0u64;
+        for b in self.rgb.iter().step_by(997) {
+            sum += *b as u64;
+            n += 1;
+        }
+        n > 0 && sum / n < 3
     }
     pub fn jpeg(&self) -> Result<Vec<u8>, String> {
         self.jpeg_at(90)

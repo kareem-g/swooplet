@@ -51,7 +51,7 @@ impl Native {
         // Wayland gives the keyboard back to the other app only when the popup is not there
         let aside = Box::new(move |away: bool| {
             // every Swooplet window steps aside, so a picture of the screen never contains Swooplet itself
-            let wins: Vec<_> = ["pill", "card", "settings"].iter().filter_map(|n| a.get_webview_window(n)).collect();
+            let wins: Vec<_> = a.webview_windows().into_values().filter(|w| ["pill", "card", "settings", "draw"].contains(&w.label()) || w.label().starts_with("cursor-")).collect();
             if away {
                 let shown: Vec<_> = wins.iter().filter(|w| w.is_visible().unwrap_or(false)).collect();
                 if !shown.is_empty() {

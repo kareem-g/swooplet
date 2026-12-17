@@ -46,10 +46,22 @@ On Windows you can already use the model in your own programs. [Three steps on t
 | Draw on the screen | `draw a red arrow at the save button` · `write Look here on the screen` |
 | Do many things in a row | `open the calculator, then press 7, then press times, then press 8, then press equals` |
 
+## Keys and buttons
+
+| To do this | Mac | Linux |
+|---|---|---|
+| Open or close the popup | tap **Option+Space** | tap **Ctrl+Alt+Space** |
+| Talk while you hold the keys | hold **Option+Space**, talk, let go | hold **Ctrl+Alt+Space**, talk, let go |
+| Send what you typed | **Enter** | **Enter** |
+| Stop it while it works | **Escape**, the stop button, or say "stop" | the same |
+| Answer "Delete?" and other questions | click **Yes** or **No**, or say it. **Escape** means no | the same |
+| Open the settings | **Cmd+comma**, or click the Swooplet mark on the left | **Ctrl+comma**, or click the mark |
+
+You don't have to press anything while you talk. Open the popup, speak, and stop talking: after about a second of silence it knows you are done. If it doesn't listen by itself, click the round sound button on the right, or switch on **Listen as soon as it opens** in the settings. You can change the shortcut there too.
+
 ## How it feels
 
 - **A small glass popup** at the bottom of the screen. Press **Option+Space** on a Mac or **Ctrl+Alt+Space** on Linux, then talk or type.
-- **Tap** the keys to open and close it, or **hold** them, talk, and let go.
 - **It listens while you speak.** Your words appear live, and the next words are guessed in grey.
 - **It begins before you finish.** In "open the calculator, then open Chess, then …" the calculator opens while you are still talking.
 - **Change your mind in mid-sentence.** "Stop", "cancel", "never mind", "hold on", "no, don't do that" stop everything. "No wait, open Notes instead" and "open Chess, I mean the calculator" do the other thing. It pauses as soon as you talk over it.
@@ -57,7 +69,6 @@ On Windows you can already use the model in your own programs. [Three steps on t
 - **It asks first** before it deletes, sends, buys or publishes something. Answer with the buttons or just say "yes" or "no".
 - **It can work in the background** (switch it on in the settings). You keep your mouse, your keyboard and the window you are in, and Swooplet works beside you in another one.
 - **Sounds** tell you when it listens, is done, needs an answer or is sorry.
-- **Escape** stops it at any time.
 
 ## Install on Linux
 

@@ -2,12 +2,14 @@
 # Makes Swooplet.app on a Mac.   ./mac_app.sh [--release]
 # SIGN: the name or number of a certificate in your keychain. With one, macOS remembers the permissions after the next build; without, they have to be given again.
 # ENGINE: a folder with llama-server (llama.cpp b13368 or newer) to put into the app. Without it, choose the engine in Swooplet's settings.
+# MODEL: a folder with the two model files to put into the app, in the same way.
 set -e
 cd "$(dirname "$0")/.."; kind=debug; [ "$1" = --release ] && kind=release
 cargo build -p swooplet -j "${JOBS:-4}" $([ $kind = release ] && echo --release)
 A="target/$kind/Swooplet.app"; rm -rf "$A"; mkdir -p "$A/Contents/MacOS" "$A/Contents/Resources"
 cp "target/$kind/swooplet" "$A/Contents/MacOS/"; cp desktop/icons/icon.icns "$A/Contents/Resources/"; cp -R desktop/voice "$A/Contents/Resources/"
 [ -z "$ENGINE" ] || cp -R "$ENGINE" "$A/Contents/Resources/engine"
+[ -z "$MODEL" ] || cp -R "$MODEL" "$A/Contents/Resources/models"
 V=$(sed -n 's/^  "version": "\(.*\)",/\1/p' desktop/tauri.conf.json)
 cat > "$A/Contents/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>

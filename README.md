@@ -7,14 +7,14 @@
   One small AI model that sees, hears, clicks, types, scrolls, writes and draws. It runs on your own computer, without internet.
 </p>
 
-> **Status: early test version.** The app runs on Linux and Mac for testing, Windows comes next. The final model is still in training. See [What works today](#what-works-today).
-
 <p align="center">
-  <a href="docs/demo.mp4"><img src="docs/demo.gif" width="800" alt="Swooplet writes a list, draws on the screen, does a sum in the calculator, looks something up, and works while the person keeps typing"></a><br>
-  <b><a href="docs/demo.mp4">Watch the whole video</a></b> (almost 6 minutes, with sound): all 42 commands of one test run, nothing left out.
+  <a href="docs/demo.mp4"><img src="docs/demo.gif" width="420" alt="Swooplet opens the calculator after a change of mind, moves its window while the person still talks, draws an arrow at the equals key, and does four steps from one sentence"></a><br>
+  <b><a href="docs/demo.mp4">Watch the whole video</a></b> (75 seconds, with sound)
 </p>
 
-This is the trial model on a small GitHub computer without a graphics chip, so it is slow. Waiting is shown faster, and the real time is always written at the top.
+Filmed in one take and at real speed on a Mac mini M1 with 8 GB. The commands are spoken by a computer voice and played straight into Swooplet.
+
+> **Status: early test version.** The model is finished and [free to download](https://huggingface.co/kareemgameel/Swooplet-Omni-2B). The app runs on Mac and Linux for testing, Windows comes next. See [What works today](#what-works-today).
 
 ## What you can say
 
@@ -52,7 +52,7 @@ This is the trial model on a small GitHub computer without a graphics chip, so i
 For Debian, Ubuntu, Mint and similar systems, 64-bit. You need both files from the [releases](../../releases):
 
 1. the app: `Swooplet_…_amd64.deb` from the newest **Linux test**
-2. the model: `swooplet-model_…_all.deb` from **Trial model for Linux** (1.4 GB)
+2. the model: `swooplet-model_…_all.deb` from **Model for Linux** (1.4 GB)
 
 ```bash
 sudo apt install ./Swooplet_*_amd64.deb ./swooplet-model_*_all.deb
@@ -66,6 +66,16 @@ Then start **Swooplet** from your apps. Starting it a second time also opens the
 | Disk | about 1.5 GB |
 | Graphics chip | not needed, but much faster with one (Vulkan) |
 | Desktop | tested on X11. Wayland is built in but not tested yet, and asks for permission once |
+
+## Try it on a Mac
+
+There is no ready-made download for the Mac yet, so you have to build it (see [Folders](#folders)):
+
+```bash
+cd app && ./desktop/mac_app.sh
+```
+
+Then allow **Accessibility** (to click and type) and **Screen Recording** (to look at the screen) in System Settings, Privacy & Security. Without your own signing certificate, macOS asks for both again after every build. Choose the engine and the two model files in Swooplet's settings. Tested on an M1 with 8 GB.
 
 ## Choose your model
 
@@ -110,7 +120,10 @@ Scores of the final model, [Swooplet-Omni-2B](https://huggingface.co/kareemgamee
 
 The times count from when it has read the buttons of the app. Most clicks don't need looking at all: Swooplet reads the buttons and fields from the app itself and picks from that list, which is faster and surer.
 
-The app itself (Linux, X11, with the trial model) did all 42 commands of the test in the video right: 29 everyday commands, 7 long tasks, 3 with web search and 3 in the background.
+The app itself:
+
+- **Mac** (M1, 8 GB, final model): 15 of 15 typed tasks right on a real desktop, with real clicks and typing. Spoken commands were tried with computer voices only, not yet with real people.
+- **Linux** (X11, earlier trial model): all 42 commands of a test run right: 29 everyday commands, 7 long tasks, 3 with web search and 3 in the background.
 
 ## How it works
 
@@ -150,4 +163,5 @@ This needs the engine ([llama.cpp](https://github.com/ggml-org/llama.cpp)) in `a
 - [LFM3-Omni-2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B) by Liquid AI, the model Swooplet is trained from (LFM Open License v1.0)
 - [Earlybird-29M](https://huggingface.co/sahilmahendrakar/Earlybird-29M) for live words, made from Moonshine by Useful Sensors (MIT)
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) and [Tauri](https://tauri.app) (MIT, Apache 2.0)
+- [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache 2.0), the voice in the video
 - The training data: GroundCUA, Screen2AX-Task, AgentNet, LibriTTS-R and VCTK, and Piper for made-up voices

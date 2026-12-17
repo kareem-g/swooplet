@@ -1,7 +1,7 @@
 """Packs the model files into a Debian package (an ar file with two tar files), without dpkg."""
 import io, os, sys, tarfile, hashlib, time
 out, licence, model, senses = sys.argv[1:]
-version = "0.1.0~trial1"; now = int(time.time()); where = "usr/share/swooplet/models/"
+version = "0.1.0"; now = int(time.time()); where = "usr/share/swooplet/models/"
 files = [(model, where + "Swooplet-Omni-2B.Q4_K_M.gguf"), (senses, where + "mmproj-Swooplet-Omni-2B.Q4_K_M.gguf"), (licence, "usr/share/doc/swooplet-model/copyright")]
 size = sum(os.path.getsize(a) for a, _ in files)
 control = f"""Package: swooplet-model
@@ -12,7 +12,7 @@ Installed-Size: {size // 1024}
 Section: utils
 Priority: optional
 Homepage: https://github.com/kareem-g/swooplet
-Description: The model for Swooplet (trial version)
+Description: The model for Swooplet (Swooplet-Omni-2B, 4-bit)
  A fine-tuned version of LFM3-Omni-2B by Liquid AI, changed by training it on
  computer use. LFM Open License v1.0, see /usr/share/doc/swooplet-model/copyright.
 """

@@ -198,3 +198,9 @@ This needs the engine ([llama.cpp](https://github.com/ggml-org/llama.cpp)) in `a
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) and [Tauri](https://tauri.app) (MIT, Apache 2.0)
 - [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache 2.0), the voice in the video
 - The training data: GroundCUA, Screen2AX-Task, AgentNet, LibriTTS-R and VCTK, and Piper for made-up voices
+
+## Licence
+
+Copyright 2026 kareem-g. Swooplet's code is free for personal and other noncommercial use, under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). **Commercial use is not allowed** without permission.
+
+The model has its own licence, the [LFM Open License v1.0](https://huggingface.co/kareemgameel/Swooplet-Omni-2B/blob/main/LICENSE) by Liquid AI. The other parts named above keep theirs.

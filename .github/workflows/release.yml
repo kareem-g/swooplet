@@ -30,6 +30,8 @@ jobs:
 
           Open it with **Option+Space** on a Mac or **Ctrl+Alt+Space** on Linux, then say or type what to do.
 
+          Free for personal and other noncommercial use. Commercial use is not allowed, see LICENSE.md. The model has its own licence.
+
           N
           { echo '```'; sha256sum *; echo '```'; } >> ../notes.md
           gh release create "$VERSION" * --repo "$GITHUB_REPOSITORY" --latest --title "Swooplet ${VERSION#v}" --notes-file ../notes.md

@@ -131,6 +131,32 @@ impl Ears {
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/// Decode standard base64 (ignores whitespace and optional data URL prefix).
+pub fn unbase64(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    let s = s.split_once("base64,").map_or(s, |(_, r)| r);
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for b in s.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' { continue; }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        } as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
 pub fn base64(b: &[u8]) -> String {
     let mut o = String::with_capacity(b.len().div_ceil(3) * 4);
     for c in b.chunks(3) {
@@ -206,6 +232,9 @@ mod tests {
     #[test]
     fn files() {
         assert_eq!((base64(b"Man"), base64(b"Ma"), base64(b"M")), ("TWFu".into(), "TWE=".into(), "TQ==".into()));
+        for x in [b"Man".as_slice(), b"Ma", b"M", b"hello world", &[0, 255, 10, 20]] {
+            assert_eq!(unbase64(&base64(x)).as_deref(), Some(x));
+        }
         let w = wav(&[1, -1]);
         assert_eq!((w.len(), &w[0..4], &w[44..]), (48, &b"RIFF"[..], &[1, 0, 255, 255][..]));
     }

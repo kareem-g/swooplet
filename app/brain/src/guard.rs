@@ -266,7 +266,7 @@ fn read_back(ctx: &Context, intent: &mut Intent) {
             .or_else(|| {
                 // a chat title: "Mesut - WhatsApp" / "Mesut | Telegram"
                 let t = ctx.title.split(" - ").next().unwrap_or(ctx.title).split(" | ").next().unwrap_or(ctx.title).trim();
-                (!t.is_empty() && t != ctx.app && enter_sends(ctx.app)).then(|| t.to_string())
+                (!t.is_empty() && t != ctx.app && (chat_surface(ctx.app) || chat_surface(ctx.title))).then(|| t.to_string())
             });
     }
     if intent.target.is_none() && intent.risk == Risk::CloseUnsaved && !ctx.title.is_empty() {
@@ -343,6 +343,13 @@ fn keyword_risk(s: &str) -> Option<Risk> {
     })
 }
 
+/// True when an app name or window title is a chat/messaging surface,
+/// including browser-hosted chats such as `Mesut - WhatsApp - Chromium`.
+fn chat_surface(s: &str) -> bool {
+    let low = s.to_lowercase();
+    enter_sends(&low) || ["whatsapp", "telegram", "signal", "messenger", "messages", "slack", "discord", "teams", "zoom", "chat"].iter().any(|w| low.contains(w))
+}
+
 /// Assess one committing action. `None` = go ahead without asking.
 /// Every layer that fires is recorded; the strongest (executor, then
 /// planner/router, then keyword) names the verdict, but a disagreement still
@@ -362,6 +369,9 @@ pub fn assess(action: Action, ctx: &Context) -> Option<Verdict> {
     let rows = ctx.rows;
     let secure = rows.iter().any(is_password);
     let composer = rows.iter().any(|r| filled(r) && !is_password(r));
+    // A chat can be hosted in a browser: the window title names WhatsApp,
+    // Telegram or Messages even when the app role is Chromium/Chrome.
+    let messaging = chat_surface(ctx.app) || chat_surface(ctx.title);
     let amount = rows.iter().find_map(|r| amount_in(&r.name).or_else(|| amount_in(&r.value))).or_else(|| amount_in(ctx.title));
 
     // --- layer 1: executor semantics + target element + context ---
@@ -375,8 +385,10 @@ pub fn assess(action: Action, ctx: &Context) -> Option<Verdict> {
             if row.role == "button" || row.role == "menu item" || row.role == "icon" || row.role == "item" {
                 if has(&row.name, &TRASH) {
                     push!(Risk::Delete, Source::Executor, "executor:trash-icon", Some(label.clone()));
-                } else if has(&row.name, &SEND_ICON) && (composer || enter_sends(ctx.app)) {
+                } else if has(&row.name, &SEND_ICON) && (composer || messaging) {
                     push!(Risk::Send, Source::Executor, "executor:send-icon-in-composer", Some(label.clone()));
+                } else if messaging && (composer || ctx.rows.iter().any(|r| r.role.contains("image") || r.name.to_lowercase().contains("preview") || r.name.to_lowercase().contains("selected"))) && label.to_lowercase().split_whitespace().any(|w| matches!(w, "send" | "enviar" | "envoyer" | "senden" | "invia" | "gönder" | "إرسال" | "ارسال")) {
+                    push!(Risk::Send, Source::Executor, "executor:send-button-in-messaging", Some(label.clone()));
                 } else if has(&row.name, &SHARE_ICON) && !composer {
                     push!(Risk::ShareUpload, Source::Executor, "executor:share-icon", Some(label.clone()));
                 }
@@ -427,7 +439,7 @@ pub fn assess(action: Action, ctx: &Context) -> Option<Verdict> {
             if last == "enter" || last == "return" {
                 if secure {
                     push!(Risk::Password, Source::Executor, "executor:enter-in-password-form", None);
-                } else if enter_sends(ctx.app) && composer {
+                } else if messaging && composer {
                     push!(Risk::Send, Source::Executor, "executor:enter-in-composer", None);
                 } else if amount.is_some() && card_like(rows) {
                     let mut intent = Intent::new(Risk::Pay, Source::Executor);
@@ -663,6 +675,23 @@ mod tests {
         let i = parse_intent("pay amount=49,99€ target=Shop").unwrap();
         assert_eq!((i.risk, i.amount.as_deref(), i.target.as_deref()), (Risk::Pay, Some("49,99€"), Some("Shop")));
         assert!(parse_intent("dance").is_none() && parse_intent("").is_none());
+    }
+
+    #[test]
+    fn browser_hosted_chat_image_preview_send_asks() {
+        // WhatsApp Web image preview: the composer has no filled text, the
+        // browser app is Chromium and the button says "Send 1 selected".
+        let rows = [row("button", "Send 1 selected", ""), row("button", "Close", ""), row("text", "Mesut", "")];
+        let c = ctx("Chromium Web Browser", "WhatsApp - Chromium", &rows, "send the screenshot to Mesut");
+        let v = assess(Action::Click(&rows[0]), &c).expect("send must ask");
+        assert_eq!(v.intent.risk, Risk::Send);
+        // An icon-only send in a browser-hosted chat asks through the icon
+        // and the messaging title even when the text composer is empty.
+        let rows = [row("button", "➤", "")];
+        let c = ctx("Chromium Web Browser", "Mesut - WhatsApp - Chromium", &rows, "send it");
+        let v = assess(Action::Click(&rows[0]), &c).expect("send icon must ask");
+        assert_eq!(v.intent.risk, Risk::Send);
+        assert!(v.text.contains("Mesut"));
     }
 
     #[test]

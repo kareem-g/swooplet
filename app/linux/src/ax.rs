@@ -170,25 +170,51 @@ impl Ax {
         let m = self.c.call_method(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", Some("org.freedesktop.DBus"), "GetConnectionUnixProcessID", &(bus,)).await;
         m.ok().and_then(|m| m.body().deserialize().ok()).unwrap_or(0)
     }
-    /// The app in front and its window; Swooplet itself does not count. `owner`: the process of the window in front, if known.
-    pub fn front(&self, owner: Option<u32>) -> Option<(Node, Node)> {
+    /// The app in front and its window; Swooplet itself does not count.
+    /// `owner`: the process of the X11 window in front, if known.
+    /// `title`: its window title, used to pick the right app when a sandbox
+    /// wrapper or another display has a different AT-SPI process id.
+    pub fn front(&self, owner: Option<u32>, title: Option<&str>) -> Option<(Node, Node)> {
         let root = Node { bus: "org.a11y.atspi.Registry".into(), path: "/org/a11y/atspi/accessible/root".into() };
         let me = std::process::id();
+        let want = title.map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty());
         zbus::block_on(async {
             let apps = self.kids(&root).await;
-            let all = join_all(apps.into_iter().map(|a| async move {
-                let (pid, name) = join(self.pid(&a.bus), self.name(&a)).await;
-                if pid == me || NOT_APPS.contains(&name.as_str()) {
-                    return None;
+            let all = join_all(apps.into_iter().map(|a| {
+                let want = want.clone();
+                async move {
+                    let (pid, name) = join(self.pid(&a.bus), self.name(&a)).await;
+                    if pid == me || NOT_APPS.contains(&name.as_str()) {
+                        return None;
+                    }
+                    let windows = self.kids(&a).await;
+                    let states = join_all(windows.iter().map(|w| self.state(w))).await;
+                    let names = join_all(windows.iter().map(|w| self.name(w))).await;
+                    let mut best: Option<(u8, u32, Node, Node)> = None;
+                    for ((w, st), wn) in windows.into_iter().zip(states).zip(names) {
+                        let active = st & state::ACTIVE != 0;
+                        let wl = wn.trim().to_lowercase();
+                        let title_match = want.as_deref().is_some_and(|t| {
+                            !wl.is_empty() && (wl == t || (t.len() >= 8 && wl.len() >= 8 && (wl.contains(t) || t.contains(wl.as_str()))))
+                        });
+                        let pid_match = owner.is_some_and(|o| o == pid);
+                        if !active && !title_match && !pid_match {
+                            continue;
+                        }
+                        // title match beats process match, so a snap wrapper's
+                        // different pid cannot send actions to the wrong window
+                        let score = if title_match { 0 } else if active && pid_match { 1 } else if active { 2 } else { 3 };
+                        if best.as_ref().is_none_or(|b| score < b.0) {
+                            best = Some((score, pid, a.clone(), w));
+                        }
+                    }
+                    best
                 }
-                let windows = self.kids(&a).await;
-                let states = join_all(windows.iter().map(|w| self.state(w))).await;
-                windows.into_iter().zip(states).find(|(_, s)| s & state::ACTIVE != 0).map(|(w, _)| (pid, a, w))
             }))
             .await;
             let mut all: Vec<_> = all.into_iter().flatten().collect();
-            all.sort_by_key(|f| Some(f.0) != owner);
-            all.into_iter().next().map(|f| (f.1, f.2))
+            all.sort_by_key(|f| (f.0, f.1));
+            all.into_iter().next().map(|f| (f.2, f.3))
         })
     }
     /// The app of this process and its window with this title, also when it is not in front.

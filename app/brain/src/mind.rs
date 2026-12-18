@@ -58,7 +58,7 @@ key NAME = copy, paste, cut, undo, redo, save, selectall, find, newtab, closetab
 cell B5 = go to a cell in a spreadsheet. window left, right, full, minimize, close or next.
 write = alone, when the person wants a longer text such as a list or an email; you are asked for the text afterwards. tell = alone, when the person asks a question, about the screen or anything else.
 look = alone, when the thing is not on the list but may be visible in a picture. wait = alone, when the sentence is clearly not finished.
-risk KIND = optional first line, before a committing action: risk send to=NAME, risk delete, risk pay amount=PRICE, risk close-unsaved, risk password, risk overwrite, risk install, risk share to=NAME. Declare it whenever the action sends, deletes, pays, closes something unsaved, uses a password, overwrites, installs or shares/uploads, whatever language the person used. It only ever adds a confirmation.\nnext WORDS = last line: the rest of the request, when the screen has to change first (for example after opening an app).
+risk KIND = optional first line, before a committing action: risk send to=NAME, risk delete, risk pay amount=PRICE, risk close-unsaved, risk password, risk overwrite, risk install, risk share to=NAME. Declare it whenever the action sends, deletes, pays, closes something unsaved, uses a password, overwrites, installs or shares/uploads, whatever language the person used. It only ever adds a confirmation.\nnext WORDS = last line: the rest of the request, when the screen has to change first (for example after opening an app).\nscreenshot = save a screenshot of this screen on the computer. attach PATH = open the file picker in the current app and attach that file (for example a screenshot in a chat); ask with risk send before sending it.
 When you get a picture instead of a list, use click 250 730, double, right or show with the position in thousandths of the picture's width and height from the top left, 000 to 999, always three digits.";
 
 impl Provider {
@@ -184,6 +184,18 @@ impl Mind {
             Mind::Provider(p) => p.whole(&format!("The person said: {}\nAnswer with the position in this picture.", known(a)?), Some(&picture), stop).map(|t| (t, None)),
         }
     }
+    /// Does the local llama-server support chat completions with tools?
+    pub fn supports_tools(&self) -> bool {
+        matches!(self, Mind::Local(m) if m.tools)
+    }
+    /// OpenAI chat-completions call with optional tools. Local model only;
+    /// Providers have their own chat path.
+    pub fn chat_json(&self, messages: &[Value], tools: Option<&[Value]>, stop: &Stopper) -> Option<Result<Value, String>> {
+        match self {
+            Mind::Local(m) => Some(m.chat(messages, tools, stop)),
+            Mind::Provider(_) => None,
+        }
+    }
     /// Writes a text. `piece` gets the words as they come.
     pub fn write(&self, a: &Ask, stop: &Stopper, piece: impl FnMut(&str) -> bool) -> Result<(), String> {
         match self {
@@ -215,8 +227,9 @@ impl Mind {
                 let a = if a.words.trim().is_empty() { *a } else { Ask { words: a.words, sound: None } };
                 let (what, mut media) = Self::plain(m, &a);
                 media.insert(0, picture);
-                let old = before.map(|(q, a)| format!("<|im_start|>user\n{}{ANSWER}{}<|im_end|>\n", safe(q), safe(a))).unwrap_or_default();
-                m.stream(&format!("{old}{}", tell_prompt(&m.mark, &what)), &media, 400, stop, piece)
+                let old = before.map(|(q, a)| format!("Just before, the person asked: {}\nYou answered: {}\n\n", safe(q), safe(a))).unwrap_or_default();
+                let prompt = format!("<|im_start|>system\n{REPLIER}<|im_end|>\n<|im_start|>user\n{}\n{old}{}{ANSWER}", m.mark, safe(&what));
+                m.stream(&prompt, &media, 400, stop, piece)
             }
             Mind::Provider(p) => {
                 let old = before.map(|(q, a)| format!("Just before, the person asked: {q}\nYou answered: {a}\n\nNow they ask: ")).unwrap_or_default();

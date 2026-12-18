@@ -312,7 +312,11 @@ impl Linux {
         }
     }
     fn ahead(&self, ax: &Ax) -> Option<(Node, Node)> {
-        ax.front(self.x.as_ref().and_then(|x| x.pid(x.front()?)))
+        let x = self.x.as_ref()?;
+        let front = x.front()?;
+        let pid = x.pid(front);
+        let title = x.title(front);
+        ax.front(pid, (!title.trim().is_empty()).then_some(title.as_str()))
     }
     /// Waits for the window of a program that was just started, so that the next step does not land in the old one.
     fn wait_for_opened(&self, go: &dyn Fn() -> bool) -> Option<u32> {

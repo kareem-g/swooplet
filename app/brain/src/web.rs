@@ -37,6 +37,69 @@ impl Web {
     pub fn name(&self) -> &'static str {
         if self.key.is_empty() { "Wikipedia" } else { "the web" }
     }
+    /// A compact result for the model's web-search tool. DuckDuckGo's instant
+    /// answers include the official website of a game or product; fall back to
+    /// the configured search when there is no instant answer.
+    pub fn lookup(&self, query: &str, stop: &Stopper) -> Result<String, String> {
+        let job = stop.job();
+        let q = query.trim();
+        if q.is_empty() { return Err("No search words".into()); }
+        let url = "https://api.duckduckgo.com/";
+        let r = self.agent.get(url).header("User-Agent", "desktop-assistant/0.1").header("Accept", "application/json")
+            .query("q", q).query("format", "json").query("no_html", "1").query("skip_disambig", "1");
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let get = || -> Result<String, String> {
+                let a = r.call().map_err(|_| "I can't reach the web search".to_string())?;
+                if a.status().as_u16() != 200 { return Err(format!("Web search did not work (error {})", a.status().as_u16())); }
+                let mut all = String::new();
+                a.into_body().into_reader().take(2_000_000).read_to_string(&mut all).map_err(|_| "The web search answer broke off".to_string())?;
+                let v: Value = serde_json::from_str(&all).map_err(|_| "I don't understand the web search answer".to_string())?;
+                let mut out = String::new();
+                if let Some(h) = v["Heading"].as_str().filter(|s| !s.trim().is_empty()) { out += &format!("{}\n", h.trim()); }
+                let official = v["OfficialWebsite"].as_str().filter(|s| !s.trim().is_empty());
+                if let Some(o) = official { out += &format!("Official website: {}\n", o.trim()); }
+                if official.is_none() {
+                    if let Some(u) = v["AbstractURL"].as_str().filter(|s| !s.trim().is_empty()) { out += &format!("Source: {}\n", u.trim()); }
+                }
+                if let Some(t) = v["AbstractText"].as_str().filter(|s| !s.trim().is_empty()) { out += &format!("{}\n", t.trim()); }
+                if let Some(rs) = v["RelatedTopics"].as_array() {
+                    let mut n = 0;
+                    for r in rs {
+                        if let Some(t) = r["Text"].as_str() {
+                            if let Some(u) = r["FirstURL"].as_str() { out += &format!("- {} ({})\n", t.trim(), u.trim()); n += 1; }
+                        }
+                        if let Some(subs) = r["Topics"].as_array() {
+                            for s in subs {
+                                if let Some(t) = s["Text"].as_str() { if let Some(u) = s["FirstURL"].as_str() { out += &format!("- {} ({})\n", t.trim(), u.trim()); n += 1; } }
+                            }
+                        }
+                        if n >= 5 { break; }
+                    }
+                }
+                Ok(out.trim().to_string())
+            };
+            let _ = tx.send(get());
+        });
+        let brief = loop {
+            match rx.recv_timeout(Duration::from_millis(40)) {
+                _ if !stop.alive(job) => return Err("Stopped".into()),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Err("Web search did not work".into()),
+                Ok(r) => break r?,
+            }
+        };
+        if !brief.is_empty() { return Ok(brief); }
+        let pages = self.search(q, stop)?;
+        if pages.is_empty() { return Err(format!("I found nothing about “{q}”")); }
+        let mut out = String::new();
+        for (i, p) in pages.iter().enumerate() {
+            let most = if i == 0 { 1500 } else { 300 };
+            let body: String = p.text.chars().take(most).collect();
+            out += &format!("{}\n{}\n{}\n\n", safe(&p.title), safe(&p.url), safe(body.trim()));
+        }
+        Ok(out.trim().to_string())
+    }
     /// The best pages for these words. An empty list: nothing was found.
     pub fn search(&self, words: &str, stop: &Stopper) -> Result<Vec<Page>, String> {
         let (job, name, wiki) = (stop.job(), self.name(), self.key.is_empty());

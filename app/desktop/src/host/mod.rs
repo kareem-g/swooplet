@@ -183,6 +183,11 @@ impl Host for Computer {
     fn set_lang(&self, lang: &str) {
         *self.lang.borrow_mut() = lang.to_string();
     }
+    fn row_point(&self, id: u64) -> Option<(f64, f64)> {
+        let r = self.native.rect(id)?;
+        let k = if cfg!(target_os = "macos") { 1.0 } else { self.app.primary_monitor().ok().flatten().map_or(1.0, |m| m.scale_factor()) };
+        Some(((r.x + r.w / 2.0) / k, (r.y + r.h / 2.0) / k))
+    }
 }
 
 /// The displays this computer has, main one first, with labels for Settings and the phone.

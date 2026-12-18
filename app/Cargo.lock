@@ -4081,7 +4081,7 @@ dependencies = [
 
 [[package]]
 name = "swooplet"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "accessibility-sys",
  "block2",
@@ -4115,7 +4115,7 @@ dependencies = [
 
 [[package]]
 name = "swooplet-brain"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "matrixmultiply",
  "serde_json",
@@ -4125,7 +4125,7 @@ dependencies = [
 
 [[package]]
 name = "swooplet-linux"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures-util",
  "jpeg-encoder",

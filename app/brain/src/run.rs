@@ -10,8 +10,10 @@ use crate::net::{Hint, Stopper};
 use crate::sums::{is_sum, sum, wants_result};
 use crate::web::{Page, Web, about_the_world, asks_to_search, for_model};
 use crate::words::*;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A place on the screen in points from the top left.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -81,6 +83,8 @@ pub trait Host {
     fn settle(&self, go: &dyn Fn() -> bool);
     /// The language of the current command, for the cursor's one action chip.
     fn set_lang(&self, _lang: &str) {}
+    /// Where a row from the screen list is on the display, for a real mouse click.
+    fn row_point(&self, _id: u64) -> Option<(f64, f64)> { None }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -262,6 +266,10 @@ pub struct Brain<H: Host, T: Tell> {
     /// site already opened before a blocker stopped the task: Continue
     /// verifies that same page instead of opening a duplicate tab
     resume_site: Option<String>,
+    /// the last screenshot saved by the native screenshot action
+    last_shot: Option<String>,
+    /// an image the person pasted, as a data URL, for the next request
+    pasted: Option<String>,
 }
 struct Pending {
     said: String,
@@ -281,7 +289,341 @@ type Go = Result<bool, Stop>;
 
 impl<H: Host, T: Tell> Brain<H, T> {
     pub fn new(host: H, tell: T, mind: Option<Mind>) -> Self {
-        Brain { host, tell, mind, options: Options::default(), classifier: None, web: None, memory: None, last_failure: String::new(), context: Context::default(), context_tried: false, flushed: 0, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), did: vec![], last_did: vec![], learned: None, drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0, last_learned: None, pending: None, selected_all: false, blocked: None, tried_dialog: vec![], resume_site: None }
+        Brain { host, tell, mind, options: Options::default(), classifier: None, web: None, memory: None, last_failure: String::new(), context: Context::default(), context_tried: false, flushed: 0, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), did: vec![], last_did: vec![], learned: None, drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0, last_learned: None, pending: None, selected_all: false, blocked: None, tried_dialog: vec![], resume_site: None, last_shot: None, pasted: None }
+    }
+    /// Attach a pasted image (data URL) to the next request.
+    pub fn set_pasted(&mut self, image: Option<String>) { self.pasted = image; }
+    /// Where screenshots are saved: ~/Pictures/Swooplet (or the temp folder).
+    fn shot_folder() -> PathBuf {
+        let home = std::env::var_os("HOME").map(PathBuf::from).or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
+        match home {
+            Some(h) if h.join("Pictures").is_dir() => h.join("Pictures").join("Swooplet"),
+            Some(h) => h.join("Swooplet"),
+            None => std::env::temp_dir().join("swooplet"),
+        }
+    }
+    /// Save a screenshot of what is on the screen now. Returns its path.
+    fn save_screenshot(&mut self) -> Result<String, String> {
+        if let Some(s) = self.host.screen() { self.screen = s; }
+        let ((sw, sh), k) = (self.screen.size, self.screen.scale.max(1.0));
+        if sw < 10.0 || sh < 10.0 { return Err("I can't see the screen right now".into()); }
+        let (w, h) = (((sw * k).round() as u32).clamp(1, 2560), ((sh * k).round() as u32).clamp(1, 1600));
+        let b64 = self.host.shot(None, w, h)?;
+        let bytes = crate::ears::unbase64(&b64).ok_or("The screenshot was not a picture")?;
+        let dir = Self::shot_folder();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("I could not make the screenshot folder: {e}"))?;
+        let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let path = dir.join(format!("screenshot-{ms}.jpg"));
+        std::fs::write(&path, bytes).map_err(|e| format!("I could not save the screenshot: {e}"))?;
+        let path = path.display().to_string();
+        self.last_shot = Some(path.clone());
+        Ok(path)
+    }
+    fn home_dir() -> Option<PathBuf> {
+        std::env::var_os("HOME").map(PathBuf::from).or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+    }
+    /// Turn a spoken file name into a path: screenshot/photo/image uses the
+    /// last screenshot (taking one if there is none); a real path is used as is.
+    fn resolve_upload(&mut self, what: &str) -> Result<String, String> {
+        let low = what.trim().to_lowercase();
+        let refers_shot = ["screenshot", "screen shot", "photo", "image", "picture", "it", "this"].iter().any(|w| low == *w || low.contains(w));
+        if refers_shot && !low.contains('/') && !low.contains('\\') {
+            if let Some(p) = &self.last_shot {
+                if Path::new(p).is_file() { return Ok(p.clone()); }
+            }
+            return self.save_screenshot();
+        }
+        let raw = what.trim().trim_matches(|c| c == '"' || c == '\'');
+        let raw = raw.strip_prefix("~/").map(|rest| Self::home_dir().map(|h| h.join(rest))).flatten().map(|p| p.display().to_string()).unwrap_or_else(|| raw.to_string());
+        let p = PathBuf::from(&raw);
+        if p.is_file() { return Ok(p.display().to_string()); }
+        if refers_shot {
+            if let Some(last) = &self.last_shot { if Path::new(last).is_file() { return Ok(last.clone()); } }
+            return self.save_screenshot();
+        }
+        Err(format!("I can't find the file {what}"))
+    }
+    fn surface_key(&self) -> String {
+        let t = self.screen.title.to_lowercase();
+        let t = t.trim_start_matches(|c: char| c == '(' || c.is_ascii_digit() || c == ')').trim();
+        let t = t.strip_suffix(" - google chrome").or_else(|| t.strip_suffix(" - chromium")).or_else(|| t.strip_suffix(" - brave")).or_else(|| t.strip_suffix(" - mozilla firefox")).unwrap_or(t);
+        format!("{}|{}", self.screen.app.to_lowercase(), t.trim())
+    }
+    fn learned_control(&self, what: &str) -> Option<Spot> {
+        let mem = self.memory.as_ref()?;
+        let m = mem.lock().unwrap();
+        let key = self.surface_key();
+        let want = what.to_lowercase();
+        for e in m.list().iter().rev() {
+            let Some(rest) = e.text.strip_prefix("control ") else { continue };
+            // human text may precede " | " and the machine part
+            let json = rest.rsplit(" | ").next().unwrap_or(rest).trim();
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { continue };
+            if v["surface"].as_str() != Some(key.as_str()) { continue; }
+            let w = v["what"].as_str().unwrap_or("").to_lowercase();
+            if w != want && !(want.contains(&w) || w.contains(&want)) { continue; }
+            let (x, y) = (v["x"].as_f64()?, v["y"].as_f64()?);
+            if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
+                return Some(Spot::At(x * self.screen.size.0, y * self.screen.size.1));
+            }
+        }
+        None
+    }
+    fn remember_control(&mut self, what: &str, x: f64, y: f64, label: &str) {
+        let (sw, sh) = (self.screen.size.0.max(1.0), self.screen.size.1.max(1.0));
+        let (nx, ny) = ((x / sw).clamp(0.0, 1.0), (y / sh).clamp(0.0, 1.0));
+        let surface = self.surface_key();
+        let (app, title) = surface.split_once('|').unwrap_or((&surface, ""));
+        let labeled = if label.trim().is_empty() { what.to_string() } else { label.trim().to_string() };
+        let human = format!(
+            "{} in {} ({}): {}% across and {}% down the screen",
+            labeled, title, app, (nx * 100.0).round() as i32, (ny * 100.0).round() as i32
+        );
+        let text = format!("control {} | {}", human, serde_json::json!({
+            "surface": surface, "what": what.to_lowercase(),
+            "x": nx, "y": ny, "label": label
+        }));
+        if let Some(mem) = self.memory.clone() {
+            if let Ok(id) = mem.lock().unwrap().remember(MemoryKind::App, &text, &["control", "send"]) {
+                self.note_learned(id, &human);
+            }
+        }
+    }
+    /// True when the messaging file preview is open (a caption box or a Send button is showing).
+    fn preview_open(&self) -> bool {
+        self.list.rows.iter().any(|r| {
+            let n = r.name.to_lowercase();
+            (r.role.contains("field") && n.contains("caption"))
+                || (r.role.contains("button") && (n == "send" || n.starts_with("send ")))
+        })
+    }
+    /// Find a control on the current screen using the accessibility list
+    /// first, then the model's decision over the list, then a visual look.
+    /// Returns the spot and whether it is a confident find.
+    fn locate_control(&mut self, what: &str, said: &Said, _job: u64) -> Result<(Spot, bool), Stop> {
+        self.see_screen();
+        self.list = make_list_for(&self.screen, what);
+        if let Some(spot) = self.learned_control(what) {
+            return Ok((spot, true));
+        }
+        if let Some(n) = named(what, &self.list.rows) {
+            if let Some(row) = self.list.rows.get(n - 1).filter(|r| r.id != 0) {
+                return Ok((Spot::Row(row.clone()), true));
+            }
+        }
+        // A button whose accessible name is a longer phrase, such as "Send 1 selected".
+        let wanted = what.trim().to_lowercase();
+        let (stem, role) = [" button", " field", " tab", " item", " link", " menu item"].iter().find_map(|r| wanted.strip_suffix(r).map(|s| (s.trim().to_string(), r.trim().to_string()))).unwrap_or((wanted.clone(), String::new()));
+        if !stem.is_empty() {
+            if let Some(row) = self.list.rows.iter().find(|r| {
+                let n = r.name.to_lowercase();
+                (role.is_empty() || r.role.contains(&role)) && (n == stem || n.starts_with(&format!("{stem} ")))
+            }).filter(|r| r.id != 0) {
+                return Ok((Spot::Row(row.clone()), true));
+            }
+        }
+        let words = format!("click the {what}");
+        let ask = Ask { words: &words, sound: None };
+        if self.mind.is_some() {
+            let a = self.mind()?.act(&self.list.text, &ask, &self.stopper).unwrap_or_default();
+            for s in parse(&a) {
+                match s {
+                    Step::Click(_, To::Row(n)) => {
+                        if let Some(row) = self.list.rows.get(n.saturating_sub(1)).filter(|r| r.id != 0) {
+                            return Ok((Spot::Row(row.clone()), true));
+                        }
+                    }
+                    Step::Click(_, To::Point(x, y)) => {
+                        return Ok((Spot::At(x * self.screen.size.0, y * self.screen.size.1), true));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.read.clear();
+        let (steps, sure) = self.look_for(&ask)?;
+        let first = steps.iter().find_map(|s| match s {
+            Step::Click(how, To::Point(x, y)) => Some((*how, *x, *y)),
+            _ => None,
+        });
+        let Some((how, x, y)) = first else {
+            let _ = said;
+            return Err(Stop(format!("I can't find the {what} on the screen")));
+        };
+        let (sx, sy, sure) = self.closer(&ask, x * self.screen.size.0, y * self.screen.size.1, sure)?;
+        if sure == Sure::No { return Err(Stop(format!("I can't find the {what} on the screen"))); }
+        Ok((Spot::At(sx, sy), sure == Sure::Yes && how == How::Click))
+    }
+    fn click_spot(&mut self, spot: Spot) -> Result<(), String> {
+        // A real mouse click at the row's place works with web UIs (AXPress on
+        // Chromium/Electron menu items is often a no-op); fall back to the row.
+        if let Spot::Row(r) = &spot {
+            if let Some((x, y)) = self.host.row_point(r.id) {
+                return self.act(Act::Click(How::Click, Spot::At(x, y)));
+            }
+        } else {
+        }
+        self.act(Act::Click(How::Click, spot))
+    }
+    /// Click something by asking the model to find it in a picture of the
+    /// screen. When it is not sure, point at the candidate and ask first.
+    fn visual_click(&mut self, goal: &str, safe_said: &Said, _deep: u32, _job: u64) -> Go {
+        self.tell.status(Kind::Look, "Looking");
+        self.read.clear();
+        let ask = Ask { words: goal, sound: None };
+        let (steps, sure) = self.look_for(&ask)?;
+        let Some(Step::Click(how, To::Point(x, y))) = steps.first().cloned() else {
+            return Err(Stop(format!("I can't find where to click for: {goal}")));
+        };
+        let (sx, sy, sure) = self.closer(&ask, x * self.screen.size.0, y * self.screen.size.1, sure)?;
+        if sure == Sure::No {
+            return Err(Stop(format!("I can't find where to click for: {goal}")));
+        }
+        if sure == Sure::Maybe && !self.options.practice {
+            self.point(Spot::At(sx, sy), "");
+            let yes = self.ask("Is it this?");
+            self.host.draw(&self.drawn);
+            self.pointing = false;
+            if !yes {
+                self.did.push(LEFT.into());
+                return Ok(false);
+            }
+        } else if self.gate(GateAction::Point, safe_said).is_none() {
+            return Ok(false);
+        }
+        self.act(Act::Click(how, Spot::At(sx, sy)))?;
+        Ok(true)
+    }
+    fn chat_is_open(&self, person: &str) -> bool {
+        let who = person.to_lowercase();
+        self.list.rows.iter().any(|r| {
+            let n = r.name.to_lowercase();
+            n.eq_ignore_ascii_case("attach")
+                || n.contains(&format!("type a message to {who}"))
+                || n.contains("type a message")
+                || (r.role.contains("entry") && n.contains("message"))
+        })
+    }
+    /// Choose the chat for a person on a messaging page, by the row if it is
+    /// in the accessibility list, otherwise by asking the model to find the chat.
+    fn open_person_chat(&mut self, person: &str, said: &Said, deep: u32, job: u64) -> Go {
+        let who = lower_tr(person);
+        let hits: Vec<Row> = self.list.rows.iter().filter(|r| {
+            let n = lower_tr(&r.name);
+            n == who || n.starts_with(&format!("{who} "))
+        }).cloned().collect();
+        if hits.len() > 1 {
+            return Err(Stop(format!("I found {} chats called {person}; I did not send anything", hits.len())));
+        }
+        if self.chat_is_open(person) {
+            return Ok(true);
+        }
+        if hits.len() == 1 {
+            self.click_spot(Spot::Row(hits[0].clone()))?;
+            std::thread::sleep(Duration::from_millis(1000));
+            self.see_screen();
+            self.list = make_list_for(&self.screen, said.words());
+        }
+        if !self.chat_is_open(person) {
+            let safe = Said::Text(format!("click the {person} chat"));
+            let goal = format!("click the {person} chat on the left");
+            if !self.visual_click(&goal, &safe, deep, job)? {
+                return Err(Stop(format!("I could not find the {person} chat; I did not send anything")));
+            }
+            std::thread::sleep(Duration::from_millis(1200));
+            self.see_screen();
+            self.list = make_list_for(&self.screen, said.words());
+            if !self.chat_is_open(person) {
+            }
+        }
+        Ok(true)
+    }
+    /// Attach a file in the current chat by deciding where the attach and
+    /// photo controls are from the screen (not by app-specific selectors),
+    /// enter the path in the file chooser, then locate the Send button and
+    /// ask the safety gate before clicking it. If the button was found only
+    /// by a visual guess it is pointed out and remembered for next time.
+    fn attach_and_send(&mut self, path: &str, person: &str, said: &Said, deep: u32, job: u64) -> Go {
+        self.tell.status(Kind::Write, "Attaching the file");
+        let (attach, _) = self.locate_control("attach button", said, job)?;
+        self.click_spot(attach)?;
+        std::thread::sleep(Duration::from_millis(800));
+        let (option, _) = self.locate_control("photo and video option", said, job)
+            .or_else(|_| self.locate_control("photos and videos option", said, job))
+            .or_else(|_| self.locate_control("photo option", said, job))?;
+        self.click_spot(option)?;
+        std::thread::sleep(Duration::from_millis(2400));
+        match self.host.platform() {
+            Platform::Mac => {
+                self.act(Act::Key("cmd+shift+g".into(), 1))?;
+                std::thread::sleep(Duration::from_millis(500));
+                self.act(Act::Type(path.to_string(), false))?;
+                std::thread::sleep(Duration::from_millis(350));
+                self.act(Act::Key("enter".into(), 1))?;
+                std::thread::sleep(Duration::from_millis(600));
+                let _ = self.act(Act::Key("enter".into(), 1));
+            }
+            Platform::Linux => {
+                self.act(Act::Key("ctrl+l".into(), 1))?;
+                std::thread::sleep(Duration::from_millis(450));
+                self.act(Act::Type(path.to_string(), false))?;
+                std::thread::sleep(Duration::from_millis(350));
+                self.act(Act::Key("enter".into(), 1))?;
+            }
+            Platform::Windows => {
+                self.act(Act::Type(path.to_string(), false))?;
+                std::thread::sleep(Duration::from_millis(350));
+                self.act(Act::Key("enter".into(), 1))?;
+            }
+        }
+        // Give the picker time to close and the photo preview to open and paint.
+        std::thread::sleep(Duration::from_millis(2600));
+        self.see_screen();
+        let mut preview = self.preview_open();
+        if !preview {
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(500));
+                self.see_screen();
+                if self.preview_open() { preview = true; break; }
+            }
+        }
+        if !preview {
+            return Err(Stop("The file preview did not open, so I did not send anything".into()));
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        self.see_screen();
+        let (send, confident) = self.locate_control("send button", said, job)?;
+        if !confident {
+            self.point(send.clone(), "");
+        }
+        let mut intent = Intent::new(Risk::Send, Source::Router);
+        if !person.is_empty() { intent.to = Some(person.to_string()); }
+        self.pending = Some(intent);
+        let allowed = self.gate(GateAction::Point, said).is_some();
+        if !allowed { return Ok(false); }
+        // Coordinates are captured before the click because seeing the screen
+        // again renumbers the accessibility rows.
+        let spot_xy = match &send {
+            Spot::At(x, y) => Some((*x, *y)),
+            Spot::Row(r) => self.host.row_point(r.id),
+            _ => None,
+        };
+        self.click_spot(send.clone())?;
+        std::thread::sleep(Duration::from_millis(1200));
+        self.see_screen();
+        if self.preview_open() {
+            return Err(Stop("I clicked Send but the preview is still open, so I did not save that spot".into()));
+        }
+        // Only remember where Send was once the preview has actually closed.
+        if let Some((x, y)) = spot_xy {
+            if self.learned_control("send button").is_none() {
+                self.remember_control("send button", x, y, "Send button");
+            }
+        }
+        let who = if person.is_empty() { "the chat" } else { person };
+        self.did.push(format!("Sent {} to {who}", Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string())));
+        let _ = (deep, job);
+        Ok(true)
     }
     fn see_screen(&mut self) {
         if let Some(s) = self.host.screen() {
@@ -523,6 +865,13 @@ impl<H: Host, T: Tell> Brain<H, T> {
         if deep == 0 && continue_request(said.words()) && self.has_remaining_plan() {
             return self.resume_plan(job);
         }
+        // A pasted image goes to the model with the person's question (or on its own).
+        if deep == 0 && self.pasted.is_some() && !matches!(said, Said::Sound { last: false, .. }) {
+            if !self.stopper.alive(job) { return Ok(false); }
+            if !self.stopper.acting(job) { return Ok(false); }
+            let image = self.pasted.take().unwrap_or_default();
+            return self.answer_image(image, said, job);
+        }
         let mut parts = steps_in(said.words());
         // A finished correction or preference is learned on its own; a
         // sentence still being said is not learned half-way, and an
@@ -649,6 +998,37 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 }
             }
         }
+        // Native screenshot command (and remember the file for a later send).
+        {
+            let cmd = said.words().trim().trim_end_matches(['.', '!']).to_lowercase();
+            if !matches!(said, Said::Sound { last: false, .. })
+                && (cmd == "screenshot" || cmd == "take screenshot" || cmd.starts_with("take a screenshot") || cmd.starts_with("take screenshot") || cmd.starts_with("capture the screen") || cmd.starts_with("capture screen"))
+            {
+                if deep == 0 && !self.stopper.acting(job) {
+                    return Ok(false);
+                }
+                let path = self.save_screenshot().map_err(Stop)?;
+                self.did.push(format!("Saved screenshot to {path}"));
+                return Ok(true);
+            }
+        }
+        // Send an attached file/screenshot to a person: "send the screenshot to Mesut on WhatsApp".
+        {
+            let w = said.words().trim().to_string();
+            if let Some((person, what)) = send_file_request(&w) {
+                let title = self.screen.title.to_lowercase();
+                let app = self.screen.app.to_lowercase();
+                let messaging = ["whatsapp", "telegram", "messenger", "signal", "messages", "chat"].iter().any(|m| title.contains(m) || app.contains(m));
+                if messaging {
+                    if deep == 0 && !self.stopper.acting(job) {
+                        return Ok(false);
+                    }
+                    self.open_person_chat(&person, said, deep, job)?;
+                    let path = self.resolve_upload(&what).map_err(Stop)?;
+                    return self.attach_and_send(&path, &person, said, deep, job);
+                }
+            }
+        }
         // "send <person> ..." in a messaging page: open that chat first,
         // then write into its message box and send. Never guess the person.
         // Turkish says it the other way round: "Mesut'a ... gönder".
@@ -669,6 +1049,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
                     let title = self.screen.title.to_lowercase();
                     let messaging = ["whatsapp", "telegram", "messenger"].iter().any(|m| title.contains(m));
                     if messaging && !person.is_empty() {
+                        if deep == 0 && !self.stopper.acting(job) {
+                            return Ok(false);
+                        }
                         let who = lower_tr(person);
                         let hits: Vec<Row> = self.list.rows.iter().filter(|r| {
                             let n = lower_tr(&r.name);
@@ -739,12 +1122,6 @@ impl<H: Host, T: Tell> Brain<H, T> {
             self.before = Some((said.words().into(), text.clone(), Instant::now()));
             self.did.push(text);
             return Ok(true);
-        }
-        if small_talk(said.words()) {
-            if matches!(said, Said::Sound { last: false, .. }) || (deep == 0 && !self.stopper.acting(job)) {
-                return Ok(false);
-            }
-            return self.chat(said, job);
         }
         // An already-open tab by name, when the list does not name the tabs:
         // walk the tabs with the keyboard until the window title matches.
@@ -1095,11 +1472,37 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 let a = self.mind()?.act(&self.list.text, &said.ask(), &self.stopper)?;
                 self.read = self.list.text.clone();
                 let parsed = parse(&a);
-                if parsed.is_empty() {
-                    if matches!(said, Said::Sound { last: false, .. }) || !self.stopper.alive(job) {
+                let unfinished = matches!(said, Said::Sound { last: false, .. });
+                let no_action = parsed.is_empty() || parsed.iter().all(|s| matches!(s, Step::Wait | Step::Unknown(_)));
+                if no_action {
+                    // The model did not choose a computer action. At the top level,
+                    // once the person has finished, let the model's tool/conversation
+                    // layer answer or use web tools; if it returns control syntax or
+                    // nothing, answer in its own words. While still talking or inside
+                    // a plan, "wait" keeps its old meaning.
+                    if unfinished || deep != 0 || !self.stopper.alive(job) {
                         return Ok(false);
                     }
+                    if !self.stopper.acting(job) {
+                        return Ok(false);
+                    }
+                    if let Some(answer) = self.tool_agent(said, job)? {
+                        return self.reply_text(answer, said);
+                    }
                     return self.chat(said, job);
+                }
+                if deep == 0 && !unfinished && self.stopper.alive(job) && parsed.len() == 1 {
+                    match &parsed[0] {
+                        Step::Tell | Step::Look => {
+                            if !self.stopper.acting(job) { return Ok(false); }
+                            if let Some(answer) = self.tool_agent(said, job)? {
+                                return self.reply_text(answer, said);
+                            }
+                            if matches!(parsed[0], Step::Tell) { return self.step(&Step::Tell, said, deep, job); }
+                            return self.see(said, deep, job);
+                        }
+                        _ => {}
+                    }
                 }
                 parsed
             }
@@ -1748,6 +2151,16 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 self.clear_blockers(said.words(), job, false)?;
                 return self.one(&Said::Text(words.clone()), deep + 1, job);
             }
+            Step::Screenshot => {
+                let path = self.save_screenshot().map_err(Stop)?;
+                self.did.push(format!("Saved screenshot to {path}"));
+            }
+            Step::Attach(path) => {
+                let p = self.resolve_upload(&path).map_err(Stop)?;
+                let person = self.screen.title.split(" - ").next().unwrap_or("").trim().to_string();
+                let person = if person.to_lowercase().contains("whatsapp") || person.to_lowercase().contains("chromium") { String::new() } else { person };
+                return self.attach_and_send(&p, &person, said, deep, job);
+            }
             Step::Write => return self.compose(said, job),
             Step::Tell => {
                 // without internet, the model answers as well as it can by itself
@@ -2135,8 +2548,159 @@ impl<H: Host, T: Tell> Brain<H, T> {
         self.did.push("Answered".into());
         Ok(true)
     }
+    /// Show a model text answer (and speak it when speech is on).
+    fn reply_text(&mut self, text: String, said: &Said) -> Go {
+        let text = clean_model_text(&text);
+        if text.is_empty() { return Ok(false); }
+        self.tell.plan(said.words().trim(), &[]);
+        self.tell.answer(&text, true);
+        self.before = Some((said.words().into(), text, Instant::now()));
+        self.did.push("Answered".into());
+        Ok(true)
+    }
+    /// Answer a question about an image the person pasted.
+    fn answer_image(&mut self, image: String, said: &Said, _job: u64) -> Go {
+        self.tell.status(Kind::Think, said.words());
+        let mind = self.mind()?.clone();
+        let q = said.words().trim();
+        let question = if q.is_empty() { "Describe and analyze this image." } else { q };
+        let messages = vec![
+            json!({"role": "system", "content": REPLIER}),
+            json!({"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": image}},
+                {"type": "text", "text": question}
+            ]}),
+        ];
+        let msg = match mind.chat_json(&messages, None, &self.stopper) {
+            Some(Ok(m)) => m,
+            Some(Err(e)) => return Err(Stop(e)),
+            None => return Ok(false),
+        };
+        let text = clean_model_text(msg["content"].as_str().unwrap_or(""));
+        if text.is_empty() { return Err(Stop("I could not analyze that image".into())); }
+        self.tell.plan(if said.words().trim().is_empty() { "Image" } else { said.words().trim() }, &[]);
+        if let Some((_, b64)) = image.split_once("base64,") { self.tell.seen(b64); }
+        self.tell.answer(&text, true);
+        self.before = Some((said.words().into(), text, Instant::now()));
+        self.did.push("Answered".into());
+        Ok(true)
+    }
+    /// Runs the model's web/computer tools when it asks for them. Returns None
+    /// when the reply is actually screen-action syntax or empty, so the caller
+    /// can fall back to the action/vision path.
+    fn tool_agent(&mut self, said: &Said, job: u64) -> Result<Option<String>, Stop> {
+        let mind = self.mind()?.clone();
+        if !mind.supports_tools() { return Ok(None); }
+        let tools = tool_definitions();
+        let mut msgs = self.tool_messages(said);
+        let mut opened: Option<String> = None;
+        for _ in 0..5 {
+            if !self.stopper.alive(job) { return Ok(None); }
+            let msg = match mind.chat_json(&msgs, Some(&tools), &self.stopper) {
+                Some(Ok(m)) => m,
+                Some(Err(e)) => return Err(Stop(e)),
+                None => return Ok(None),
+            };
+            let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+            if calls.is_empty() {
+                let content = clean_model_text(msg["content"].as_str().unwrap_or(""));
+                if content.is_empty() || looks_like_action_reply(&content) { return Ok(None); }
+                return Ok(Some(content));
+            }
+            msgs.push(json!({"role": "assistant", "content": msg["content"].clone(), "tool_calls": calls}));
+            for c in &calls {
+                if !self.stopper.alive(job) { return Ok(None); }
+                let id = c["id"].as_str().unwrap_or("call").to_string();
+                let name = c["function"]["name"].as_str().unwrap_or("");
+                let args = c["function"]["arguments"].as_str().and_then(|a| serde_json::from_str::<Value>(a).ok()).unwrap_or(Value::Null);
+                let result = self.run_tool(name, &args, said, job);
+                if name == "open_url" && !result.starts_with("Could not") { opened = Some(result.clone()); }
+                msgs.push(json!({"role": "tool", "tool_call_id": id, "content": result}));
+            }
+        }
+        Ok(opened)
+    }
+    fn tool_messages(&self, said: &Said) -> Vec<Value> {
+        let call = |id: &str, name: &str, args: Value| json!({"role": "assistant", "content": null, "tool_calls": [{"id": id, "type": "function", "function": {"name": name, "arguments": args.to_string()}}]});
+        let mut msgs = vec![json!({"role": "system", "content": TOOL_SYSTEM})];
+        // Two worked examples show the tool protocol without matching any phrase list.
+        msgs.push(json!({"role": "user", "content": "open tic tac toe game"}));
+        msgs.push(call("call_1", "search_web", json!({"query": "tic tac toe game online"})));
+        msgs.push(json!({"role": "tool", "tool_call_id": "call_1", "content": "1. Tic Tac Toe - https://playtictactoe.org"}));
+        msgs.push(call("call_2", "open_url", json!({"url": "https://playtictactoe.org"})));
+        msgs.push(json!({"role": "tool", "tool_call_id": "call_2", "content": "Opened https://playtictactoe.org"}));
+        msgs.push(json!({"role": "assistant", "content": "Opened Tic Tac Toe for you."}));
+        msgs.push(json!({"role": "user", "content": "play chess online"}));
+        msgs.push(call("call_3", "search_web", json!({"query": "play chess online"})));
+        msgs.push(json!({"role": "tool", "tool_call_id": "call_3", "content": "1. Chess - https://www.chess.com/play/online"}));
+        msgs.push(call("call_4", "open_url", json!({"url": "https://www.chess.com/play/online"})));
+        msgs.push(json!({"role": "tool", "tool_call_id": "call_4", "content": "Opened https://www.chess.com/play/online"}));
+        msgs.push(json!({"role": "assistant", "content": "Opened online chess for you."}));
+        if let Some((q, a, at)) = &self.before {
+            if at.elapsed() < Duration::from_secs(240) {
+                msgs.push(json!({"role": "user", "content": q}));
+                msgs.push(json!({"role": "assistant", "content": a}));
+            }
+        }
+        msgs.push(json!({"role": "user", "content": said.words()}));
+        msgs
+    }
+    fn run_tool(&mut self, name: &str, args: &Value, said: &Said, job: u64) -> String {
+        match name {
+            "search_web" => {
+                let query = args["query"].as_str().unwrap_or("").trim().to_string();
+                if query.is_empty() { return "No search words were given.".into(); }
+                let Some(web) = self.web.clone() else { return "Web search is switched off in Settings.".into(); };
+                self.tell.status(Kind::Look, "Searching the web");
+                match web.lookup(&query, &self.stopper) {
+                    Ok(text) => text,
+                    Err(e) => format!("Search failed: {e}"),
+                }
+            }
+            "open_url" => {
+                let url = args["url"].as_str().unwrap_or("").trim().to_string();
+                if url.is_empty() { return "No web address was given.".into(); }
+                self.tell.status(Kind::Look, &format!("Opening {url}"));
+                match self.open_in_browser(&url, said, job) {
+                    Ok(()) => { self.did.push(format!("Opened {url}")); format!("Opened {url}") }
+                    Err(e) => format!("Could not open {url}: {e}"),
+                }
+            }
+            _ => format!("Unknown tool: {name}"),
+        }
+    }
+    /// Opens a web address in the front browser, launching Chrome first if needed.
+    fn open_in_browser(&mut self, url: &str, _said: &Said, _job: u64) -> Result<(), String> {
+        let url = if url.starts_with("http://") || url.starts_with("https://") { url.trim().to_string() } else { format!("https://{}", url.trim()) };
+        let browser = |app: &str, title: &str| {
+            let l = format!("{app} {title}").to_lowercase();
+            ["chrome", "chromium", "firefox", "brave", "edge", "safari", "opera", "vivaldi"].iter().any(|b| l.contains(b))
+        };
+        self.see_screen();
+        if !browser(&self.screen.app, &self.screen.title) {
+            let _ = self.act(Act::Open("Google Chrome".into()));
+            for _ in 0..12 { std::thread::sleep(Duration::from_millis(400)); self.see_screen(); if browser(&self.screen.app, &self.screen.title) { break; } }
+            if !browser(&self.screen.app, &self.screen.title) {
+                let _ = self.act(Act::Open("Chromium Web Browser".into()));
+                for _ in 0..12 { std::thread::sleep(Duration::from_millis(400)); self.see_screen(); if browser(&self.screen.app, &self.screen.title) { break; } }
+            }
+            if !browser(&self.screen.app, &self.screen.title) { return Err("I could not open the browser".into()); }
+        }
+        let platform = self.host.platform();
+        self.act(Act::Key(shortcut("newtab", platform), 1))?;
+        std::thread::sleep(Duration::from_millis(500));
+        self.act(Act::Key(shortcut("address", platform), 1))?;
+        std::thread::sleep(Duration::from_millis(350));
+        self.act(Act::Type(url.clone(), false))?;
+        std::thread::sleep(Duration::from_millis(300));
+        self.act(Act::Key("enter".into(), 1))?;
+        std::thread::sleep(Duration::from_millis(2600));
+        self.see_screen();
+        Ok(())
+    }
     /// Pure conversation from the main model: no hardcoded replies, no actions.
     fn chat(&mut self, said: &Said, job: u64) -> Go {
+        self.tell.plan(said.words().trim(), &[]);
         self.tell.status(Kind::Think, said.words());
         let mut all = String::new();
         self.mind()?.reply(&said.ask(), &self.stopper, |t| {
@@ -2183,21 +2747,55 @@ impl<H: Host, T: Tell> Brain<H, T> {
     }
 }
 
-/// Greetings and plain social remarks go straight to the model's natural reply.
-fn small_talk(said: &str) -> bool {
-    let t = said.trim().trim_matches(|c: char| " .!?؟،,~".contains(c)).to_lowercase();
-    let t = t.replace(['\u{2019}', '\''], "");
-    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
-    matches!(t.as_str(),
-        "hi" | "hello" | "hey" | "hi there" | "hello there" | "hey there" |
-        "good morning" | "good afternoon" | "good evening" | "good night" | "goodnight" |
-        "thanks" | "thank you" | "thank you so much" | "thanks a lot" | "thx" |
-        "how are you" | "how are you doing" | "hows it going" | "how is it going" | "whats up" | "what is up" |
-        "who are you" | "what are you" | "whats your name" | "what is your name" |
-        "what can you do" | "what do you do" | "nice to meet you" | "bye" | "goodbye" | "see you" |
-        "ok" | "okay" | "cool" | "great" | "awesome" | "nice" |
-        "مرحبا" | "اهلا" | "اهلا وسهلا" | "هاي" | "السلام عليكم" | "ازيك" | "عامل ايه" | "شكرا" | "تمام" |
-        "merhaba" | "selam" | "nasilsin" | "tesekkurler" | "sagol" | "tamam")
+const TOOL_SYSTEM: &str = "You are Swooplet, a helpful assistant with web tools. You can hear the person and see their screen. For anything online, including websites and games, first call search_web, then call open_url. Never reply with action words like click, key, type, look, wait, tell; only answer naturally or call tools. You can always hear the person.";
+fn tool_definitions() -> Vec<Value> {
+    vec![
+        json!({"type": "function", "function": {
+            "name": "search_web",
+            "description": "Search the web to find information or the official address of a website or online game. Call this first whenever the user asks to open or play a website/game or find something online.",
+            "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}
+        }}),
+        json!({"type": "function", "function": {
+            "name": "open_url",
+            "description": "Open a web address in Chrome",
+            "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}
+        }}),
+    ]
+}
+fn clean_model_text(s: &str) -> String {
+    let mut t = s.trim();
+    for p in ["thinking\n", "thinking\r\n"] {
+        if let Some(r) = t.strip_prefix(p) { t = r.trim_start(); }
+    }
+    t.trim().to_string()
+}
+/// Did the model answer with computer-action protocol instead of natural text?
+fn looks_like_action_reply(text: &str) -> bool {
+    let verbs = ["click", "double", "right", "show", "look", "wait", "tell", "type", "key", "scroll", "drag", "set", "window", "next", "write", "screenshot", "attach", "cell"];
+    let mut any = false;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        any = true;
+        let first = line.split_whitespace().next().unwrap_or("").to_lowercase();
+        if !verbs.contains(&first.as_str()) { return false; }
+    }
+    any
+}
+
+/// "send the screenshot to Mesut on WhatsApp" -> (person, file words). Keeps
+/// the person's spelling from the original sentence.
+fn send_file_request(w: &str) -> Option<(String, String)> {
+    let low = w.to_ascii_lowercase();
+    let rest = low.strip_prefix("send ")?;
+    let (left, _right) = rest.split_once(" to ")?;
+    let left = left.trim().trim_start_matches("the ").trim();
+    let looks_file = ["screenshot", "screen shot", "photo", "image", "picture", "file", "it", "this"].iter().any(|k| left == *k || left.contains(k))
+        || Path::new(left).is_file();
+    if !looks_file { return None; }
+    let at = low.find(" to ")? + 4;
+    let after = &w[at..];
+    let person = after.split_whitespace().next()?.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '@'));
+    if person.is_empty() { return None; }
+    Some((person.to_string(), left.to_string()))
 }
 
 /// Does this request ask to pick up the saved task from its checkpoint?
@@ -2534,7 +3132,14 @@ mod tests {
     }
     #[test]
     fn unfinished_sentence() {
-        assert_eq!(go("open the", vec!["wait"], false).0, Outcome::Wait);
+        // While the person is still speaking, the model's wait waits for the rest.
+        let said = Said::Sound { wav: "UklG".into(), words: "open the".into(), last: false };
+        let (m, _) = pretend(vec!["wait"]);
+        let p = std::rc::Rc::new(Pretend::default());
+        assert_eq!(Brain::new(p.clone(), p.clone(), Some(Mind::Local(m))).run(&said), Outcome::Wait);
+        // When they have finished, "wait" (not an action) becomes a natural reply.
+        let (o, p, _) = go("open the", vec!["wait", "What would you like me to open?"], false);
+        assert_eq!((o, p.told.borrow().clone()), (Outcome::Done, "What would you like me to open?".to_string()));
     }
     #[test]
     fn looks_twice() {

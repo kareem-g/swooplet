@@ -4,13 +4,13 @@ const $ = (id) => document.getElementById(id), T = window.__TAURI__;
 const call = (name, args) => (T ? T.core.invoke(name, args).catch((e) => show({ state: "sorry", text: String(e) })) : console.log(name, args));
 const bars = [...document.querySelectorAll(".g-live i")], SHAPE = [0.45, 0.8, 1, 0.7, 0.4];
 const BUSY = ["think", "look", "write"], LIVE = ["listen", "hear"], NAMES = { talk: I18N.t("Talk", "اتكلم"), send: I18N.t("Send", "ابعت"), stop: I18N.t("Stop", "وقف"), live: I18N.t("Stop listening", "وقف السمع") };
-let state = "idle", back = 0, panel = false, remembered = null;
+let state = "idle", back = 0, panel = false, remembered = null, attached = false;
 
 /** The placeholder shows only while the field is empty AND the typing layer is the visible one, like the Mac.
     WebKitGTK does not hide it by itself and keeps painting it over the status words, so clear it outright
     whenever a status is showing, not just hide the input. */
 function hint(typing = !$("text").hidden) {
-  $("text").placeholder = !typing || $("text").value ? "" : state === "listen" ? I18N.t("Listening. Say or type what to do", "بسمعك. قول أو اكتب عايز إيه") : panel ? I18N.t("Ask a follow-up", "اسأل سؤال تاني") : I18N.t("Type or say what to do", "اكتب أو قول عايز إيه");
+  $("text").placeholder = !typing || $("text").value ? "" : attached ? "Image attached — ask about it or press Enter" : state === "listen" ? I18N.t("Listening. Say or type what to do", "بسمعك. قول أو اكتب عايز إيه") : panel ? I18N.t("Ask a follow-up", "اسأل سؤال تاني") : I18N.t("Type or say what to do", "اكتب أو قول عايز إيه");
 }
 /** What the round button does now */
 function button() {
@@ -43,10 +43,52 @@ function show(s) {
   button();
 }
 function level(v) { bars.forEach((b, i) => b.style.setProperty("--h", Math.max(0.2, Math.min(1, v * SHAPE[i] * (0.8 + Math.random() * 0.4))).toFixed(2))); }
-function send() { const t = $("text").value.trim(); if (!t) return; $("text").value = ""; hint(); show({ state: "think", text: t }); call("submit", { text: t }); }
+function send() { const t = $("text").value.trim(); if (!t && !attached) return; attached = false; $("text").value = ""; hint(); show({ state: "think", text: t || "Image" }); call("submit", { text: t }); }
 
+$("text").addEventListener("paste", (e) => {
+  const items = e.clipboardData ? [...e.clipboardData.items] : [];
+  const item = items.find((it) => it.type && it.type.startsWith("image/"));
+  if (!item) return;
+  e.preventDefault();
+  const file = item.getAsFile();
+  if (!file) return;
+  const fr = new FileReader();
+  fr.onload = () => {
+    const img = new Image();
+    img.onload = () => {
+      let w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+      const max = 1280;
+      if (Math.max(w, h) > max) { const k = max / Math.max(w, h); w = Math.max(1, Math.round(w * k)); h = Math.max(1, Math.round(h * k)); }
+      const c = document.createElement("canvas"); c.width = w; c.height = h;
+      c.getContext("2d").drawImage(img, 0, 0, w, h);
+      const data = c.toDataURL("image/jpeg", 0.85);
+      attached = true; show({ state: "idle", text: "" });
+      call("paste_image", { data });
+    };
+    img.src = fr.result;
+  };
+  fr.readAsDataURL(file);
+});
 $("text").addEventListener("input", () => { hint(); if (state === "listen") { state = "idle"; $("pill").dataset.state = "idle"; call("talk", { on: false }); } button(); });
-$("text").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) send(); });
+$("text").addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && (e.key === "v" || e.key === "V")) {
+    if (!T) return;
+    e.preventDefault();
+    call("paste_clipboard").then((r) => {
+      if (!r) return;
+      if (r.image) {
+        attached = true; hint(); show({ state: "idle", text: "" });
+      } else if (r.text) {
+        const el = $("text"); const a = el.selectionStart ?? el.value.length, b = el.selectionEnd ?? a;
+        el.value = el.value.slice(0, a) + r.text + el.value.slice(b);
+        try { el.setSelectionRange(a + r.text.length, a + r.text.length); } catch {}
+        hint(); button();
+      }
+    });
+    return;
+  }
+  if (e.key === "Enter" && !e.isComposing) send();
+});
 addEventListener("keydown", (e) => {
   if (e.key === "," && (e.metaKey || e.ctrlKey)) { e.preventDefault(); return call("settings_window"); }
   if (e.key === "Escape") { e.preventDefault(); if (state === "ask") call("reply", { yes: false }); else if (BUSY.includes(state) || LIVE.includes(state)) { show({ state: "stopped", text: "Stopped" }); call("stop"); } else call("hide"); }

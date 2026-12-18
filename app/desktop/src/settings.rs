@@ -83,7 +83,7 @@ impl Default for Settings {
             background: false,
             agent_cursor: true,
             agent_cursor_ghost: true,
-            web: false,
+            web: true,
             sounds: true,
             listen: true,
             speak: true,

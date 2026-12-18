@@ -119,6 +119,8 @@ struct App {
     /// long-term memory, shared with the brain; None when its folder or
     /// file could not be opened
     memory: Option<Arc<Mutex<swooplet_brain::memory::Memory>>>,
+    /// an image pasted into the popup for the next request (data URL)
+    pasted: Mutex<Option<String>>,
     /// update offers, skips, backups: kept in updates.json beside the settings
     updates: Mutex<update::State>,
     update_file: PathBuf,
@@ -451,6 +453,33 @@ fn settings_hide(app: AppHandle) {
 #[tauri::command]
 fn ready() -> bool {
     !cfg!(target_os = "macos")
+}
+#[tauri::command]
+fn paste_image(s: State<App>, data: String) {
+    *s.pasted.lock().unwrap() = Some(data);
+}
+/// Read an image (or plain text) from the system clipboard for Ctrl+V in the pill.
+#[tauri::command]
+fn paste_clipboard(app: AppHandle, s: State<App>) -> serde_json::Value {
+    #[cfg(target_os = "linux")]
+    {
+        for mime in ["image/png", "image/jpeg", "image/bmp"] {
+            if let Ok(out) = std::process::Command::new("xclip").args(["-selection", "clipboard", "-t", mime, "-o"]).output() {
+                if out.status.success() && !out.stdout.is_empty() {
+                    let data = format!("data:{mime};base64,{}", swooplet_brain::ears::base64(&out.stdout));
+                    *s.pasted.lock().unwrap() = Some(data);
+                    return serde_json::json!({"image": true});
+                }
+            }
+        }
+        if let Ok(out) = std::process::Command::new("xclip").args(["-selection", "clipboard", "-o"]).output() {
+            if out.status.success() {
+                return serde_json::json!({"image": false, "text": String::from_utf8_lossy(&out.stdout).to_string()});
+            }
+        }
+    }
+    let _ = app;
+    serde_json::json!({"image": false, "text": ""})
 }
 #[tauri::command]
 fn submit(app: AppHandle, s: State<App>, text: String) {
@@ -1365,6 +1394,7 @@ impl Popup {
         }
         let _ = s.mic.send(mic::Order::Forget);
         s.cue(Cue::Ask);
+        log(format_args!("ask: {what}"));
         match verdict {
             Some(v) => show_all(&self.0, "pill", "pill", json!({"state": "ask", "text": what, "risk": v.intent.risk.name(), "target": v.intent.target, "to": v.intent.to, "amount": v.intent.amount})),
             None => say(&self.0, "ask", what),
@@ -1400,6 +1430,7 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                     continue;
                 }
                 brain.host.seen.set(Some(seen));
+                brain.set_pasted(s.pasted.lock().unwrap().take());
                 match brain.run(&Said::Text(t)) {
                     Outcome::Wait => Popup(app.clone()).status(Kind::Sorry, "I don't know what to do with that"),
                     Outcome::Stopped => stopped(&app),
@@ -1439,6 +1470,7 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                     _ => Said::Sound { wav: base64(&wav(&h.sound)), words: words.unwrap_or_default(), last: h.last },
                 };
                 brain.host.seen.set(Some(seen));
+                brain.set_pasted(s.pasted.lock().unwrap().take());
                 let o = brain.run(&said);
                 if matches!(o, Outcome::Done | Outcome::Failed) {
                     done = (h.turn, h.to());
@@ -2186,7 +2218,7 @@ fn main() {
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _, e| key(app, e.state == ShortcutState::Pressed)).build())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![ready, submit, talk, stop, reply, hide, rest, card_size, pen_done, drawn, settings_window, settings_hide, settings, set_settings, save_key, pick, permission, test, open_page, phone_code, local_model_download, local_model_status, local_model_use, download_model, speak_test, memory_list, memory_add, memory_edit, memory_forget, memory_clear, memory_pause, memory_export, update_check, update_act, update_rollback])
+        .invoke_handler(tauri::generate_handler![ready, paste_image, paste_clipboard, submit, talk, stop, reply, hide, rest, card_size, pen_done, drawn, settings_window, settings_hide, settings, set_settings, save_key, pick, permission, test, open_page, phone_code, local_model_download, local_model_status, local_model_use, download_model, speak_test, memory_list, memory_add, memory_edit, memory_forget, memory_clear, memory_pause, memory_export, update_check, update_act, update_rollback])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -2225,7 +2257,7 @@ fn main() {
                     show_all(&pill, "pill", "pill", json!({"state": "hear", "text": w.text, "guess": w.guess}));
                 }
             });
-            app.manage(App { live, talk, round: AtomicU64::new(0), halted: Mutex::default(), speech_at: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), memory, panel: AtomicBool::new(false), blocked: AtomicBool::new(false), card_height: Mutex::new(120.0), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, updates: Mutex::new(updates), update_file, updating: AtomicBool::new(false), mind: Mutex::new(Err("The model is starting".into())) });
+            app.manage(App { live, talk, round: AtomicU64::new(0), halted: Mutex::default(), speech_at: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), memory, panel: AtomicBool::new(false), blocked: AtomicBool::new(false), card_height: Mutex::new(120.0), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, pasted: Mutex::default(), updates: Mutex::new(updates), update_file, updating: AtomicBool::new(false), mind: Mutex::new(Err("The model is starting".into())) });
             let h = app.handle().clone();
             // Default display is the MAIN one everywhere (agent vision,
             // phone stream, Settings, iOS). One-time migration: an old

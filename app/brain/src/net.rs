@@ -112,6 +112,8 @@ pub struct Model {
     pub key: String,
     /// stands for a picture or a sound in the prompt
     pub mark: String,
+    /// the server supports OpenAI chat completions with tools
+    pub tools: bool,
 }
 
 /// The body of an answer, with or without "chunked" pieces.
@@ -159,7 +161,7 @@ pub struct Hint {
 }
 impl Model {
     pub fn new(port: u16, key: &str) -> Self {
-        Model { port, key: key.into(), mark: "<__media__>".into() }
+        Model { port, key: key.into(), mark: "<__media__>".into(), tools: false }
     }
     fn send(&self, method: &str, path: &str, body: &str, stop: Option<&Stopper>, wait: u64) -> Result<impl BufRead + use<>, String> {
         let away = |e: Error| format!("The model is not answering ({e})");
@@ -202,11 +204,29 @@ impl Model {
         if let Some(m) = v["media_marker"].as_str() {
             self.mark = m.into();
         }
+        self.tools = v["chat_template"].as_str().is_some_and(|t| !t.is_empty());
         !v.is_null()
     }
     fn body(prompt: &str, media: &[String], n: i32, stream: bool) -> String {
         let prompt = if media.is_empty() { json!(prompt) } else { json!({"prompt_string": prompt, "multimodal_data": media}) };
         json!({"prompt": prompt, "temperature": 0, "n_predict": n, "cache_prompt": true, "stream": stream}).to_string()
+    }
+    /// OpenAI-compatible chat completion, optionally with tool definitions.
+    pub fn chat(&self, messages: &[Value], tools: Option<&[Value]>, stop: &Stopper) -> Result<Value, String> {
+        let mut body = json!({"messages": messages, "temperature": 0, "max_tokens": 220, "stream": false, "cache_prompt": true});
+        if let Some(t) = tools {
+            body["tools"] = json!(t);
+            body["tool_choice"] = json!("auto");
+        }
+        let mut t = String::new();
+        self.send("POST", "/v1/chat/completions", &body.to_string(), Some(stop), 120)?.read_to_string(&mut t).map_err(|e| e.to_string())?;
+        let v: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
+        if let Some(e) = v["error"]["message"].as_str() {
+            return Err(format!("The model said no: {e}"));
+        }
+        let m = v["choices"][0]["message"].clone();
+        if m.is_null() { return Err("The model gave no answer".into()); }
+        Ok(m)
     }
     pub fn ask(&self, prompt: &str, media: &[String], n: i32, stop: &Stopper) -> Result<String, String> {
         let mut t = String::new();

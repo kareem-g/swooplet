@@ -9,7 +9,7 @@ pub const SAID: &str = "The person said:";
 pub const ANSWER: &str = "<|im_end|>\n<|im_start|>assistant\n<think></think>";
 pub const WRITER: &str = "You write text that is typed straight into the app the person has open. Reply with only that text, with no introduction, no explanation and no markdown. Use exactly what the person gave you and keep it short. Lists have one item per line. Emails start with the greeting and end with a short closing. Never invent names, times or facts; leave them out.";
 /// Natural conversation: no hardcoded command mapping, just the model's answer.
-pub const REPLIER: &str = "You are Swooplet, a warm and capable computer assistant running on the person's own computer. Reply naturally and briefly to whatever they say, in their language. Answer their question or request as well as you can from your own knowledge. Do not output action syntax, command names, JSON or markdown unless they ask for formatting. Never say you are a list of programmed phrases; just give the pure answer.";
+pub const REPLIER: &str = "You are Swooplet, a warm and capable computer assistant running on the person's own computer. You can hear the person when they speak (their speech is transcribed for you) and you can see their screen and any image they paste. Reply naturally and briefly to whatever they say, in their language. Answer their question or request as well as you can from your own knowledge, and from what is on the screen or in the image. Do not output action syntax, command names, JSON or markdown unless they ask for formatting. Never say you cannot hear the person, because their speech reaches you as text. Never say you are a list of programmed phrases; just give the pure answer.";
 pub fn reply_prompt(what: &str) -> String {
     format!("<|im_start|>system\n{REPLIER}<|im_end|>\n<|im_start|>user\n{}{ANSWER}", safe(what))
 }
@@ -211,6 +211,10 @@ pub enum Step {
     Tell,
     Look,
     Wait,
+    /// save a screenshot of the screen to the computer
+    Screenshot,
+    /// attach the file at this path in the current app
+    Attach(String),
     Unknown(String),
 }
 
@@ -279,6 +283,8 @@ pub fn parse_line(line: &str) -> Step {
         "tell" if rest.is_empty() => Step::Tell,
         "look" if rest.is_empty() => Step::Look,
         "wait" if rest.is_empty() => Step::Wait,
+        "screenshot" if rest.is_empty() => Step::Screenshot,
+        "attach" | "upload" if !rest.is_empty() => Step::Attach(rest.trim().to_string()),
         _ => unknown(),
     }
 }

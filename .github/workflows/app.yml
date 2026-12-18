@@ -10,7 +10,7 @@ env:
   ENGINE: b13368
 jobs:
   linux:
-    runs-on: ubuntu-22.04 # an older system, so that the package also runs on older ones
+    runs-on: ubuntu-24.04 # PipeWire 1.x headers are required by libspa 0.8 (22.04 ships 0.3.48)
     timeout-minutes: 50
     permissions: { contents: write }
     steps:

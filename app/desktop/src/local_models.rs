@@ -278,8 +278,20 @@ fn download_and_setup(app: &AppHandle, kind: &str) -> Result<(), String> {
 }
 
 fn find_python() -> Result<String, String> {
-    for c in ["python3", "python"] {
-        if Command::new(c).arg("-c").arg("import sys; print(sys.version)").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+    // GUI apps on macOS often start with a minimal PATH; check the usual
+    // system, Homebrew (Apple silicon and Intel) and local Python locations
+    // explicitly on every platform so local models/voice work there too.
+    let candidates = [
+        "python3", "python",
+        "/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3",
+        "/opt/homebrew/bin/python3.12", "/usr/local/bin/python3.12", "/opt/homebrew/bin/python3.13", "/usr/local/bin/python3.13",
+        "py",
+    ];
+    for c in candidates {
+        // `py` (Windows launcher) needs -3 before -c.
+        let mut cmd = Command::new(c);
+        if c == "py" { cmd.arg("-3"); }
+        if cmd.arg("-c").arg("import sys; print(sys.version)").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
             return Ok(c.into());
         }
     }
@@ -308,6 +320,7 @@ fn ensure_runtime(app: &AppHandle, kind: &str) -> Result<(), String> {
         let sys = find_python()?;
         emit_progress(app, kind, 0.83, "Creating local Python environment…");
         let mut c = Command::new(&sys);
+        if sys == "py" { c.arg("-3"); }
         c.args(["-m", "venv"]).arg(&venv);
         run_logged(&mut c, &log)?;
     }

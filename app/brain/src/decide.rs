@@ -917,13 +917,13 @@ pub fn judge_external_safety(d: &dyn Decider, label: &str, context: &str, stop: 
         return Ok(Safety::Allow);
     }
     let state = format!("Control label: {label}\nContext: {context}");
-    let criteria = vec![
-        ("safe".into(), "harmless navigation, viewing, playing media, opening, searching, scrolling, editing, saving".into()),
-        ("risky".into(), "deletes, sends, pays, buys, transfers money, shares, publishes, submits, uploads, closes, quits, logs out, changes account or security, or hands over control".into()),
-    ];
-    let a = classify(d, &state, "Is pressing this control safe or risky?", criteria, stop)?;
-    let risky = a.prob("risky");
-    Ok(if risky >= 0.5 && risky > a.prob("safe") { Safety::Ask } else { Safety::Allow })
+    // A yes/no question works far better on these small open models than a
+    // multi-category word soup. The deterministic safety_keyword rules above
+    // already asked for obvious words; this catches paraphrases such as
+    // "Pass everything to the courier".
+    const GATE: &str = "Pressing this control is risky or irreversible: it deletes, sends, pays, buys, transfers money, shares, publishes, submits, uploads, closes or quits, logs out, changes account or security, or hands over control or data.";
+    let a = check(d, &state, GATE, stop)?;
+    Ok(if a.prob("yes") >= 0.60 { Safety::Ask } else { Safety::Allow })
 }
 
 /// Same gate as [`safety`], keeping the decider's error visible so an

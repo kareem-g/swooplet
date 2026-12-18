@@ -38,7 +38,7 @@ import soundfile as sf
 from kokoro import KPipeline
 
 sample_rate = 24000
-pipeline = KPipeline(lang_code="a")
+pipeline = KPipeline(lang_code="a", repo_id="hexgrad/Kokoro-82M")
 chunks = []
 # split on paragraphs/newlines so long answers are synthesized naturally
 for _gs, _ps, audio in pipeline(text, voice="af_heart", speed=1.0, split_pattern=r"\n+"):

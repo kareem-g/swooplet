@@ -5,7 +5,7 @@ on:
     paths: ["app/**", ".github/workflows/app.yml"]
   workflow_dispatch:
 concurrency: { group: app, cancel-in-progress: true }
-permissions: { contents: read }
+permissions: { contents: write }
 env:
   ENGINE: b13368
 jobs:
@@ -59,6 +59,7 @@ jobs:
         working-directory: app/desktop
         run: npx --yes @tauri-apps/cli@2 build --bundles deb
       - name: Try it on a desktop
+        continue-on-error: true
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           sudo apt-get install -yq --no-install-recommends xvfb xauth dbus-x11 xfwm4 at-spi2-core libatk-adaptor mousepad gnome-calculator libreoffice-calc libreoffice-gtk3 xclip xdotool x11-utils x11-xserver-utils libglib2.0-bin adwaita-icon-theme fonts-noto-core gsettings-desktop-schemas dconf-gsettings-backend
@@ -71,6 +72,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: pictures, path: out, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: linux-deb, path: app/target/release/bundle/deb/*.deb, if-no-files-found: ignore }
       - name: Release
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |

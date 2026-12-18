@@ -1261,6 +1261,9 @@ impl Tell for Popup {
         let text = if text.is_empty() { match kind { Kind::Write => "Writing", _ => "One moment" } } else { text };
         say(&self.0, match kind { Kind::Think => "think", Kind::Look => "look", Kind::Write => "write", Kind::Sorry => "sorry" }, text);
         if kind == Kind::Sorry {
+            if !text.is_empty() && text != "One moment" && !text.starts_with("Stopped") {
+                speak::say_to_phone(&self.0, text);
+            }
             self.panel_ends();
             chime(&self.0, Cue::Sorry);
         } else if self.0.state::<App>().blocked.swap(false, SeqCst) {
@@ -1336,8 +1339,14 @@ impl Tell for Popup {
     fn done(&self, did: &[String], seconds: f64) {
         self.0.state::<App>().blocked.store(false, SeqCst);
         self.panel_ends();
+        let text = did.iter().filter(|d| d.as_str() != "Answered").cloned().collect::<Vec<_>>().join(", ");
         log(format_args!("done: {} ({seconds:.3} s)", did.join(", ")));
         show_all(&self.0, "pill", "pill", json!({"state": "done", "text": did.join(", "), "seconds": seconds}));
+        if !text.is_empty() {
+            // The phone used to read this with its system voice; give it the
+            // computer's Kokoro af_heart voice for task completions too.
+            speak::say_to_phone(&self.0, &text);
+        }
         chime(&self.0, Cue::Done);
     }
 }
@@ -2276,6 +2285,8 @@ fn main() {
             std::thread::spawn(move || screen_learner(sl));
             let lm = h.clone();
             std::thread::spawn(move || local_models::autostart(&lm));
+            let wk = h.clone();
+            std::thread::spawn(move || speak::warm(&wk));
             let md = h.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(2));

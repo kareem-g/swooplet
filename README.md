@@ -102,7 +102,7 @@ For Debian, Ubuntu, Mint and similar systems, 64-bit. You need the app from the 
 sudo apt install ./Swooplet_*_amd64.deb
 ```
 
-Then start **Swooplet** from your apps. On first start it pulls the Swooplet-Omni-2B model from Hugging Face into its own data folder (about 1.4 GB, counted on Hugging Face); progress is shown in Settings. Starting it a second time also opens the popup, so you can bind it to any key.
+Then start **Swooplet** from your apps. On first start it pulls one quantization of the Swooplet-Omni-2B model from Hugging Face into its own data folder (Q4_K_M by default, about 1.4 GB, counted on Hugging Face); progress is shown in Settings. If a complete 8-bit (Q8_0) pair is already installed, Swooplet keeps using it and does not download the 4-bit copy, so it never keeps both quantizations. Starting it a second time also opens the popup, so you can bind it to any key.
 
 | Needs | |
 |---|---|

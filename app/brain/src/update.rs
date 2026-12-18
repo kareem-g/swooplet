@@ -361,6 +361,42 @@ pub fn parse_releases(v: &Value, channel: &str, platform: &str, current: &str, b
     None
 }
 
+/// The quantization token in a GGUF name: Q8_0, Q4_K_M, ...
+pub fn quant(name: &str) -> Option<String> {
+    let up = name.to_uppercase();
+    let b = up.as_bytes();
+    let mut i = 0;
+    while i + 2 < b.len() {
+        if b[i] == b'Q' && b[i + 1].is_ascii_digit() && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
+            let mut j = i + 2;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') { j += 1; }
+            let token = up[i..j].trim_end_matches('_').to_string();
+            if token.len() > 2 { return Some(token); }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Which quantization is already installed in the model folders? Keeping the
+/// same one means the app uses either Q8_0 or Q4_K_M, never both.
+pub fn installed_quant(dirs: &[std::path::PathBuf]) -> Option<String> {
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        let names: Vec<String> = rd.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.to_lowercase().ends_with(".gguf")).collect();
+        let has = |sense: bool| names.iter().any(|n| n.to_lowercase().contains("mmproj") == sense);
+        if !has(false) || !has(true) { continue; }
+        if let Some(main) = names.iter().find(|n| !n.to_lowercase().contains("mmproj")) {
+            if let Some(q) = quant(main) {
+                if names.iter().any(|n| n.to_lowercase().contains("mmproj") && quant(n).as_deref() == Some(q.as_str())) {
+                    return Some(q);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Which files of a Hugging Face repo make up this kind of update.
 fn wanted(kind: Kind, name: &str) -> bool {
     let n = name.to_lowercase();
@@ -375,6 +411,13 @@ fn wanted(kind: Kind, name: &str) -> bool {
 /// A Hugging Face model answer (?blobs=true) as an offer. The commit is the
 /// version; LFS files carry their SHA-256 as the object id.
 pub fn parse_hf(v: &Value, kind: Kind, repo: &str, web: &str, notes: &str) -> Option<Offer> {
+    parse_hf_prefer(v, kind, repo, web, notes, None)
+}
+
+/// Like `parse_hf`, but for the model it keeps the same quantization that is
+/// already installed when there is one. A fresh download picks one complete
+/// pair (the smallest, Q4_K_M), never both Q8_0 and Q4_K_M.
+pub fn parse_hf_prefer(v: &Value, kind: Kind, repo: &str, web: &str, notes: &str, prefer: Option<&str>) -> Option<Offer> {
     let rev = v["sha"].as_str().filter(|s| !s.is_empty())?;
     let mut files: Vec<File> = v["siblings"].as_array()?.iter().filter_map(|s| {
         let name = s["rfilename"].as_str()?;
@@ -390,14 +433,29 @@ pub fn parse_hf(v: &Value, kind: Kind, repo: &str, web: &str, notes: &str) -> Op
     }).collect();
     files.sort_by(|a, b| a.name.cmp(&b.name));
     if kind == Kind::Model {
-        // A repo can publish several quantizations. Download the smallest
-        // complete pair (main weights + mmproj) instead of every variant.
+        // A repo can publish several quantizations. Pick exactly one complete
+        // pair (main weights + mmproj): the installed quantization when there
+        // is one, otherwise the smallest pair.
         let is_sense = |f: &File| f.name.to_lowercase().contains("mmproj");
-        let smallest = |sense: bool| files.iter().filter(|f| is_sense(f) == sense).min_by_key(|f| if f.size == 0 { u64::MAX } else { f.size }).cloned();
-        let (main, senses) = (smallest(false), smallest(true));
-        files = match (main, senses) {
-            (Some(a), Some(b)) => vec![a, b],
-            _ => return None,
+        let mains: Vec<&File> = files.iter().filter(|f| !is_sense(f)).collect();
+        let senses: Vec<&File> = files.iter().filter(|f| is_sense(f)).collect();
+        let mut pairs: Vec<(String, &File, &File)> = Vec::new();
+        for a in &mains {
+            let Some(q) = quant(&a.name) else { continue };
+            if let Some(b) = senses.iter().find(|b| quant(&b.name).as_deref() == Some(q.as_str())) {
+                pairs.push((q, *a, *b));
+            }
+        }
+        let pick = prefer.and_then(|want| pairs.iter().find(|(q, _, _)| q.eq_ignore_ascii_case(want)).cloned())
+            .or_else(|| pairs.iter().min_by_key(|(_, a, b)| a.size.saturating_add(b.size)).cloned())
+            .map(|(_, a, b)| (a.clone(), b.clone()))
+            .or_else(|| {
+                let small = |list: &[&File]| list.iter().min_by_key(|f| if f.size == 0 { u64::MAX } else { f.size }).map(|f| (*f).clone());
+                small(&mains).zip(small(&senses))
+            });
+        files = match pick {
+            Some((a, b)) => vec![a, b],
+            None => return None,
         };
     }
     if files.is_empty() {
@@ -636,7 +694,8 @@ impl Checker {
             match self.get(&format!("{}/models/{repo}?blobs=true", self.hf_api)) {
                 Ok(v) => {
                     let notes = self.get(&format!("{}/models/{repo}/commits/main", self.hf_api)).map(|c| parse_commits(&c)).unwrap_or_default();
-                    if let Some(o) = parse_hf(&v, kind, repo, &self.hf_web, &notes) {
+                    let prefer = if kind == Kind::Model { installed_quant(dirs) } else { None };
+                    if let Some(o) = parse_hf_prefer(&v, kind, repo, &self.hf_web, &notes, prefer.as_deref()) {
                         if dirs.iter().all(|d| differs(&o, d)) {
                             offers.push(o);
                         }
@@ -846,6 +905,31 @@ mod tests {
         assert_eq!(std::fs::read_to_string(config.join("settings.json")).unwrap(), "{\"careful\":true}");
         assert_eq!(std::fs::read_to_string(config.join("memory.json")).unwrap(), "[\"likes tea\"]");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn model_picks_one_quantization_and_keeps_the_installed_one() {
+        let both = json!({"sha": "abcdef1234567890", "siblings": [
+            {"rfilename": "Swooplet-Omni-2B.Q4_K_M.gguf", "lfs": {"oid": "11", "size": 1000}},
+            {"rfilename": "Swooplet-Omni-2B.Q8_0.gguf", "lfs": {"oid": "12", "size": 2000}},
+            {"rfilename": "Swooplet-Omni-2B.mmproj-Q4_K_M.gguf", "lfs": {"oid": "22", "size": 100}},
+            {"rfilename": "Swooplet-Omni-2B.mmproj-Q8_0.gguf", "lfs": {"oid": "23", "size": 200}}
+        ]});
+        // Fresh download: one complete pair, the smallest (Q4_K_M), not both.
+        let fresh = parse_hf(&both, Kind::Model, MODEL_REPO, "https://huggingface.co", "").unwrap();
+        assert_eq!(fresh.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Swooplet-Omni-2B.Q4_K_M.gguf", "Swooplet-Omni-2B.mmproj-Q4_K_M.gguf"]);
+        assert_eq!(fresh.size, 1100);
+        // Installed Q8_0 stays Q8_0; it never switches to Q4_K_M or adds both.
+        let keep = parse_hf_prefer(&both, Kind::Model, MODEL_REPO, "https://huggingface.co", "", Some("Q8_0")).unwrap();
+        assert_eq!(keep.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Swooplet-Omni-2B.Q8_0.gguf", "Swooplet-Omni-2B.mmproj-Q8_0.gguf"]);
+        // A folder with a complete Q8_0 pair is detected as Q8_0.
+        let dir = std::env::temp_dir().join(format!("swooplet-quant-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Swooplet-Omni-2B.Q8_0.gguf"), b"m").unwrap();
+        std::fs::write(dir.join("Swooplet-Omni-2B.mmproj-Q8_0.gguf"), b"s").unwrap();
+        assert_eq!(installed_quant(std::slice::from_ref(&dir)).as_deref(), Some("Q8_0"));
+        assert_eq!(quant("Swooplet-Omni-2B.mmproj-Q4_K_M.gguf").as_deref(), Some("Q4_K_M"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -2,7 +2,7 @@
 name: Mac
 on: { workflow_dispatch: }
 concurrency: { group: mac, cancel-in-progress: true }
-permissions: { contents: read }
+permissions: { contents: write }
 env:
   ENGINE_VERSION: b13368
   PAGE: https://huggingface.co/kareemgameel/Swooplet-Omni-2B/resolve/main
@@ -49,6 +49,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: screen, path: screen.png, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: mac-dmg, path: Swooplet-Mac.dmg, if-no-files-found: ignore }
       - name: Release
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |

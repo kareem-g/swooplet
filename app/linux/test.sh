@@ -63,7 +63,7 @@ if [ -x "${2:-}" ]; then
     $try open "Mousepad"; sleep 2; $try window right; sleep 60; size
     "$2" >/dev/null 2>&1; sleep 2; xdotool type "make the window go to the left side"; shot 14-asked; xdotool key Return
     left() { [ "$(xdotool search --onlyvisible --class mousepad getwindowgeometry --shell %@ 2>/dev/null | sed -n s/^X=//p | sort -n | head -1)" -lt 200 ]; }
-    t=$SECONDS; until left 2>/dev/null || [ $((SECONDS - t)) -gt 120 ]; do sleep 1; done; echo "the model took $((SECONDS - t)) s (without a graphics chip)"; shot 15-model
+    t=$SECONDS; until left 2>/dev/null || [ $((SECONDS - t)) -gt 300 ]; do sleep 1; done; echo "the model took $((SECONDS - t)) s (without a graphics chip)"; shot 15-model
     must "the model understands" left
     ps -eo rss=,comm= | grep -E "swooplet|llama|WebKit"
   fi

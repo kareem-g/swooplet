@@ -29,6 +29,13 @@ pub enum Got {
     Displays,
     /// a tap on the picture, as fractions of the chosen display
     Tap(f64, f64),
+    /// move the pointer without clicking
+    Move(f64, f64),
+    /// double click / right click on the picture
+    Double(f64, f64),
+    Right(f64, f64),
+    /// drag between two fractions of the picture
+    Drag(f64, f64, f64, f64),
     /// words typed on the phone, to type on the computer
     Type(String),
     /// a key on the phone keyboard: "enter", "ctrl+l", ...
@@ -364,10 +371,21 @@ fn meet(phones: &Arc<Phones>, key: &Key, line: TcpStream, mut from: Seal, mut to
             "look" => drop(ask.try_send(())),
             "display" => got(id, Got::Display(v["id"].as_str().unwrap_or_default().into())),
             "displays" => got(id, Got::Displays),
-            "tap" => {
+            "tap" | "move" | "double" | "right" => {
                 let (x, y) = (v["x"].as_f64().unwrap_or(-1.0), v["y"].as_f64().unwrap_or(-1.0));
                 if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
-                    got(id, Got::Tap(x, y));
+                    match v["do"].as_str().unwrap_or_default() {
+                        "move" => got(id, Got::Move(x, y)),
+                        "double" => got(id, Got::Double(x, y)),
+                        "right" => got(id, Got::Right(x, y)),
+                        _ => got(id, Got::Tap(x, y)),
+                    }
+                }
+            }
+            "drag" => {
+                let (x1, y1, x2, y2) = (v["x1"].as_f64().unwrap_or(-1.0), v["y1"].as_f64().unwrap_or(-1.0), v["x2"].as_f64().unwrap_or(-1.0), v["y2"].as_f64().unwrap_or(-1.0));
+                if [x1, y1, x2, y2].iter().all(|p| (0.0..=1.0).contains(p)) {
+                    got(id, Got::Drag(x1, y1, x2, y2));
                 }
             }
             "type" => {

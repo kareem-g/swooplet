@@ -208,7 +208,9 @@ const STOP: [&str; 28] = [
 
 fn words(s: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for w in s.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
+    // Arabic forms (ة/ه, ى/ي, diacritics, digits) meet in the middle, so a
+    // rule learned from one phrasing is recalled by another.
+    for w in crate::words::normalize_arabic(&s.to_lowercase()).split(|c: char| !c.is_alphanumeric()) {
         if w.chars().count() >= 2 && !STOP.contains(&w) && !out.iter().any(|x| x == w) {
             out.push(w.to_string());
         }
@@ -635,8 +637,13 @@ impl Memory {
                 continue;
             }
             let age_days = at.saturating_sub(e.last_used.max(e.created)) as f64 / 86_400.0;
+            // Failure lessons are useful when the query touches them, but must
+            // not crowd out the person's actual rules/preferences forever:
+            // they rank below an equally relevant normal memory.
+            let failure_penalty = if e.text.contains("it failed:") { 0.9 } else { 0.0 };
             let score = overlap
                 + e.kind.weight()
+                - failure_penalty
                 + 2.0 / (1.0 + age_days / 30.0)
                 + (e.uses as f64).ln_1p() * 0.5;
             ranked.push((score, i));
@@ -654,8 +661,15 @@ impl Memory {
         }
         let mut block = head.to_string();
         let mut used: Vec<usize> = Vec::new();
+        let mut failures_used = 0usize;
         for (_, i) in ranked {
             let e = &self.entries[i];
+            if e.text.contains("it failed:") {
+                if failures_used >= 2 {
+                    continue; // standing rules/preferences and fresh procedures win
+                }
+                failures_used += 1;
+            }
             let line = format!("\n- [{}] {}", e.kind.as_str(), e.text);
             if block.chars().count() + line.chars().count() <= max_chars {
                 block.push_str(&line);
@@ -755,7 +769,11 @@ impl Memory {
             return Ok(None);
         }
         let low = format!("{} {}", said.to_lowercase(), why.to_lowercase());
-        let hint = if low.contains("whatsapp") || low.contains("chat") {
+        let hint = if low.contains("captcha") {
+            "stop and tell the person a captcha is in the way with a Continue option; never solve or bypass it; after they clear it, resume the same task at its checkpoint"
+        } else if low.contains("waiting for the person") || low.contains("blocked") || low.contains("in the way") || low.contains("options:") {
+            "stop with the exact blocker, keep the plan checkpoint, wait for the person's choice, and resume the remaining steps only"
+        } else if low.contains("whatsapp") || low.contains("chat") {
             "switch to the existing WhatsApp window or tab first, verify the chat name, and only then type; do not open a new browser window"
         } else if low.contains("http") || low.contains("website") || low.contains("site")
             || low.contains(".com") || low.contains(".org") || low.contains(".net") {
@@ -768,8 +786,12 @@ impl Memory {
         } else {
             "check what is already open and verify each step, instead of repeating the same attempt"
         };
-        let mut text = format!("When asked \"{}\", it failed: {}. Next time: {hint}.",
-                               cut(&said, 160), cut(&why, 160));
+        // Keep the lesson keyed by topic+hint rather than the exact wording,
+        // so the same recurring failure merges (counts as a use) instead of
+        // filling memory with near-duplicates.
+        let mut text = format!("Lesson ({}): when asked \"{}\", it failed: {}. Next time: {hint}.",
+                               topic_tags(&low).first().copied().unwrap_or("general"),
+                               cut(&said, 120), cut(&why, 140));
         if !did.is_empty() {
             text.push_str(&format!(" (It had done: {})", cut(&did.join(", "), 120)));
         }
@@ -798,6 +820,73 @@ impl Memory {
             Err(e) if e.contains("secret") => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// Continuous screen learning: notice what app and window the person
+    /// is using and keep a short, privacy-filtered note in memory. Runs
+    /// all day while the app is open; the caller decides when the setting
+    /// or pause is off. Sensitive windows (passwords, banking, sign-in,
+    /// private tabs, captchas) are skipped completely; nothing else is
+    /// captured beyond the app name and cleaned window title.
+    pub fn learn_from_screen(&mut self, app: &str, title: &str) -> Result<Option<u64>, String> {
+        if self.paused {
+            return Ok(None);
+        }
+        let clean = |s: &str| tidy(&s.replace('\u{2014}', "-").replace('\u{2013}', "-"));
+        let app = clean(app);
+        let mut title = clean(title);
+        if app.is_empty() && title.is_empty() {
+            return Ok(None);
+        }
+        if app.to_lowercase().contains("swooplet") || title.to_lowercase().contains("swooplet") {
+            return Ok(None);
+        }
+        // Strip the browser suffix so the same page is one memory.
+        for suffix in [" - Google Chrome", " - Chromium", " - Brave", " - Mozilla Firefox", " - Microsoft Edge", " - Opera", " — Mozilla Firefox", " — Google Chrome"] {
+            if let Some(rest) = title.strip_suffix(suffix) {
+                title = rest.trim().to_string();
+                break;
+            }
+        }
+        let low = format!("{} {}", app, title).to_lowercase();
+        if title.is_empty()
+            || title.eq_ignore_ascii_case("about:blank")
+            || title.eq_ignore_ascii_case("new tab")
+            || looks_secret(&low)
+            || [
+                "password", "passcode", "sign in", "signin", "log in", "login", "bank",
+                "checkout", "credit card", "card number", "captcha", "2fa", "two-factor",
+                "verification code", "private browsing", "incognito", "inprivate",
+                "authenticator", "recovery key", "crypto wallet", "seed phrase",
+                "كلمة السر", "كلمه المرور", "تسجيل الدخول", "رمز التحقق", "بطاقة",
+            ]
+            .iter()
+            .any(|w| low.contains(w))
+        {
+            return Ok(None);
+        }
+        // Keep a stable short label for the app and page. Repeated
+        // observations merge through Memory::remember (uses count rises)
+        // rather than filling the store with duplicates.
+        let text = if app.is_empty() {
+            format!("On screen: {title}")
+        } else if title.is_empty() {
+            format!("On screen: {app}")
+        } else {
+            format!("On screen: {app} - {title}")
+        };
+        let mut tags: Vec<String> = vec!["screen".into()];
+        if let Some(a) = topic_tags(&app.to_lowercase()).first() {
+            tags.push((*a).to_string());
+        }
+        if let Some(t) = topic_tags(&title.to_lowercase()).first() {
+            if !tags.iter().any(|x| x == t) { tags.push((*t).to_string()); }
+        }
+        // Screen memories are episodes: useful for recall ("what was I
+        // looking at?") but never standing instructions.
+        let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+        let id = self.remember(Kind::Episode, &text, &tag_refs)?;
+        Ok(Some(id))
     }
 
     /// Atomic save: rotate the current good file into the backups,
@@ -859,8 +948,10 @@ impl Memory {
 /// Tags for the topics a request touches, so recall finds the lesson
 /// even when the next request is phrased differently.
 fn topic_tags(low: &str) -> Vec<&'static str> {
-    const TOPICS: [&str; 12] = ["whatsapp", "chromium", "chrome", "browser",
-        "youtube", "telegram", "tab", "window", "website", "site", "chat", "fullscreen"];
+    const TOPICS: [&str; 26] = ["whatsapp", "chromium", "chrome", "browser",
+        "youtube", "telegram", "tab", "window", "website", "site", "chat", "fullscreen",
+        "dialog", "prompt", "blocked", "blocker", "captcha", "age gate", "cookie",
+        "continue", "resume", "plan", "step", "memory", "context", "long"];
     TOPICS.iter().copied().filter(|t| low.contains(t)).collect()
 }
 
@@ -992,6 +1083,24 @@ mod tests {
         assert!(m.forget(id).unwrap());
         let next = m.remember(Kind::Rule, "Ask before deleting files", &[]).unwrap();
         assert!(next > id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failure_lessons_do_not_crowd_out_rules_and_arabic_recalls() {
+        let dir = folder("failcap");
+        let mut m = Memory::open(&dir).unwrap();
+        for i in 0..6 {
+            m.remember(Kind::Correction, &format!("Lesson (browser {i}): when asked \"open tab\", it failed: can't find. Next time: check the tab"), &["browser"]).unwrap();
+        }
+        m.remember(Kind::Rule, "Use the blue Chromium window for WhatsApp", &["whatsapp"]).unwrap();
+        let block = m.recall("open browser tab", DEFAULT_RECALL_CHARS);
+        assert!(block.contains("blue Chromium"), "standing rule must survive:\n{block}");
+        assert!(block.matches("it failed:").count() <= 2, "failure lessons capped:\n{block}");
+        // Arabic normalization: ة/ه and diacritics meet
+        m.remember(Kind::Correction, "استخدم كروم في الشاشة الرئيسية", &["كروم"]).unwrap();
+        let ar = m.recall("افتح كروم على الشاشه الرئيسيه", DEFAULT_RECALL_CHARS);
+        assert!(ar.contains("كروم"), "{ar}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1344,4 +1453,41 @@ mod tests {
         assert_eq!(m.learn_from_success("thanks, that was nice", &["Said you are welcome".into()]).unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn screen_learning_is_private_merges_and_respects_pause() {
+        let dir = folder("screen_learning");
+        let mut m = Memory::open(&dir).unwrap();
+        // A normal page is remembered once; seeing it again merges (uses rises).
+        let a = m.learn_from_screen("Google Chrome", "Docs - Google Chrome").unwrap().expect("stored");
+        let b = m.learn_from_screen("Google Chrome", "Docs - Google Chrome").unwrap().expect("merged");
+        assert_eq!(a, b);
+        let e = m.list().iter().find(|e| e.id == a).unwrap();
+        assert!(e.text.contains("On screen: Google Chrome - Docs"), "{}", e.text);
+        assert!(e.tags.contains(&"screen".to_string()));
+        assert_eq!(e.kind, Kind::Episode);
+        assert_eq!(e.uses, 1, "second sighting is a use, not a duplicate");
+        // Sensitive windows, secrets and Swooplet's own window are skipped.
+        for (app, title) in [
+            ("Google Chrome", "Sign in - Google Accounts"),
+            ("Firefox", "Passwords - Mozilla Firefox"),
+            ("Google Chrome", "InPrivate browsing"),
+            ("Bank", "Account balance"),
+            ("Notepad", "password is hunter2"),
+            ("Swooplet", "Swooplet settings"),
+            ("Google Chrome", "about:blank"),
+            ("", ""),
+        ] {
+            assert_eq!(m.learn_from_screen(app, title).unwrap(), None, "must skip {app}/{title}");
+        }
+        let before = m.len();
+        // Paused stops learning entirely.
+        m.set_paused(true).unwrap();
+        assert_eq!(m.learn_from_screen("Visual Studio Code", "notes.txt - Visual Studio Code").unwrap(), None);
+        m.set_paused(false).unwrap();
+        assert_eq!(m.learn_from_screen("Visual Studio Code", "notes.txt - Visual Studio Code").unwrap().is_some(), true);
+        assert_eq!(m.len(), before + 1);
+        // A secret never reaches the store.
+        assert!(!m.list().iter().any(|e| e.text.to_lowercase().contains("hunter2")));
+    }
+
 }

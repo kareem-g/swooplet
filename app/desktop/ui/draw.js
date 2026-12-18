@@ -26,6 +26,11 @@ function draw(marks) {
     else if (m.shape === "cross") { line(`M${x} ${y}L${x + w} ${y + h}`); line(`M${x + w} ${y}L${x} ${y + h}`, 0.2); }
     else if (m.shape === "check") line(`M${cx - 24} ${cy + 2}L${cx - 7} ${cy + 20}L${cx + 27} ${cy - 22}`);
     else if (m.shape === "star") line(Array.from({ length: 11 }, (_, i) => { const a = (i * Math.PI) / 5 - Math.PI / 2, r = i % 2 ? 14 : 34; return `${i ? "L" : "M"}${(cx + r * Math.cos(a)).toFixed(1)} ${(cy + r * Math.sin(a)).toFixed(1)}`; }).join("") + "Z");
+    else if (m.shape === "triangle") { const r = small ? 34 : Math.max(26, Math.min(w, h) * 0.52); line(`M${cx} ${cy - r}L${cx + r * 0.92} ${cy + r * 0.72}L${cx - r * 0.92} ${cy + r * 0.72}Z`); }
+    else if (m.shape === "diamond") { const r = small ? 34 : Math.max(26, Math.min(w, h) * 0.55); line(`M${cx} ${cy - r}L${cx + r} ${cy}L${cx} ${cy + r}L${cx - r} ${cy}Z`); }
+    else if (m.shape === "heart") { const r = small ? 30 : Math.max(24, Math.min(w, h) * 0.48); line(`M${cx} ${cy + r * 0.85}C${cx - r * 1.55} ${cy - r * 0.35} ${cx - r * 0.55} ${cy - r * 1.35} ${cx} ${cy - r * 0.42}C${cx + r * 0.55} ${cy - r * 1.35} ${cx + r * 1.55} ${cy - r * 0.35} ${cx} ${cy + r * 0.85}Z`); }
+    else if (m.shape === "smile") { const r = small ? 32 : Math.max(24, Math.min(w, h) * 0.50); line(`M${cx - r} ${cy}A${r} ${r} 0 1 0 ${cx + r} ${cy}A${r} ${r} 0 1 0 ${cx - r} ${cy}Z`); line(`M${cx - r * 0.34} ${cy - r * 0.2}L${cx - r * 0.34} ${cy - r * 0.08}M${cx + r * 0.34} ${cy - r * 0.2}L${cx + r * 0.34} ${cy - r * 0.08}`, 0.25); line(`M${cx - r * 0.52} ${cy + r * 0.22}Q${cx} ${cy + r * 0.72} ${cx + r * 0.52} ${cy + r * 0.22}`, 0.35); }
+    else if (m.shape === "plus") { const r = small ? 32 : Math.max(22, Math.min(w, h) * 0.46); line(`M${cx} ${cy - r}L${cx} ${cy + r}`); line(`M${cx - r} ${cy}L${cx + r} ${cy}`, 0.2); }
     if (!m.label) continue;
     const t = Object.assign(document.createElement("div"), { className: (m.shape === "text" ? "words" : "tag") + (fresh ? " new" : ""), textContent: m.label }); t.style.setProperty("--c", COLORS[m.color] || COLORS.blue); document.body.append(t);
     const [ax, ay] = m.shape === "text" ? [cx, small ? cy : cy + dy * (m.h / 2 + 30)] : [end[0], end[1] + dy * 18];
@@ -53,5 +58,6 @@ if (T) {
 else {
   const w = innerWidth, h = innerHeight;
   draw([{ shape: "arrow", x: 120, y: 80, w: 90, h: 30, label: "", color: "red" }, { shape: "circle", x: 420, y: 80, w: 120, h: 32, label: "", color: "blue" }, { shape: "box", x: 700, y: 80, w: 160, h: 40, label: "", color: "green" }, { shape: "point", x: 160, y: 330, w: 110, h: 32, label: "Save", color: "blue" }, { shape: "text", x: w / 2, y: h * 0.5, w: 0, h: 0, label: "Click here first", color: "orange" },
-    { shape: "star", x: 700, y: 330, w: 0, h: 0, label: "", color: "yellow" }, { shape: "check", x: 800, y: 330, w: 0, h: 0, label: "", color: "green" }, { shape: "cross", x: 880, y: 310, w: 40, h: 40, label: "", color: "red" }, { shape: "underline", x: 420, y: 560, w: 200, h: 24, label: "", color: "pink" }, { shape: "arrow", x: w - 120, y: h - 90, w: 0, h: 0, label: "", color: "purple" }]); penOn(true);
+    { shape: "star", x: 700, y: 330, w: 0, h: 0, label: "", color: "yellow" }, { shape: "check", x: 800, y: 330, w: 0, h: 0, label: "", color: "green" }, { shape: "cross", x: 880, y: 310, w: 40, h: 40, label: "", color: "red" }, { shape: "underline", x: 420, y: 560, w: 200, h: 24, label: "", color: "pink" }, { shape: "arrow", x: w - 120, y: h - 90, w: 0, h: 0, label: "", color: "purple" },
+    { shape: "heart", x: 220, y: 330, w: 0, h: 0, label: "", color: "pink" }, { shape: "triangle", x: 300, y: 330, w: 0, h: 0, label: "", color: "orange" }, { shape: "diamond", x: 380, y: 330, w: 0, h: 0, label: "", color: "purple" }, { shape: "smile", x: 460, y: 330, w: 0, h: 0, label: "", color: "yellow" }, { shape: "plus", x: 540, y: 330, w: 0, h: 0, label: "", color: "green" }]); penOn(true);
 }

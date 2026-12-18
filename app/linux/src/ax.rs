@@ -67,6 +67,7 @@ mod role {
     pub const TABLE_ROW: u32 = 90;
     pub const TREE_ITEM: u32 = 91;
     pub const STATIC: u32 = 116;
+    pub const VIDEO: u32 = 107;
     pub const MENU_BUTTON: u32 = 129;
     pub const SWITCH: u32 = 130;
 }
@@ -349,10 +350,11 @@ impl Ax {
                 role::SPIN_BUTTON | role::TERMINAL => "field",
                 role::ENTRY | role::TEXT if editable => "field",
                 role::LABEL | role::HEADING | role::STATIC | role::TEXT | role::ENTRY => "text",
+                role::VIDEO => "video",
                 _ if editable && now & state::MULTI_LINE != 0 => "field",
                 _ => "",
             };
-            let whole = matches!(role, "link" | "text" | "checkbox" | "slider" | "dropdown" | "field" | "password field") || (matches!(role, "button" | "menu item" | "icon") && !name.trim().is_empty());
+            let whole = matches!(role, "link" | "text" | "checkbox" | "slider" | "dropdown" | "field" | "password field" | "video") || (matches!(role, "button" | "menu item" | "icon") && !name.trim().is_empty());
             let kids = if whole { vec![] } else { self.kids(&n).await };
             let mut inside: Vec<Found> = join_all(kids.into_iter().map(|k| self.walk(k, w, deep + 1))).await.into_iter().flatten().collect();
             if role.is_empty() || now & state::SENSITIVE == 0 {
@@ -365,6 +367,9 @@ impl Ax {
             let mut value = String::new();
             if name.trim().is_empty() {
                 name = self.get(&n, ACCESSIBLE, "Description").await.unwrap_or_default();
+            }
+            if role == "video" && name.trim().is_empty() {
+                name = "video player".into();
             }
             match role {
                 // a row or a button without a name is called like the words in it

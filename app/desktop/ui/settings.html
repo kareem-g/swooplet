@@ -10,16 +10,16 @@
 <main>
   <header data-tauri-drag-region><h1>Settings</h1><p id="status" role="status"></p><button id="close" aria-label="Close settings" hidden>&times;</button></header>
 
-  <section id="permissions" hidden>
-    <h2>Permissions</h2>
+  <details class="section" id="permissions" hidden>
+    <summary><span class="sec-title">Permissions</span><span class="sec-meta" id="permissions_meta"></span></summary>
     <div class="group">
       <div class="row"><span>Accessibility<small>To press buttons and type for you</small></span><button class="ask" data-permission="accessibility">Allow</button></div>
       <div class="row"><span>Screen Recording<small>To find things by looking. Pictures stay on this computer unless you choose a provider</small></span><button class="ask" data-permission="screen">Allow</button></div>
     </div>
-  </section>
+  </details>
 
-  <section>
-    <h2>Model</h2>
+  <details class="section" id="sec-model" open>
+    <summary><span class="sec-title">Model</span><span class="sec-meta" id="model_meta"></span></summary>
     <div class="switch" role="radiogroup" aria-label="Which model">
       <label><input type="radio" name="provider" value="own"><span>Swooplet on this computer</span></label>
       <label><input type="radio" name="provider" value="other"><span>Another provider</span></label>
@@ -28,6 +28,7 @@
       <div class="row"><span>Model file<small data-file="model"></small></span><button data-pick="model">Choose</button></div>
       <div class="row"><span>Eyes and ears<small data-file="senses"></small></span><button data-pick="senses">Choose</button></div>
       <div class="row"><span>Engine<small data-file="engine"></small></span><button data-pick="engine">Choose</button></div>
+      <div class="row"><span>Download from Hugging Face<small id="model_download_status">Checks for Swooplet-Omni-2B</small></span><button id="model_download">Download</button></div>
       <p class="hint" id="stays"></p>
     </div>
     <div class="group" id="other">
@@ -38,59 +39,82 @@
       <p class="hint" id="leaves"></p>
     </div>
     <div class="test"><button id="test">Test the model</button><span id="result" role="status"></span></div>
-  </section>
+  </details>
 
-  <section>
-    <h2>iPhone</h2>
+  <details class="section" id="sec-classification" open>
+    <summary><span class="sec-title">Classification</span><span class="sec-meta" id="classifier_meta">Built-in · local</span></summary>
+    <div class="group">
+      <div class="row"><label for="classifier">Decision model<small>Built-in ours is always on. An open-source model can add caution</small></label><select id="classifier">
+        <option value="">Built-in (ours, local)</option>
+        <option value="laya">Laya (local /v1/systemone)</option>
+        <option value="nanojev">NanoJev (local /api/evaluate)</option>
+        <option value="openai">Open model (OpenAI-compatible)</option>
+      </select></div>
+      <div class="row"><label for="classifier_url">Address<small>Runs on this computer</small></label><input id="classifier_url" spellcheck="false" autocomplete="off" inputmode="url" placeholder="http://127.0.0.1:8000"></div>
+      <div class="row"><label for="classifier_model">Model<small>Optional for Laya; needed for OpenAI-compatible</small></label><input id="classifier_model" spellcheck="false" autocomplete="off" placeholder="optional"></div>
+      <div class="subhead">Local open-source models — downloaded here, no cloud</div>
+      <div class="row"><span>Laya<small id="local_laya_status">Not downloaded · 843 MB · runs locally on CPU</small></span><span class="pair"><button id="local_laya_get">Download</button><button id="local_laya_use">Use</button></span></div>
+      <div class="row"><span>NanoJev<small id="local_nanojev_status">Not downloaded · 2.4 GB · 0.6B local model</small></span><span class="pair"><button id="local_nanojev_get">Download</button><button id="local_nanojev_use">Use</button></span></div>
+      <p class="hint" id="classifier_note">Laya, NanoJev and self-hosted open models run on this computer. Downloading stores the model in Swooplet's local folder; nothing is sent to a cloud service. If the local server is off, the built-in classifier keeps working.</p>
+    </div>
+  </details>
+
+  <details class="section" id="sec-iphone">
+    <summary><span class="sec-title">iPhone</span><span class="sec-meta" id="iphone_meta"></span></summary>
     <div class="group">
       <label class="row"><span>Use from your iPhone<small>The Swooplet app on your phone can give commands and see this screen. Everything is encrypted and goes straight from one to the other</small></span><input type="checkbox" id="phone" role="switch"></label>
       <div class="row" id="display_row" hidden><label for="display">Screen to show<small>Only this display is streamed to the phone</small></label><select id="display"></select></div>
       <div class="row" id="phone_more"><span>Connect a phone<small id="phone_hint">Whoever scans the code can control this computer</small></span><span class="pair"><button id="phone_new" hidden>New code</button><button id="phone_show">Show code</button></span></div>
       <div id="phone_code" role="img" aria-label="Code to scan with the iPhone app" hidden></div>
     </div>
-  </section>
+  </details>
 
-  <section id="memory">
-    <h2>Memory</h2>
+  <details class="section" id="memory">
+    <summary><span class="sec-title">Memory</span><span class="sec-meta" id="mem_summary">Collapsed</span></summary>
     <div class="group">
       <label class="row"><span>Pause memory<small>While paused, Swooplet neither uses what it remembers nor stores anything new. Your list stays here</small></span><input type="checkbox" id="mem_pause" role="switch"></label>
-      <label class="row"><span>Learn from my screen<small>Not available yet: Swooplet does not learn from what is on your screen. If it ever does, it will stay off until you switch it on here</small></span><input type="checkbox" id="mem_screen" role="switch" disabled></label>
-      <div class="row"><span>What Swooplet remembers<small id="mem_count"></small></span><input id="mem_search" type="search" placeholder="Search memories" aria-label="Search memories" autocomplete="off"></div>
-      <div id="mem_list"></div>
+      <label class="row"><span>Learn from my screen<small>Watches the front app and window all day in the background, until paused or switched off. Skips passwords, sign-in, banking and private windows; nothing leaves this computer</small></span><input type="checkbox" id="mem_screen" role="switch"></label>
+      <div class="mem-tools">
+        <div class="mem-count-row"><span>What Swooplet remembers</span><small id="mem_count"></small></div>
+        <input id="mem_search" type="search" placeholder="Search memories" aria-label="Search memories" autocomplete="off">
+      </div>
+      <div class="mem-list-wrap" id="mem_list_wrap"><div id="mem_list"></div></div>
       <p class="hint" id="mem_empty" hidden></p>
-      <div class="row" id="mem_add_row">
+      <div class="row mem-add-row" id="mem_add_row">
         <span class="mem-add"><input id="mem_new" placeholder="Teach Swooplet something" aria-label="New memory" autocomplete="off">
         <select id="mem_new_kind" aria-label="Kind of memory"></select></span>
         <button id="mem_add">Remember</button>
       </div>
-      <div class="row"><span>Your memories, your file<small id="mem_path"></small></span><span class="pair"><button id="mem_clear">Forget everything</button><button id="mem_export">Export</button></span></div>
+      <div class="row mem-file-row"><span>Your memories, your file<small id="mem_path"></small></span><span class="pair"><button id="mem_clear">Forget everything</button><button id="mem_export">Export</button></span></div>
       <p class="hint" id="mem_note" hidden></p>
     </div>
-  </section>
+  </details>
 
-  <section>
-    <h2>Language</h2>
+  <details class="section" id="sec-language">
+    <summary><span class="sec-title">Language</span><span class="sec-meta" id="language_meta">Auto</span></summary>
     <div class="group">
       <div class="row"><span>Language<small>The words on screen, right to left in Arabic. Arabic commands work typed or from the iPhone</small></span><select id="lang"><option value="auto">Auto</option><option value="en">English</option><option value="ar">العربية</option></select></div>
     </div>
-  </section>
+  </details>
 
-  <section>
-    <h2>Behaviour</h2>
+  <details class="section" id="sec-behaviour">
+    <summary><span class="sec-title">Behaviour</span><span class="sec-meta" id="behaviour_meta"></span></summary>
     <div class="group">
       <label class="row"><span>Ask before risky things<small>Deleting, sending, buying, publishing. Answer by voice or with the buttons</small></span><input type="checkbox" id="careful" role="switch"></label>
-      <label class="row"><span>Show the glass cursor<small>Where Swooplet is acting, in its own glass orb — never your pointer</small></span><input type="checkbox" id="agent_cursor" role="switch"></label>
+      <label class="row"><span>Show the glass cursor<small>Where Swooplet is acting, in its own logo cursor — never your pointer</small></span><input type="checkbox" id="agent_cursor" role="switch"></label>
       <label class="row"><span>Work in the background<small>You keep your mouse, keyboard and window. Swooplet works beside you</small></span><input type="checkbox" id="background" role="switch"></label>
       <label class="row"><span>Web search<small>Answers questions from the web. Only the words of your question are sent</small></span><input type="checkbox" id="web" role="switch"></label>
       <div class="row" id="web_more"><label for="web_secret">Brave Search key<small id="web_key"></small></label><span class="pair"><input id="web_secret" type="password" autocomplete="off" placeholder="Optional"><button id="save_web_key">Save</button></span></div>
       <label class="row"><span>Practice<small>Only shows what it would do and presses nothing</small></span><input type="checkbox" id="practice" role="switch"></label>
       <label class="row"><span>Listen as soon as it opens</span><input type="checkbox" id="listen" role="switch"></label>
       <label class="row"><span>Sounds</span><input type="checkbox" id="sounds" role="switch"></label>
+      <label class="row"><span>Speak replies<small>Kokoro TTS · af_heart voice · runs locally; the result is read back naturally</small></span><input type="checkbox" id="speak" role="switch"></label>
       <div class="row"><span>Shortcut<small>Tap to open, hold to talk</small></span><button id="key"></button></div>
     </div>
-  </section>
-  <section>
-    <h2>Updates</h2>
+  </details>
+
+  <details class="section" id="sec-updates">
+    <summary><span class="sec-title">Updates</span><span class="sec-meta" id="updates_meta">Up to date</span></summary>
     <div class="group">
       <label class="row"><span>Automatic updates<small>Checks by itself and tells you. Nothing installs until you tap or say Update. Your settings and memory are always kept</small></span><input type="checkbox" id="update_auto" role="switch"></label>
       <div class="row"><label for="update_interval">Check</label><select id="update_interval">
@@ -102,7 +126,7 @@
       <div id="update_offers"></div>
       <div id="update_backups"></div>
     </div>
-  </section>
+  </details>
 </main>
 <script src="i18n.js"></script>
 <script src="glass.js"></script>

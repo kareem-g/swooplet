@@ -79,6 +79,8 @@ pub trait Host {
     /// Waits until the screen stops changing, for a moment at most.
     /// `go`: false as soon as the person stopped everything.
     fn settle(&self, go: &dyn Fn() -> bool);
+    /// The language of the current command, for the cursor's one action chip.
+    fn set_lang(&self, _lang: &str) {}
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -124,6 +126,10 @@ pub trait Tell {
     fn sources(&self, _: &[Page]) {}
     /// Something was just remembered, so the person can undo it.
     fn remembered(&self, _id: u64, _text: &str) {}
+    /// A blocker stopped the task and waits for the person. The panel
+    /// stays up showing why, with the options as buttons; a tap/option
+    /// name/"continue" resumes the exact same task from its checkpoint.
+    fn blocked(&self, _why: &str, _options: &[String]) {}
     fn done(&self, did: &[String], seconds: f64);
 }
 #[derive(Clone, Debug)]
@@ -152,9 +158,21 @@ pub enum Outcome {
     Failed,
 }
 /// How often the model may pass on the rest of a request.
-const MOST: u32 = 24;
+const MOST: u32 = 48;
+/// Upper bound of an explicit multi-step plan; far beyond real requests,
+/// but bounded so a bad split or model loop can never run forever.
+const MAX_PLAN_STEPS: usize = 64;
 /// what is shown after the person said no
 const LEFT: &str = "Left it alone";
+/// The short site key used for remembering/verifying a site: ignores scheme,
+/// www/web prefix, port and path ("http://127.0.0.1:8765/" -> "127").
+fn site_root(site: &str) -> String {
+    let s = site.trim().to_lowercase();
+    let s = s.split("://").last().unwrap_or(&s);
+    let s = s.trim_start_matches("www.").trim_start_matches("web.");
+    let host = s.split('/').next().unwrap_or("");
+    host.split(':').next().unwrap_or("").split('.').next().unwrap_or("").to_string()
+}
 /// The correction this computer taught Swooplet the hard way (2026-12-17):
 /// Chrome lives on the main display and a site opens by keyboard, with no
 /// picture of the screen needed. Stored in long-term memory on correction
@@ -185,6 +203,11 @@ pub struct Brain<H: Host, T: Tell> {
     pub tell: T,
     pub mind: Option<Mind>,
     pub options: Options,
+    /// Optional open-source decision model chosen in Settings (Laya,
+    /// NanoJev, or a self-hosted OpenAI-compatible model). Only ever
+    /// escalates the safety gate; if unreachable, the built-in classifier
+    /// and rules still apply.
+    pub classifier: Option<std::sync::Arc<dyn crate::decide::Decider + Send + Sync>>,
     /// only there when the person switched web search on
     pub web: Option<Web>,
     /// long-term memory: on by default, opened at startup; shared with
@@ -236,12 +259,17 @@ pub struct Brain<H: Host, T: Tell> {
     /// dialog labels already clicked in this task, so a dialog that
     /// survives its first answer gets the next answer, never a repeat
     tried_dialog: Vec<String>,
+    /// site already opened before a blocker stopped the task: Continue
+    /// verifies that same page instead of opening a duplicate tab
+    resume_site: Option<String>,
 }
 struct Pending {
     said: String,
     why: String,
     /// (label, row name to click fresh on resume)
     options: Vec<(String, Option<String>)>,
+    /// site already open when this blocker fired
+    opened_site: Option<String>,
 }
 struct Stop(String);
 impl From<String> for Stop {
@@ -253,7 +281,7 @@ type Go = Result<bool, Stop>;
 
 impl<H: Host, T: Tell> Brain<H, T> {
     pub fn new(host: H, tell: T, mind: Option<Mind>) -> Self {
-        Brain { host, tell, mind, options: Options::default(), web: None, memory: None, last_failure: String::new(), context: Context::default(), context_tried: false, flushed: 0, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), did: vec![], last_did: vec![], learned: None, drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0, last_learned: None, pending: None, selected_all: false, blocked: None, tried_dialog: vec![] }
+        Brain { host, tell, mind, options: Options::default(), classifier: None, web: None, memory: None, last_failure: String::new(), context: Context::default(), context_tried: false, flushed: 0, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), did: vec![], last_did: vec![], learned: None, drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0, last_learned: None, pending: None, selected_all: false, blocked: None, tried_dialog: vec![], resume_site: None }
     }
     fn see_screen(&mut self) {
         if let Some(s) = self.host.screen() {
@@ -406,7 +434,20 @@ impl<H: Host, T: Tell> Brain<H, T> {
     }
     fn whole(&mut self, alone: bool, goal: &str, work: impl FnOnce(&mut Self, u64) -> Go) -> Outcome {
         self.attach_context();
-        self.context.begin_task(goal);
+        self.resume_site = None;
+        // "continue"/"resume" (or tapping one of a blocker's options) picks
+        // the saved task up again instead of replacing it - and losing its
+        // checkpoint - with the answer word itself.
+        let resume_goal;
+        let resuming_blocked = self.blocked.as_ref().is_some_and(|p| blocked_answer(p, goal));
+        let task_goal = if (self.context.can_resume() || self.has_remaining_plan()) && (continue_request(goal) || resuming_blocked) {
+            resume_goal = self.context.task().goal.clone();
+            resume_goal.as_str()
+        } else {
+            goal
+        };
+        self.host.set_lang(&command_language(task_goal, &self.options.language));
+        self.context.begin_task(task_goal);
         let job = self.stopper.begin();
         let t = Instant::now();
         self.did.clear();
@@ -477,6 +518,11 @@ impl<H: Host, T: Tell> Brain<H, T> {
             }
             self.blocked = None; // a new task replaces the stopped one
         }
+        // A saved long plan resumes at its checkpoint: steps before it are
+        // never repeated, even after a failure, a stop or a restart.
+        if deep == 0 && continue_request(said.words()) && self.has_remaining_plan() {
+            return self.resume_plan(job);
+        }
         let mut parts = steps_in(said.words());
         // A finished correction or preference is learned on its own; a
         // sentence still being said is not learned half-way, and an
@@ -496,13 +542,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 kept.push(part);
             }
         }
-        // "go to the existing X tab and open a video" is one task, not
-        // two: splitting it loses the video half in some languages.
-        let parts = if tab_target(said.words()).is_some() && said.words().to_lowercase().contains("video") {
-            vec![said.words().to_string()]
-        } else {
-            kept
-        };
+        let parts = kept;
         if parts.len() > 1 {
             if matches!(said, Said::Sound { last: false, .. }) {
                 return Ok(false); // more steps may follow
@@ -700,6 +740,12 @@ impl<H: Host, T: Tell> Brain<H, T> {
             self.did.push(text);
             return Ok(true);
         }
+        if small_talk(said.words()) {
+            if matches!(said, Said::Sound { last: false, .. }) || (deep == 0 && !self.stopper.acting(job)) {
+                return Ok(false);
+            }
+            return self.chat(said, job);
+        }
         // An already-open tab by name, when the list does not name the tabs:
         // walk the tabs with the keyboard until the window title matches.
         if let Some(target) = tab_target(said.words()) {
@@ -777,98 +823,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
             if !found {
                 return Err(Stop(format!("I could not find the {target} tab")));
             }
-            // "...and open a video" on that existing tab: click the first
-            // video, verify the title becomes a watch page, then pause.
-            // No new tab is opened here.
-            let wants_video = said.words().to_lowercase().contains("video") || said.words().contains("فيديو");
-            if wants_video {
-                // Age gate first: Enter/agree immediately, never Terms.
-                // Accessibility often cannot name the prompt buttons, so
-                // also look at the picture for the main affirmative button
-                // of any prompt in the way (generic, any site/language).
-                let _ = self.clear_blockers(said.words(), job, false);
-                let prompt = Said::Text("click the main affirmative button of the prompt or dialog in the way, such as Enter, I agree, Yes or Continue, not a terms, privacy or help link".into());
-                let _ = self.see_once(&prompt, deep, job);
-                std::thread::sleep(Duration::from_millis(600));
-                let before = self.screen.title.clone();
-                std::thread::sleep(Duration::from_millis(800));
-                self.see_screen();
-                // First video by accessibility link if the page names its
-                // videos (deterministic), else by looking at the picture.
-                self.list = make_list_for(&self.screen, "click the first video");
-                let links: Vec<Row> = self.list.rows.iter().filter(|r| r.role.contains("link") && r.name.chars().count() >= 15).cloned().collect();
-                eprintln!("[video] {} named links; first: {:?}", links.len(), links.first().map(|r| &r.name));
-                let nav = ["home", "videos", "categories", "creators", "channels", "photos", "gifs", "community", "upload", "login", "sign up", "premium", "live"];
-                let first = links.iter().find(|r| !nav.contains(&r.name.trim().to_lowercase().as_str())).cloned();
-                let mut watch = String::new();
-                for attempt in 0..3 {
-                    if attempt == 0 {
-                        match &first {
-                            Some(row) => {
-                                eprintln!("[video] clicking link row {:?}", row.name);
-                                self.act(Act::Click(How::Click, Spot::Row(row.clone())))?;
-                            }
-                            None => {
-                                let look = Said::Text("click a video thumbnail in the upper half of the video grid, not any banner or button at the bottom".into());
-                                if !self.see(&look, deep, job)? {
-                                    return Err(Stop("I could not find a video to open on that tab".into()));
-                                }
-                            }
-                        }
-                    } else {
-                        // A prompt may have appeared, or the click missed:
-                        // clear any routine blocker generically, scroll a
-                        // little, and look again.
-                        let _ = self.clear_blockers(said.words(), job, true);
-                        let _ = self.act(Act::Key("pagedown".into(), 1));
-                        std::thread::sleep(Duration::from_millis(700));
-                        let look = Said::Text("click a video thumbnail in the upper half of the video grid, not any banner or button at the bottom".into());
-                        if !self.see(&look, deep, job)? {
-                            break;
-                        }
-                    }
-                    for _ in 0..12 {
-                        std::thread::sleep(Duration::from_millis(400));
-                        self.see_screen();
-                        let t = self.screen.title.clone();
-                        let tl = t.to_lowercase();
-                        if !t.is_empty() && t != before && !tl.starts_with("new tab") && tl.contains(&target) {
-                            watch = t;
-                            break;
-                        }
-                    }
-                    if !watch.is_empty() {
-                        break;
-                    }
-                    let _ = self.clear_blockers(said.words(), job, true);
-                }
-                eprintln!("[verify] video on existing {target} tab: before {before:?} watch {watch:?} app {:?}", self.screen.app);
-                if watch.is_empty() {
-                    return Err(Stop("The video did not open: the tab title did not change".into()));
-                }
-                std::thread::sleep(Duration::from_millis(1200));
-                let _ = self.act(Act::Key("space".into(), 1)); // pause it
-                if let Some(mem) = self.memory.clone() { let mut m = mem.lock().unwrap();
-                    let learned = format!("On the existing {target} tab, opening a video means clicking the first video thumbnail, verifying the watch title, then pausing with Space; no new tab");
-                    if let Ok(id) = m.remember(MemoryKind::Procedure, &learned, &[&target, "video", "existing tab"]) {
-                        self.last_learned = Some(id);
-                        eprintln!("[memory] auto-learned #{id}: {learned}");
-                        self.did.push(format!("Learned: {learned} — say 'forget that' to undo"));
-                    }
-                }
-                self.did.push(format!("Opened a video on the existing {target} tab and paused it: {watch}"));
-                return Ok(true);
-            }
             if fullscreen {
                 std::thread::sleep(Duration::from_millis(400));
                 self.step(&Step::Key("f".into(), 1), said, deep, job)?;
-            } else if wants_video_open(said.words()) {
-                // "Açık olan example sekmesine git ve bir video aç": the tab
-                // is in front now; which video is for the model's eyes
-                std::thread::sleep(Duration::from_millis(400));
-                self.see_screen();
-                self.list = make_list_for(&self.screen, "click a video");
-                return self.see(&Said::Text("click a video".into()), deep, job);
             }
             return Ok(true);
         }
@@ -914,8 +871,11 @@ impl<H: Host, T: Tell> Brain<H, T> {
             // A site already open in a tab is switched to, not duplicated,
             // unless a new tab was asked for.
             let site = steps.iter().find_map(|s| if let Step::Type(t) = s { Some(t.clone()) } else { None });
-            if let Some(site) = site {
-                let root = site.trim_start_matches("www.").trim_start_matches("web.").split('.').next().unwrap_or("").to_lowercase();
+            // An explicit new-tab request always makes a new tab. Switching
+            // to an already-open site reuses its tab instead of duplicating.
+            let wants_new_tab = steps.iter().any(|s| matches!(s, Step::Key(k, _) if k == "newtab"));
+            if let Some(site) = site.as_ref().filter(|_| !wants_new_tab) {
+                let root = site_root(&site);
                 if root.len() > 2 {
                     let mut found = self.screen.title.to_lowercase().contains(&root);
                     for _ in 0..16 {
@@ -933,7 +893,18 @@ impl<H: Host, T: Tell> Brain<H, T> {
                     }
                 }
             }
+            // A blocker stopped after this site was opened (captcha, wall):
+            // Continue verifies the current page instead of reopening a tab.
+            let skip_nav = site.as_ref().is_some_and(|site| {
+                let root = site_root(site);
+                self.resume_site.take().is_some_and(|s| s.eq_ignore_ascii_case(site))
+                    && !root.is_empty()
+                    && self.screen.title.to_lowercase().contains(&root)
+            });
             for s in &steps {
+                if skip_nav {
+                    break;
+                }
                 if !self.stopper.alive(job) {
                     break;
                 }
@@ -961,7 +932,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
             // Verify by window title, not by picture. One keyboard retry
             // if the title is readable and wrong; honest failure after that.
             if let Some(site) = steps.iter().find_map(|s| if let Step::Type(t) = s { Some(t.clone()) } else { None }) {
-                let root = site.trim_start_matches("www.").trim_start_matches("web.").split('.').next().unwrap_or("").to_lowercase();
+                let root = site_root(&site);
                 if root.len() > 2 && !steps.iter().any(|s| matches!(s, Step::Next(_))) {
                     let mut verified = false;
                     for attempt in 0..2 {
@@ -975,7 +946,13 @@ impl<H: Host, T: Tell> Brain<H, T> {
                             let hay = format!("{} {}", self.screen.title.to_lowercase(), self.list.rows.iter().map(|r| r.name.to_lowercase()).collect::<Vec<_>>().join(" | "));
                             if ["captcha", "i'm not a robot", "verify you are human", "are you a robot"].iter().any(|w| hay.contains(w)) {
                                 eprintln!("[dialog] captcha on {site}: reporting, not bypassing");
-                                return Err(Stop(format!("{site} is showing a captcha; I will not bypass it. Solve it once and ask again")));
+                                self.resume_site = Some(site.clone());
+                                let stop = dialog::stop_label(said.words()).to_string();
+                                return Err(self.stop_with_options(
+                                    said.words(),
+                                    format!("{site} is showing a captcha, which blocks the page. I won't solve or bypass it. Solve it in the browser, then tap Continue (or say \"continue\") and I'll carry on with the same task."),
+                                    vec![("Continue".into(), None), (stop, None)],
+                                ));
                             }
                             let kind = if ["18 years", "over 18", "i am 18", "age verification", "adults only", "enter your age"].iter().any(|w| hay.contains(w)) {
                                 Some("age")
@@ -1078,9 +1055,16 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 }
             }
             // the page that just loaded may open with an age gate / cookie
-            // dialog: clear it now, immediately, no routine-consent asking
+            // dialog: clear it now, immediately, no routine-consent asking.
+            // If a wall stops us (password, payment, captcha), Continue resumes
+            // on this same page instead of opening a duplicate tab.
             self.host.settle(&|| self.stopper.job() == job);
-            self.clear_blockers(said.words(), job, false)?;
+            if let Some(site) = steps.iter().find_map(|s| if let Step::Type(t) = s { Some(t.clone()) } else { None }) {
+                self.resume_site = Some(site);
+            }
+            let cleared = self.clear_blockers(said.words(), job, false);
+            self.resume_site = None;
+            cleared?;
             return Ok(true);
         }
         if let Some(what) = self.web.as_ref().and_then(|_| asks_to_search(said.words())) {
@@ -1110,7 +1094,14 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 self.tell.status(Kind::Think, said.words());
                 let a = self.mind()?.act(&self.list.text, &said.ask(), &self.stopper)?;
                 self.read = self.list.text.clone();
-                parse(&a)
+                let parsed = parse(&a);
+                if parsed.is_empty() {
+                    if matches!(said, Said::Sound { last: false, .. }) || !self.stopper.alive(job) {
+                        return Ok(false);
+                    }
+                    return self.chat(said, job);
+                }
+                parsed
             }
         };
         if !self.stopper.alive(job) || steps.is_empty() || steps[0] == Step::Wait || (deep == 0 && !self.stopper.acting(job)) {
@@ -1128,11 +1119,48 @@ impl<H: Host, T: Tell> Brain<H, T> {
         if deep == 0 && !self.stopper.acting(job) {
             return Ok(false);
         }
+        if parts.len() > MAX_PLAN_STEPS {
+            return Err(Stop(format!("That has {} steps; I can do at most {MAX_PLAN_STEPS} in one plan", parts.len())));
+        }
+        let mut start = 0;
         if deep == 0 {
             self.tell.plan(&parts.join(", then "), parts);
+            // Resume the checkpoint if this is the same plan, else save it.
+            let goal = self.context.task().goal.clone();
+            start = self.context.plan_task_at(crate::context::now_secs(), &goal, parts);
+            let _ = self.context.save();
+            if start > 0 {
+                eprintln!("[resume] plan resumes at step {}/{}", start + 1, parts.len());
+            }
         }
-        for (i, p) in parts.iter().enumerate() {
+        for (i, p) in parts.iter().enumerate().skip(start) {
             if !self.part(i, p, deep == 0, deep, job)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    /// Is there a saved plan with steps left?
+    fn has_remaining_plan(&self) -> bool {
+        let t = self.context.task();
+        !t.steps.is_empty() && t.next < t.steps.len()
+    }
+    /// Run the remaining steps of the saved plan, starting at its checkpoint.
+    fn resume_plan(&mut self, job: u64) -> Go {
+        let goal = self.context.task().goal.clone();
+        let all = self.context.task().steps.clone();
+        let start = self.context.task().next.min(all.len());
+        if start >= all.len() {
+            return Ok(false);
+        }
+        self.alone = false;
+        self.tell.plan(&goal, &all);
+        eprintln!("[resume] continuing {}/{} from step {}: {:?}", all.len() - start, all.len(), start + 1, all.get(start));
+        for (i, p) in all.iter().enumerate().skip(start) {
+            if !self.stopper.alive(job) {
+                return Ok(false);
+            }
+            if !self.part(i, p, true, 0, job)? {
                 return Ok(false);
             }
         }
@@ -1164,6 +1192,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
             if !std::mem::replace(&mut shown, true) {
                 let all = line.all();
                 self.tell.plan(&all.join(", then "), &all);
+                let goal = self.context.task().goal.clone();
+                self.context.plan_task_at(crate::context::now_secs(), &goal, &all);
+                let _ = self.context.save();
                 line.show();
             }
             self.tell.more(&line.all());
@@ -1174,15 +1205,33 @@ impl<H: Host, T: Tell> Brain<H, T> {
         Ok(shown)
     }
     /// One step of a long request. False: the rest is left alone.
+    /// A safe step that fails with a transient error (target briefly gone,
+    /// screen still loading, blocked) is retried once after settling and
+    /// re-reading the screen; the checkpoint advances only on success.
     fn part(&mut self, i: usize, p: &str, top: bool, deep: u32, job: u64) -> Go {
         if i > 0 {
             self.host.settle(&|| self.stopper.job() == job);
         }
         let before = self.did.len();
+        self.stopper.beat();
         if top {
             self.tell.step(i, Progress::Now, "");
         }
-        let ok = if self.stopper.alive(job) { self.one(&Said::Text(p.into()), deep + 1, job) } else { Ok(false) };
+        let mut ok = if self.stopper.alive(job) { self.one(&Said::Text(p.into()), deep + 1, job) } else { Ok(false) };
+        // Transient failure with no side effect yet: recover once instead of
+        // abandoning the rest of a long task.
+        if top && self.did.len() == before && self.stopper.alive(job) && matches!(&ok, Err(Stop(why)) if retryable_step(p, why)) {
+            let why = match &ok { Err(Stop(w)) => w.clone(), _ => String::new() };
+            eprintln!("[retry] step {}/{} failed ({why}); settling, re-reading and trying once more: {p}", i + 1, i + 1);
+            self.tell.status(Kind::Think, "Trying that step once more");
+            self.host.settle(&|| self.stopper.job() == job);
+            self.see_screen();
+            let _ = self.clear_blockers(p, job, true);
+            if self.stopper.alive(job) {
+                ok = self.one(&Said::Text(p.into()), deep + 1, job);
+            }
+        }
+        self.stopper.beat();
         self.flush_did();
         if top {
             match &ok {
@@ -1203,16 +1252,39 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 Ok(_) => {}
             }
         }
-        let ok = ok?;
+        // Stop works even in the middle of a plan: the checkpoint stays on
+        // this step so "continue" picks up exactly here.
         if self.stopper.job() != job {
+            if top {
+                let _ = self.context.checkpoint_failed_at(crate::context::now_secs(), i, "Stopped");
+                let _ = self.context.save();
+            }
             return Ok(false);
         }
-        if self.did.len() == before {
-            let why = format!("I don't know how to do this step: {p}");
-            if top {
-                self.tell.step(i, Progress::Wrong, &why);
+        let now = crate::context::now_secs();
+        match &ok {
+            Err(Stop(why)) => {
+                if top {
+                    let _ = self.context.checkpoint_failed_at(now, i, why);
+                    let _ = self.context.save();
+                }
+                return Err(Stop(why.clone()));
             }
-            return Err(Stop(why));
+            _ if self.did.len() == before => {
+                let why = format!("I don't know how to do this step: {p}");
+                if top {
+                    self.tell.step(i, Progress::Wrong, &why);
+                    let _ = self.context.checkpoint_failed_at(now, i, &why);
+                    let _ = self.context.save();
+                }
+                return Err(Stop(why));
+            }
+            _ => {}
+        }
+        let ok = ok?;
+        if top {
+            let _ = self.context.advance_step_at(now, i);
+            let _ = self.context.save(); // crash-safe checkpoint after every step
         }
         Ok(ok && self.did.last().is_none_or(|d| d != LEFT)) // the person said no, or the rest was not understood
     }
@@ -1251,15 +1323,24 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// Stop with actionable options and a resumable pending task: a tap,
     /// a typed option/number, or a spoken "continue" resumes it.
     fn stop_with_options(&mut self, said: &str, why: String, options: Vec<(String, Option<String>)>) -> Stop {
-        let listed = options.iter().enumerate()
-            .map(|(i, (l, _))| format!("{}. {l}", i + 1)).collect::<Vec<_>>().join("  ");
-        self.blocked = Some(Pending { said: said.to_string(), why: why.clone(), options });
+        let labels: Vec<String> = options.iter().map(|(l, _)| l.clone()).collect();
+        let listed = labels.iter().enumerate()
+            .map(|(i, l)| format!("{}. {l}", i + 1)).collect::<Vec<_>>().join("  ");
+        // Persist the checkpoint too, so even an app restart keeps the
+        // exact task and step it was waiting on.
+        let _ = self.context.save();
+        self.tell.blocked(&why, &labels);
+        let opened_site = self.resume_site.take();
+        self.blocked = Some(Pending { said: said.to_string(), why: why.clone(), options, opened_site });
         Stop(format!("{why} Options: {listed}. Tap one, or say its name or number, or say \"continue\" and I'll carry on with the same task."))
     }
     /// Resume a blocker-stopped task. Some: it was a resume answer.
     /// None: a new task, the pending one is dropped by the caller.
     fn resume(&mut self, said: &Said, job: u64) -> Result<Option<bool>, Stop> {
         let pending = self.blocked.take().unwrap();
+        if pending.opened_site.is_some() {
+            self.resume_site = pending.opened_site.clone();
+        }
         let words = dialog::norm(said.words());
         let cont = ["continue", "yes", "ok", "okay", "done", "go on", "كمل", "تمام", "ايوه", "devam et", "tamam", "evet"]
             .iter().any(|w| words == dialog::norm(w));
@@ -1288,6 +1369,11 @@ impl<H: Host, T: Tell> Brain<H, T> {
             }
         }
         let original = pending.said.clone();
+        // A multi-step task resumes at its exact checkpoint, never from
+        // step one: completed steps are not repeated after a blocker.
+        if self.has_remaining_plan() {
+            return Ok(Some(self.resume_plan(job)?));
+        }
         Ok(Some(self.one(&Said::Text(original), 1, job)?))
     }
     /// Clear whatever dialog stands in front of the task, then let the
@@ -1451,10 +1537,19 @@ impl<H: Host, T: Tell> Brain<H, T> {
         self.stopper.alive(self.now) && self.tell.confirm_risk(verdict)
     }
     fn sure(&mut self, what: &str) -> bool {
-        // The judge only escalates: word-list risky always asks, and a
-        // label the lists call safe asks when the local model judges it
-        // risky. It can never talk a rule down (decide::safety).
-        let judged = self.options.judge && !risky(what) && self.mind.as_ref().and_then(|m| m.decider()).is_some_and(|d| crate::decide::safety(&d, what, &self.screen.app, &self.stopper) == crate::decide::Safety::Ask);
+        // Two classifiers, both escalating only: our own fast multilingual
+        // feature classifier runs on every safe-looking label (microseconds,
+        // no model); the local open 2B logits are optional extra care when
+        // Options::judge is on. Neither can talk a keyword rule down.
+        let own = !risky(what) && !ends(what) && !what.contains(" > ")
+            && crate::decide::safety(&crate::decide::OwnClassifier, what, &self.screen.app, &self.stopper) == crate::decide::Safety::Ask;
+        // The optional open model (Laya / NanoJev / self-hosted) is an
+        // extra safety voice: ask when it sees risk, fall back silently if
+        // its server is down so every click does not turn into a prompt.
+        let external = self.classifier.as_deref().is_some_and(|d| {
+            crate::decide::judge_external_safety(d, what, &self.screen.app, &self.stopper).ok() == Some(crate::decide::Safety::Ask)
+        });
+        let judged = own || external || (self.options.judge && self.mind.as_ref().and_then(|m| m.decider()).is_some_and(|d| crate::decide::safety(&d, what, &self.screen.app, &self.stopper) == crate::decide::Safety::Ask));
         if !self.options.careful || self.options.practice || (!risky(what) && !judged) || self.ask(what) {
             return true;
         }
@@ -1915,7 +2010,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
             return Ok(false);
         }
         let Drawing { shape, text, color, .. } = d;
-        self.did.push(if shape == Shape::Text { format!("Wrote \u{201c}{text}\u{201d} on the screen") } else { format!("Drew {}", match shape { Shape::Arrow => "an arrow", Shape::Circle => "a circle", Shape::Box => "a box", Shape::Underline => "a line", Shape::Star => "a star", Shape::Check => "a check mark", _ => "a cross" }) });
+        self.did.push(if shape == Shape::Text { format!("Wrote \u{201c}{text}\u{201d} on the screen") } else { format!("Drew {}", match shape { Shape::Arrow => "an arrow", Shape::Circle => "a circle", Shape::Box => "a box", Shape::Underline => "a line", Shape::Star => "a star", Shape::Check => "a check mark", Shape::Triangle => "a triangle", Shape::Diamond => "a diamond", Shape::Heart => "a heart", Shape::Smile => "a smiley face", Shape::Plus => "a plus sign", _ => "a cross" }) });
         self.drawn.push(Mark { spot, label: text, shape, color });
         self.host.draw(&self.drawn);
         Ok(true)
@@ -2040,6 +2135,23 @@ impl<H: Host, T: Tell> Brain<H, T> {
         self.did.push("Answered".into());
         Ok(true)
     }
+    /// Pure conversation from the main model: no hardcoded replies, no actions.
+    fn chat(&mut self, said: &Said, job: u64) -> Go {
+        self.tell.status(Kind::Think, said.words());
+        let mut all = String::new();
+        self.mind()?.reply(&said.ask(), &self.stopper, |t| {
+            all += t;
+            self.tell.answer(all.trim(), false);
+            self.stopper.alive(job)
+        })?;
+        if all.trim().is_empty() {
+            return Ok(false);
+        }
+        self.tell.answer(all.trim(), true);
+        self.before = Some((said.words().into(), all.trim().into(), Instant::now()));
+        self.did.push("Answered".into());
+        Ok(true)
+    }
     fn explain(&mut self, said: &Said, job: u64) -> Go {
         self.tell.status(Kind::Look, "Reading the screen");
         self.read.clear();
@@ -2069,6 +2181,82 @@ impl<H: Host, T: Tell> Brain<H, T> {
         self.did.push("Answered".into());
         Ok(true)
     }
+}
+
+/// Greetings and plain social remarks go straight to the model's natural reply.
+fn small_talk(said: &str) -> bool {
+    let t = said.trim().trim_matches(|c: char| " .!?؟،,~".contains(c)).to_lowercase();
+    let t = t.replace(['\u{2019}', '\''], "");
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    matches!(t.as_str(),
+        "hi" | "hello" | "hey" | "hi there" | "hello there" | "hey there" |
+        "good morning" | "good afternoon" | "good evening" | "good night" | "goodnight" |
+        "thanks" | "thank you" | "thank you so much" | "thanks a lot" | "thx" |
+        "how are you" | "how are you doing" | "hows it going" | "how is it going" | "whats up" | "what is up" |
+        "who are you" | "what are you" | "whats your name" | "what is your name" |
+        "what can you do" | "what do you do" | "nice to meet you" | "bye" | "goodbye" | "see you" |
+        "ok" | "okay" | "cool" | "great" | "awesome" | "nice" |
+        "مرحبا" | "اهلا" | "اهلا وسهلا" | "هاي" | "السلام عليكم" | "ازيك" | "عامل ايه" | "شكرا" | "تمام" |
+        "merhaba" | "selam" | "nasilsin" | "tesekkurler" | "sagol" | "tamam")
+}
+
+/// Does this request ask to pick up the saved task from its checkpoint?
+fn continue_request(said: &str) -> bool {
+    let t = said.trim().trim_end_matches(['.', '!', '،', '؟']).to_lowercase();
+    let words: Vec<&str> = t.split_whitespace().collect();
+    if matches!(words.as_slice(), ["continue", "please"] | ["resume", "please"] | ["keep", "going"] | ["carry", "on"] | ["go", "on"] | ["resume", "the", "task"] | ["continue", "the", "task"]) {
+        return true;
+    }
+    matches!(words.as_slice(), ["continue"] | ["resume"] | ["كمل"] | ["تابع"] | ["اكمل"] | ["أكمل"] | ["كمّل"] | ["devam"] | ["devam", "et"] | ["devam et"])
+}
+
+/// Is this said text an answer to the waiting blocker (continue, an option
+/// name, or its number)? Used to keep the saved plan when resuming a tap or
+/// typed choice after a blocker.
+fn blocked_answer(pending: &Pending, said: &str) -> bool {
+    let words = dialog::norm(said);
+    if continue_request(said) {
+        return true;
+    }
+    if let Ok(n) = words.parse::<usize>() {
+        if n >= 1 && n <= pending.options.len() {
+            return true;
+        }
+    }
+    pending.options.iter().any(|(label, _)| dialog::norm(label) == words)
+}
+
+/// Is this failure worth one automatic retry? Never repeat a risky action
+/// or an explicit "don't know" - only transient screen/focus/target misses,
+/// and only when nothing was done yet.
+fn retryable_step(step: &str, why: &str) -> bool {
+    if risky(step) || ends(step) {
+        return false;
+    }
+    let w = why.to_lowercase();
+    if w.starts_with("i don't know how to do this step") || w.starts_with("that has too many") {
+        return false;
+    }
+    [
+        "i lost sight", "that is gone", "i can't find", "could not find", "did not open", "did not change",
+        "not open", "still loading", "still opening", "not answering", "timed out", "timeout",
+        "not ready", "not there", "blocked", "i can't see", "screen does not answer", "not reachable",
+    ].iter().any(|p| w.contains(p))
+}
+
+/// Language of a command for the cursor's single action label: script wins,
+/// then the person's setting, else English. General, no site/text hardcoding.
+fn command_language(text: &str, setting: &str) -> String {
+    if text.chars().any(|c| ('\u{0600}'..='\u{06ff}').contains(&c) || ('\u{0750}'..='\u{077f}').contains(&c) || ('\u{08a0}'..='\u{08ff}').contains(&c)) {
+        return "ar".into();
+    }
+    if text.chars().any(|c| "ğüşıöçİĞÜŞÖÇ".contains(c)) || text.to_lowercase().split_whitespace().any(|w| ["ve", "aç", "kapat", "git", "dur", "tamam", "devam", "sekme", "uygulama"].contains(&w)) {
+        return "tr".into();
+    }
+    if !setting.trim().is_empty() {
+        return setting.trim().to_lowercase();
+    }
+    "en".into()
 }
 
 /// What was done, in a few words.
@@ -2131,6 +2319,10 @@ mod tests {
         told: RefCell<String>,
         /// dialog items in front of the base screen; clicking one dismisses it
         extra: RefCell<Vec<Item>>,
+        /// row names whose click currently fails transiently ("That is gone")
+        fail_rows: RefCell<Vec<String>>,
+        /// blocker cards shown: (why, options)
+        blocked: RefCell<Vec<(String, Vec<String>)>>,
     }
     impl Host for std::rc::Rc<Pretend> {
         fn platform(&self) -> Platform {
@@ -2156,6 +2348,11 @@ mod tests {
             Ok("cGlj".into())
         }
         fn act(&self, a: &Act) -> Result<(), String> {
+            if let Act::Click(_, Spot::Row(r)) = a {
+                if self.fail_rows.borrow().iter().any(|n| n == &r.name) {
+                    return Err("That is gone".into());
+                }
+            }
             self.did.borrow_mut().push(a.clone());
             if let Act::Click(_, Spot::Row(r)) = a {
                 if self.extra.borrow().iter().any(|i| i.name == r.name) {
@@ -2187,6 +2384,9 @@ mod tests {
         fn done(&self, _: &[String], _: f64) {}
         fn remembered(&self, id: u64, text: &str) {
             self.panel.borrow_mut().push(format!("remembered {id} {text}"));
+        }
+        fn blocked(&self, why: &str, options: &[String]) {
+            self.blocked.borrow_mut().push((why.to_string(), options.to_vec()));
         }
         fn plan(&self, ask: &str, steps: &[String]) {
             self.panel.borrow_mut().push(format!("{ask} = {}", steps.len()));
@@ -2643,6 +2843,59 @@ mod tests {
         let prompt = seen[0]["prompt"].as_str().unwrap();
         assert!(prompt.contains("Opened Notes"), "step two knows step one happened:\n{prompt}");
     }
+    #[test]
+    fn long_plan_retries_transient_failure_then_resumes_from_checkpoint_across_restart() {
+        let dir = std::env::temp_dir().join(format!("swooplet-longplan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let goal = "open notes, then click save, then press tab";
+        let (m, _) = pretend(vec![]);
+        let p = std::rc::Rc::new(Pretend { fail_rows: RefCell::new(vec!["Save".into()]), ..Default::default() });
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        b.memory = Some(std::sync::Arc::new(std::sync::Mutex::new(Memory::open(&dir).unwrap())));
+        assert_eq!(b.run(&Said::Text(goal.into())), Outcome::Failed);
+        // Step 1 succeeded once, step 2 failed transiently (retried once, kept checkpoint there).
+        assert_eq!(b.context.task().steps.len(), 3);
+        assert_eq!(b.context.task().next, 1, "checkpoint stays on the failed step");
+        assert_eq!(p.did.borrow().clone(), vec![Act::Open("Notes".into())], "no half-done click recorded");
+        assert!(p.did.borrow().iter().filter(|a| matches!(a, Act::Open(_))).count() == 1);
+
+        // Restart: a brand new Brain loads the context from disk and "continue"
+        // resumes at step 2, never repeats step 1, and finishes.
+        let (m2, _) = pretend(vec![]);
+        p.fail_rows.borrow_mut().clear();
+        let mut b2 = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m2)));
+        b2.memory = Some(std::sync::Arc::new(std::sync::Mutex::new(Memory::open(&dir).unwrap())));
+        assert_eq!(b2.run(&Said::Text("continue".into())), Outcome::Done);
+        assert_eq!(p.did.borrow().iter().filter(|a| matches!(a, Act::Open(_))).count(), 1, "step 1 not repeated");
+        assert_eq!(p.did.borrow()[1], Act::Click(How::Click, Spot::Row(Row { id: 1, role: "button", name: "Save".into(), value: String::new(), same: 0 })));
+        assert_eq!(p.did.borrow()[2], key("tab"));
+        assert_eq!(b2.context.task().status, TaskStatus::Done);
+        assert_eq!(b2.context.task().next, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocked_plan_explains_and_waits_then_resumes_same_task() {
+        let (mut b, p) = with_dialog(vec![
+            item(10, "text", "Please complete the captcha"),
+            item(11, "checkbox", "I'm not a robot"),
+        ], false);
+        let o = b.run(&Said::Text("open notes, then click save, then press tab".into()));
+        assert_eq!(o, Outcome::Failed);
+        assert!(p.did.borrow().is_empty(), "captcha is never clicked");
+        let shown = p.blocked.borrow().clone();
+        assert_eq!(shown.len(), 1, "blocker card is shown");
+        assert!(shown[0].0.to_lowercase().contains("captcha"), "{}", shown[0].0);
+        assert!(shown[0].1.iter().any(|o| o == "Continue"), "options: {:?}", shown[0].1);
+        assert!(p.told.borrow().contains("captcha") && p.told.borrow().contains("Options"), "{}", p.told.borrow());
+        assert_eq!(b.context.task().next, 0);
+        p.extra.borrow_mut().clear(); // the person solves the captcha
+        assert_eq!(b.run(&Said::Text("Continue".into())), Outcome::Done, "same plan resumes");
+        assert_eq!(p.did.borrow().iter().filter(|a| matches!(a, Act::Open(_))).count(), 1);
+        assert!(clicked(&p).contains(&"Save".to_string()), "{:?}", clicked(&p));
+        assert_eq!(b.context.task().next, 3);
+    }
+
     #[test]
     fn talking_over_it_keeps_the_task() {
         let (m, seen) = pretend(vec!["click 002", "click 002"]);

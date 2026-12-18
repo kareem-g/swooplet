@@ -48,31 +48,95 @@ pub fn glimpse(r: Rect) -> Option<String> {
     let part = Rect { x: left, y: top, w: (r.x + r.w).min(a.x + a.w) - left, h: (r.y + r.h).min(a.y + a.h) - top };
     Some(base64(&x.picture(&part).ok()?.jpeg().ok()?))
 }
+/// Fill one masked rectangle with a smooth, horizontally-blurred blend of
+/// the rows just above and below it. A single smeared row made vertical
+/// streaks (real "lines" through the glass); blending top and bottom after
+/// a wide horizontal box blur gives a soft, continuous field that reads as
+/// the blurred content behind the glass without ever feeding Swooplet's own
+/// window back into itself.
+fn smooth_cover(rgb: &mut [u8], w: usize, h: usize, x0: usize, y0: usize, x1: usize, y1: usize, original: &[u8]) {
+    if w == 0 || h == 0 || x0 >= x1 || y0 >= y1 || x1 > w || y1 > h {
+        return;
+    }
+    let blur_row = |row_y: usize| -> Vec<u8> {
+        let span = x1 - x0;
+        // Three horizontal box passes with a wide radius: kills 1-2px
+        // stripes/seams while keeping the broad colour of what is behind.
+        let radius = (span / 4).clamp(8, 64);
+        let mut out = vec![0u8; span * 3];
+        for c in 0..3 {
+            let mut vals: Vec<f64> = (0..span)
+                .map(|i| original[(row_y * w + x0 + i.min(w - 1)) * 3 + c] as f64)
+                .collect();
+            for _ in 0..3 {
+                let next: Vec<f64> = (0..span)
+                    .map(|i| {
+                        let (mut sum, mut n) = (0.0, 0.0);
+                        let a = i as i64 - radius as i64;
+                        let b = i as i64 + radius as i64;
+                        for k in a..=b {
+                            let x = k.clamp(0, span as i64 - 1) as usize;
+                            sum += vals[x];
+                            n += 1.0;
+                        }
+                        sum / n
+                    })
+                    .collect();
+                vals = next;
+            }
+            for (i, v) in vals.into_iter().enumerate() {
+                out[i * 3 + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        out
+    };
+    let top_y = if y0 > 0 { y0 - 1 } else { y1.min(h - 1) };
+    let bot_y = if y1 < h { y1 } else { y1.saturating_sub(1).min(h - 1) };
+    let top = blur_row(top_y);
+    let bottom = blur_row(bot_y);
+    let span = x1 - x0;
+    let rows = (y1 - y0) as f32 + 1.0;
+    for y in y0..y1 {
+        let t = (y - y0 + 1) as f32 / rows;
+        let dst = y * w * 3 + x0 * 3;
+        for i in 0..span {
+            for c in 0..3 {
+                let a = top[i * 3 + c] as f32;
+                let b = bottom[i * 3 + c] as f32;
+                rgb[dst + i * 3 + c] = (a + (b - a) * t).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
 /// Live glass picture: the newest streamed frame, with our own windows
-/// masked out (edge pixels smeared over them) so the glass never feeds
-/// back into itself and darkens. Rects are global screen coordinates.
+/// masked out smoothly so the glass never feeds back into itself and never
+/// shows hard seams/lines. Rects are global screen coordinates.
 pub fn glimpse_live(r: Rect, masks: &[Rect]) -> Option<String> {
     if !wayland() || !cast::available() {
         return None;
     }
     let mut p = cast::picture("")?;
-    let (vx, vy, _vw, _vh) = cast::view()?;
-    for m in masks {
-        let (x0, y0) = ((m.x as i64 - vx).max(0) as usize, (m.y as i64 - vy).max(0) as usize);
-        let (x1, y1) = (((m.x + m.w) as i64 - vx).max(0) as usize, ((m.y + m.h) as i64 - vy).max(0) as usize);
-        let (x1, y1) = (x1.min(p.w), y1.min(p.h));
-        if x0 >= x1 || y0 >= y1 || p.w == 0 {
-            continue;
-        }
-        // smear the row just above the window down over it (the glass
-        // blurs heavily, so a vertical smear reads as live content)
-        let src = if y0 > 0 { y0 - 1 } else { y1.min(p.h - 1) };
-        let row: Vec<u8> = p.rgb[src * p.w * 3..(src + 1) * p.w * 3].to_vec();
-        for y in y0..y1 {
-            p.rgb[y * p.w * 3 + x0 * 3..y * p.w * 3 + x1 * 3].copy_from_slice(&row[x0 * 3..x1 * 3]);
-        }
+    let (vx, vy, vw, vh) = cast::view()?;
+    if p.w == 0 || p.h == 0 || vw <= 0 || vh <= 0 {
+        return None;
     }
-    let part = p.cut((r.x as i64 - vx).max(0) as usize, (r.y as i64 - vy).max(0) as usize, r.w.max(1.0) as usize, r.h.max(1.0) as usize);
+    // The streamed frame may be scaled differently from logical coordinates.
+    let fx = p.w as f64 / vw as f64;
+    let fy = p.h as f64 / vh as f64;
+    let original = p.rgb.clone();
+    for m in masks {
+        let x0 = (((m.x - vx as f64) * fx).floor().max(0.0) as usize).min(p.w);
+        let y0 = (((m.y - vy as f64) * fy).floor().max(0.0) as usize).min(p.h);
+        let x1 = ((((m.x + m.w) - vx as f64) * fx).ceil().max(0.0) as usize).min(p.w);
+        let y1 = ((((m.y + m.h) - vy as f64) * fy).ceil().max(0.0) as usize).min(p.h);
+        smooth_cover(&mut p.rgb, p.w, p.h, x0, y0, x1, y1, &original);
+    }
+    let cx = (((r.x - vx as f64) * fx).floor().max(0.0) as usize).min(p.w.saturating_sub(1));
+    let cy = (((r.y - vy as f64) * fy).floor().max(0.0) as usize).min(p.h.saturating_sub(1));
+    let cw = ((r.w * fx).round().max(1.0) as usize).min(p.w.saturating_sub(cx));
+    let ch = ((r.h * fy).round().max(1.0) as usize).min(p.h.saturating_sub(cy));
+    let part = p.cut(cx, cy, cw, ch);
     Some(base64(&part.jpeg().ok()?))
 }
 /// A live picture of the whole screen for the phone (JPEG), the same as the Mac sends: at most 1440 wide.
@@ -677,11 +741,11 @@ impl Linux {
             return f(Hands::X(x, self.corner()));
         }
         let mut p = self.portal.borrow_mut();
+        let a = self.view_area();
         if p.is_none() {
-            *p = Some(Portal::new(&self.memory)?);
+            *p = Some(Portal::new(&self.memory, (a.x, a.y, a.w, a.h))?);
         }
         (self.aside)(true);
-        let a = self.view_area();
         let at = p.as_ref().unwrap().at();
         let r = f(Hands::Portal(p.as_ref().unwrap(), (a.x - at.0, a.y - at.1)));
         (self.aside)(false);
@@ -1637,6 +1701,37 @@ fn clipboard_get() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_glass_mask_is_smooth_without_vertical_lines() {
+        // A noisy, striped row above the window must not become vertical
+        // streaks through the glass: smooth_cover blends and blurs it.
+        let (w, h) = (80, 40);
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if y == 9 { ((x % 2) * 255) as u8 } else { 120 };
+                let i = (y * w + x) * 3;
+                rgb[i] = v; rgb[i + 1] = v; rgb[i + 2] = v;
+            }
+        }
+        let original = rgb.clone();
+        smooth_cover(&mut rgb, w, h, 10, 10, 70, 30, &original);
+        // Filled rows are horizontally smooth (no 0/255 alternation/seam).
+        for y in 10..30 {
+            let max_step = (10..69).map(|x| {
+                let a = rgb[(y * w + x) * 3] as i32;
+                let b = rgb[(y * w + x + 1) * 3] as i32;
+                (a - b).abs()
+            }).max().unwrap_or(0);
+            assert!(max_step <= 3, "row {y} still has a seam/line jump {max_step}");
+        }
+        // And vertical blending is gradual, not one smeared row copied down.
+        let top = rgb[(10 * w + 40) * 3] as i32;
+        let bottom = rgb[(29 * w + 40) * 3] as i32;
+        let mid = rgb[(20 * w + 40) * 3] as i32;
+        assert!((mid - (top + bottom) / 2).abs() <= 4, "{top} {mid} {bottom}");
+    }
+
     #[test]
     fn select_all_chord_is_recognised() {
         assert!(["ctrl+a", "cmd+a", "Ctrl+A", "control + a", "selectall"].iter().all(|k| is_select_all(k)));

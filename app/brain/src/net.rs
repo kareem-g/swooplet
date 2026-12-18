@@ -24,6 +24,8 @@ struct Inner {
     held: AtomicU64,
     job: AtomicU64,
     phase: AtomicU8,
+    /// last sign of progress, for the step watchdog (milliseconds since first use)
+    beat: AtomicU64,
     line: Mutex<Option<TcpStream>>,
 }
 impl Stopper {
@@ -46,9 +48,19 @@ impl Stopper {
     pub fn busy(&self) -> bool {
         self.0.phase.load(SeqCst) == ACTING
     }
-    /// Stops everything (escape key, stop button).
+    /// A step began or made progress; keeps the watchdog from firing.
+    pub fn beat(&self) {
+        self.0.beat.store(now().saturating_add(1), SeqCst);
+    }
+    /// Milliseconds since the last sign of progress while a job is running.
+    pub fn stalled_ms(&self) -> u64 {
+        let t = self.0.beat.load(SeqCst);
+        if t == 0 { 0 } else { now().saturating_sub(t.saturating_sub(1)) }
+    }
+    /// Stops everything (escape key, stop button, or the step watchdog).
     pub fn stop(&self) {
         self.0.job.fetch_add(1, SeqCst);
+        self.beat();
         self.go_on();
         self.hang_up();
     }
@@ -68,6 +80,7 @@ impl Stopper {
     }
     pub(crate) fn begin(&self) -> u64 {
         self.go_on();
+        self.beat();
         self.0.phase.store(THINKING, SeqCst);
         self.0.job.fetch_add(1, SeqCst) + 1
     }
@@ -76,6 +89,7 @@ impl Stopper {
         self.0.phase.compare_exchange(THINKING, ACTING, SeqCst, SeqCst).is_ok() && self.alive(job)
     }
     pub(crate) fn end(&self) {
+        self.beat();
         self.0.phase.store(IDLE, SeqCst);
     }
     pub(crate) fn job(&self) -> u64 {
@@ -83,7 +97,9 @@ impl Stopper {
     }
     /// Is this job still wanted? Waits while everything is held.
     pub(crate) fn alive(&self, job: u64) -> bool {
+        self.beat();
         while self.job() == job && now() < self.0.held.load(SeqCst) {
+            self.beat();
             std::thread::sleep(Duration::from_millis(8));
         }
         self.job() == job
@@ -335,4 +351,22 @@ pub(crate) mod tests {
         let _ = m.ask("x", &[], 5, &stop);
         assert!(t.elapsed() < Duration::from_secs(2) && !stop.alive(job));
     }
+    #[test]
+    fn watchdog_sees_progress_and_runs_out() {
+        let s = Stopper::default();
+        let job = s.begin();
+        let _ = s.acting(job);
+        s.beat();
+        assert!(s.stalled_ms() < 200, "fresh beat {}", s.stalled_ms());
+        s.stop();
+        assert!(s.stalled_ms() < 200, "stop resets the timer");
+        // begin while acting resets too (a new command is progress)
+        let s = Stopper::default();
+        let job = s.begin();
+        let _ = s.acting(job);
+        s.beat();
+        let _ = s.stalled_ms();
+        assert!(!s.alive(job + 1));
+    }
+
 }

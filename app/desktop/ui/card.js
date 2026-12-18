@@ -27,6 +27,7 @@
     // rectangle floating above the pill (its height, ~56px+, never
     // fell under Rust's old hide threshold).
     if (!$("update").hidden && $("update").children.length) return true;
+    if (!$("blocked").hidden && $("blocked").children.length) return true;
     if (!$("asked").hidden && ($("ask").textContent.trim() || !$("seen").hidden)) return true;
     if (!$("steps").hidden && steps.some((s) => (s.text || "").trim())) return true;
     if ($("answer").children.length && $("answer").textContent.trim()) return true;
@@ -61,7 +62,7 @@
     const box = $("update"), offers = (u && u.offers) || [];
     box.hidden = !offers.length;
     if (!offers.length) { fit(); return; }
-    $("asked").hidden = true; $("worked").hidden = true; $("steps").hidden = true; $("answer").replaceChildren(); $("sources").hidden = true;
+    $("asked").hidden = true; $("worked").hidden = true; $("steps").hidden = true; $("blocked").hidden = true; $("answer").replaceChildren(); $("sources").hidden = true;
     box.replaceChildren(...offers.map((o) => {
       const d = make("div", { className: "offer" });
       const notes = make("div", { className: "notes" }); notes.replaceChildren(...read(o.notes || "No notes with this update."));
@@ -79,7 +80,7 @@
     fit();
   }
   function begin(c) {
-    $("update").hidden = true; $("worked").hidden = false;
+    $("update").hidden = true; $("blocked").hidden = true; $("blocked").replaceChildren(); $("worked").hidden = false;
     steps = once(c.steps, rememberKey).map((text) => ({ text, state: "later" })); from = performance.now(); high = 0;
     $("ask").textContent = c.ask; $("asked").hidden = !c.ask; $("seen").hidden = true; $("answer").replaceChildren(); $("answer").className = ""; $("sources").hidden = true; worked(true); show(true); paint();
   }
@@ -89,8 +90,26 @@
   function more(c) { if (!steps.length) return; $("ask").textContent = c.ask; once(c.steps, rememberKey).slice(steps.length).forEach((text) => steps.push({ text, state: "later" })); paint(); }
   function end() { steps.forEach((s) => { if (s.state === "now") s.state = "later"; }); worked(false); paint(); fit(true); }
   function answer(a) {
+    $("blocked").hidden = true; $("blocked").replaceChildren();
     $("answer").replaceChildren(...read(a.text)); $("answer").className = a.finished ? "" : "coming"; if (open && steps.length < 2) show(false); // the answer matters more than how it was found
     if (a.finished) end(); else fit();
+  }
+  /** A blocker stopped the task and waits for the person: why, and real
+      choices (tap sends the option label; "Continue" resumes the same task). */
+  function blocked(b) {
+    const box = $("blocked");
+    box.hidden = !(b && b.why);
+    if (box.hidden) { box.replaceChildren(); fit(); return; }
+    $("asked").hidden = true; $("worked").hidden = true; $("steps").hidden = true;
+    $("answer").replaceChildren(); $("sources").hidden = true; $("update").hidden = true;
+    const acts = make("div", { className: "acts" });
+    (b.options || []).forEach((label, i) => {
+      const btn = make("button", { textContent: label, className: i === 0 ? "go" : "" });
+      btn.onclick = () => T && T.core.invoke("submit", { text: label });
+      acts.append(btn);
+    });
+    box.replaceChildren(make("h2", { textContent: "Blocked" }), make("p", { textContent: b.why }), acts);
+    worked(false); fit();
   }
   /** The pages that the answer comes from. list: [{title, url}] */
   function sources(list) {
@@ -101,7 +120,7 @@
   addEventListener("keydown", (e) => { if (e.key === "Escape" && T) T.core.invoke("hide"); });
 
   if (T) {
-    for (const [name, f] of Object.entries({ card: begin, more, step, answer, sources, end, update })) T.event.listen(name, (e) => f(e.payload));
+    for (const [name, f] of Object.entries({ card: begin, more, step, blocked, answer, sources, end, update })) T.event.listen(name, (e) => f(e.payload));
     T.event.listen("seen", (e) => { $("seen").onload = fit; $("seen").src = e.payload; $("seen").hidden = false; });
     // Rust sends one picture of the biggest place the panel can take; the lower part of it is what is behind it now
     let back = null;

@@ -23,6 +23,22 @@ pub struct Portal {
     /// where the shared display sits among all displays
     at: (f64, f64),
 }
+
+/// Version prefix for a remembered portal selection. Files without it were
+/// written by the old one-screen path that never passed the token back to
+/// screen selection; they are ignored once so the person gets one prompt
+/// where all screens can be chosen, then is never asked again.
+const TOKEN_VERSION: &str = "v2:";
+
+pub fn remembered_token(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    t.strip_prefix(TOKEN_VERSION).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string)
+}
+
+pub fn token_to_save(token: &str) -> String {
+    format!("{TOKEN_VERSION}{}", token.trim())
+}
+
 fn name() -> String {
     static N: AtomicU32 = AtomicU32::new(0);
     format!("swooplet{}", N.fetch_add(1, Relaxed))
@@ -54,35 +70,77 @@ async fn session(c: &Connection, of: &str) -> Result<OwnedObjectPath, String> {
 
 impl Portal {
     /// `memory`: the file that keeps the person's permission, so that they are asked only once.
-    pub fn new(memory: &PathBuf) -> Result<Portal, String> {
-        let old = std::fs::read_to_string(memory).unwrap_or_default();
+    /// `view`: the display Swooplet acts on (x, y, w, h); when several screens are shared the
+    /// stream for this display is the one pointer motion uses.
+    pub fn new(memory: &PathBuf, view: (f64, f64, f64, f64)) -> Result<Portal, String> {
+        let raw = std::fs::read_to_string(memory).unwrap_or_default();
+        let old = remembered_token(&raw);
+        let mut attempts: Vec<Option<String>> = vec![];
+        if let Some(t) = old {
+            attempts.push(Some(t));
+        }
+        attempts.push(None);
+        let mut last_err = String::from("The desktop did not allow screen sharing");
+        for (i, token) in attempts.into_iter().enumerate() {
+            match Self::start(memory, view, token.as_deref()) {
+                Ok(p) => return Ok(p),
+                Err(e) => {
+                    last_err = e;
+                    if i == 0 {
+                        eprintln!("[portal] remembered selection was not accepted ({last_err}); asking once more");
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    }
+    fn start(memory: &PathBuf, view: (f64, f64, f64, f64), restore: Option<&str>) -> Result<Portal, String> {
         zbus::block_on(async {
             let c = Connection::session().await.map_err(wrong)?;
             let s = session(&c, REMOTE).await?;
             let t = name();
-            let mut o = Options::from([("handle_token", t.as_str().into()), ("types", 3u32.into()), ("persist_mode", 2u32.into())]);
-            if !old.trim().is_empty() {
-                o.insert("restore_token", old.trim().into());
+            // Devices: keyboard + pointer. Persistent (2), restored from the
+            // token when the desktop remembers it.
+            let mut dev = Options::from([("handle_token", t.as_str().into()), ("types", 3u32.into()), ("persist_mode", 2u32.into())]);
+            if let Some(tok) = restore {
+                dev.insert("restore_token", tok.into());
             }
-            ask(&c, REMOTE, "SelectDevices", &t, &(&s, o)).await?;
+            ask(&c, REMOTE, "SelectDevices", &t, &(&s, dev)).await?;
             let t = name();
-            // the mouse can only be placed on a screen that is part of the session
-            let _ = ask(&c, CAST, "SelectSources", &t, &(&s, Options::from([("handle_token", t.as_str().into()), ("types", 1u32.into()), ("multiple", false.into())]))).await;
+            // Sources: all screens (multiple=true). Persistence belongs ONLY
+            // to RemoteDesktop.SelectDevices (per the portal spec): sending
+            // persist_mode or restore_token here makes xdg-desktop-portal
+            // answer "Remote desktop sessions cannot persist". The restored
+            // SelectDevices token carries the whole saved selection,
+            // including all chosen screens.
+            let src = Options::from([
+                ("handle_token", t.as_str().into()),
+                ("types", 1u32.into()),
+                ("multiple", true.into()),
+            ]);
+            ask(&c, CAST, "SelectSources", &t, &(&s, src)).await?;
             let t = name();
             let a = ask(&c, REMOTE, "Start", &t, &(&s, "", Options::from([("handle_token", t.as_str().into())]))).await?;
-            if let Some(new) = a.get("restore_token").and_then(|v| <&str>::try_from(v).ok()) {
-                let _ = std::fs::write(memory, new);
+            if let Some(new) = a.get("restore_token").and_then(|v| <&str>::try_from(v).ok()).filter(|v| !v.trim().is_empty()) {
+                let body = token_to_save(new);
+                let tmp = memory.with_extension("new");
+                let _ = std::fs::write(&tmp, &body).and_then(|_| std::fs::rename(&tmp, memory));
+                eprintln!("[portal] remembered selection for all screens");
             }
             let streams: Vec<(u32, Answer)> = a.get("streams").and_then(|v| v.try_clone().ok()).and_then(|v| v.try_into().ok()).unwrap_or_default();
-            // the shared display's place: pointer positions count from its corner
-            let at = streams
-                .first()
-                .and_then(|s| s.1.get("position"))
-                .and_then(|v| v.try_clone().ok())
-                .and_then(|v| <(i32, i32)>::try_from(v).ok())
-                .map_or((0.0, 0.0), |(x, y)| (x as f64, y as f64));
-            eprintln!("[portal] shared display at {at:?}");
-            Ok(Portal { c, session: s, stream: streams.first().map(|s| s.0), at })
+            let pos = |s: &(u32, Answer)| -> (f64, f64) {
+                s.1.get("position")
+                    .and_then(|v| v.try_clone().ok())
+                    .and_then(|v| <(i32, i32)>::try_from(v).ok())
+                    .map_or((0.0, 0.0), |(x, y)| (x as f64, y as f64))
+            };
+            let chosen = streams.iter().find(|s| {
+                let (x, y) = pos(s);
+                (x - view.0).abs() < 1.0 && (y - view.1).abs() < 1.0
+            }).or_else(|| streams.first());
+            let at = chosen.map(pos).unwrap_or((0.0, 0.0));
+            eprintln!("[portal] {} shared screen(s); acting display at {at:?}", streams.len());
+            Ok(Portal { c, session: s, stream: chosen.map(|s| s.0), at })
         })
     }
     fn send<B: serde::Serialize + DynamicType>(&self, what: &str, with: &B) -> Result<(), String> {
@@ -178,6 +236,17 @@ pub fn shortcut(key: &str, on: impl Fn(bool)) -> Result<(), String> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn memory_file_versioning_migrates_legacy_token_once() {
+        // Legacy token from the old single-screen path is ignored once so the
+        // person can choose all screens and remember permanently.
+        assert_eq!(super::remembered_token("3dbed0ec-0d90-4e0f-8811-585d236cfe18"), None);
+        let saved = super::token_to_save("abc-123");
+        assert_eq!(saved, "v2:abc-123");
+        assert_eq!(super::remembered_token(&saved).as_deref(), Some("abc-123"));
+        assert_eq!(super::remembered_token("v2:   "), None);
+    }
+
     #[test]
     fn file_names() {
         assert_eq!(super::plain("/home/a/My%20Pictures/%C3%A9.png"), "/home/a/My Pictures/é.png");

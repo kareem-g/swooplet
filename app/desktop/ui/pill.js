@@ -50,8 +50,21 @@ $("text").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isCom
 addEventListener("keydown", (e) => {
   if (e.key === "," && (e.metaKey || e.ctrlKey)) { e.preventDefault(); return call("settings_window"); }
   if (e.key === "Escape") { e.preventDefault(); if (state === "ask") call("reply", { yes: false }); else if (BUSY.includes(state) || LIVE.includes(state)) { show({ state: "stopped", text: "Stopped" }); call("stop"); } else call("hide"); }
-  // typing while a result is still shown starts the next request
-  else if (["done", "sorry", "hear"].includes(state) && (e.key.length === 1 || e.key === "Backspace" || e.key === "Delete") && !e.metaKey && !e.ctrlKey) { e.preventDefault(); call("talk", { on: false }); show({ state: "idle" }); }
+  // typing while a result is still shown starts the next request and keeps
+  // the character that started it (it used to be swallowed, so "continue"
+  // arrived as "ontinue" after a blocker).
+  else if (["done", "sorry", "stopped", "hear"].includes(state) && (e.key.length === 1 || e.key === "Backspace" || e.key === "Delete") && !e.metaKey && !e.ctrlKey) {
+    e.preventDefault();
+    call("talk", { on: false });
+    const ch = e.key.length === 1 ? e.key : "";
+    show({ state: "idle" });
+    if (ch) {
+      $("text").value = ch;
+      try { $("text").setSelectionRange(ch.length, ch.length); } catch {}
+      hint();
+      button();
+    }
+  }
 });
 $("go").onclick = () => { const go = button(); if (go === "send") send(); else if (go === "stop") call("stop"); else { call("talk", { on: go === "talk" }); if (go === "live") show({ state: "idle" }); } };
 $("mark").onclick = () => call("settings_window");

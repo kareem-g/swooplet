@@ -54,10 +54,12 @@ pub struct Computer {
     native: native::Native,
     /// where the person was when they gave the command that comes next
     pub seen: std::cell::Cell<Option<Seen>>,
+    /// language of the running command, so the cursor's one chip speaks it
+    lang: std::cell::RefCell<String>,
 }
 impl Computer {
     pub fn new(app: AppHandle) -> Self {
-        Computer { native: native::Native::new(app.clone()), app, seen: Default::default() }
+        Computer { native: native::Native::new(app.clone()), app, seen: Default::default(), lang: Default::default() }
     }
     /// Remembers the app in front, just before the popup opens.
     pub fn note(&self) {
@@ -105,7 +107,8 @@ impl Host for Computer {
             };
             if let Some(mut e) = crate::cursor::for_act(a, seq, resolve) {
                 let set = self.app.state::<crate::App>().set();
-                e.lang = crate::cursor::lang_of("", &set.language);
+                let lang = self.lang.borrow().clone();
+                e.lang = if lang.is_empty() { crate::cursor::lang_of("", &set.language) } else { lang };
                 e.background = set.background;
                 e.ghost_enabled = set.agent_cursor_ghost;
                 crate::cursor_event(&self.app, &e);
@@ -176,6 +179,9 @@ impl Host for Computer {
     }
     fn settle(&self, go: &dyn Fn() -> bool) {
         self.native.settle(go)
+    }
+    fn set_lang(&self, lang: &str) {
+        *self.lang.borrow_mut() = lang.to_string();
     }
 }
 

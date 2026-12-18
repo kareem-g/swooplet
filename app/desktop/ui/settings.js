@@ -1,7 +1,10 @@
 "use strict";
 const $ = (id) => document.getElementById(id), all = (q) => [...document.querySelectorAll(q)], T = window.__TAURI__;
 // without the app (in a browser) there is something to look at
-const demo = { settings: { provider: false, model: "", senses: "", engine: "", vendor: "openai", vendor_model: "gpt-5-mini", url: "https://api.openai.com/v1", careful: true, practice: false, background: false, agent_cursor: true, agent_cursor_ghost: true, web: true, sounds: true, listen: true, phone: false, key: "Alt+Space", update_auto: true, update_interval: "daily", update_channel: "stable" }, vendors: [{ id: "openai", name: "OpenAI", url: "https://api.openai.com/v1", model: "gpt-5-mini", needs_key: true }, { id: "ollama", name: "Ollama", url: "http://127.0.0.1:11434/v1", model: "qwen2.5vl", needs_key: false }], files: { model: "Not found yet", senses: "Not found yet", engine: "Found" }, has_key: false, web_key: false, accessibility: false, screen: true, mac: true, status: "The model is not on this computer yet" };
+const demo = { settings: { provider: false, model: "", senses: "", engine: "", vendor: "openai", vendor_model: "gpt-5-mini", url: "https://api.openai.com/v1", careful: true, practice: false, background: false, agent_cursor: true, agent_cursor_ghost: true, web: true, sounds: true, listen: true, speak: true, phone: false, key: "Alt+Space", update_auto: true, update_interval: "daily", update_channel: "stable", classifier: "", classifier_url: "", classifier_model: "", mem_screen: true }, vendors: [{ id: "openai", name: "OpenAI", url: "https://api.openai.com/v1", model: "gpt-5-mini", needs_key: true }, { id: "ollama", name: "Ollama", url: "http://127.0.0.1:11434/v1", model: "qwen2.5vl", needs_key: false }], files: { model: "Not found yet", senses: "Not found yet", engine: "Found" }, has_key: false, web_key: false, accessibility: false, screen: true, mac: true, status: "The model is not on this computer yet" };
+const demoLocalModels = { laya: { installed: false, progress: 0, size_mb: 843, runtime_ready: false, message: "Not downloaded" }, nanojev: { installed: false, progress: 0, size_mb: 2400, runtime_ready: false, message: "Not downloaded" } };
+demo.local_models = demoLocalModels;
+demo.model_download = { repo: "kareemgameel/Swooplet-Omni-2B", running: false, progress: 0, message: "", present: false, ready: false };
 const demoMemory = { available: true, paused: false, path: "~/Library/Application Support/app.swooplet.desktop/memory.json", memories: [
   { id: 3, kind: "rule", text: "Use Firefox as the browser, never Chrome", tags: ["browser", "firefox"], created: Date.now() / 1000 - 5 * 86400, last_used: Date.now() / 1000, uses: 6 },
   { id: 2, kind: "preference", text: "Answers in Egyptian Arabic when I write in Arabic", tags: ["language"], created: Date.now() / 1000 - 6 * 86400, last_used: Date.now() / 1000, uses: 3 },
@@ -10,6 +13,10 @@ const demoMemory = { available: true, paused: false, path: "~/Library/Applicatio
 function demoCall(name, args) {
   if (name === "settings") return demo;
   if (name === "test") return 0.42;
+  if (name === "local_model_status") return demoLocalModels;
+  if (name === "local_model_download") { demoLocalModels[args.kind].progress = 0.35; return demoLocalModels; }
+  if (name === "local_model_use") return { url: args.kind === "laya" ? "http://127.0.0.1:8000" : "http://127.0.0.1:8765", message: "Started local model" };
+  if (name === "download_model") { demo.model_download.running = true; demo.model_download.message = "Downloading from Hugging Face…"; return demo.model_download; }
   if (name === "memory_export") return "~/Downloads/swooplet-memory.json";
   if (!name.startsWith("memory_")) return null;
   const m = demoMemory;
@@ -32,8 +39,8 @@ async function load() {
   for (const b of all(".ask")) { const ok = d[b.dataset.permission]; b.disabled = ok; b.textContent = ok ? "Allowed" : "Allow"; }
   for (const f of all("[data-file]")) f.textContent = d.files[f.dataset.file];
   if (!$("vendor").options.length) $("vendor").append(...vendors.map((v) => new Option(v.name, v.id)));
-  for (const k of ["vendor", "vendor_model", "url"]) if (document.activeElement !== $(k)) $(k).value = s[k];
-  for (const k of ["careful", "background", "agent_cursor", "web", "practice", "sounds", "listen", "phone", "update_auto"]) $(k).checked = s[k];
+  for (const k of ["vendor", "vendor_model", "url", "classifier", "classifier_url", "classifier_model"]) if (document.activeElement !== $(k) && $(k)) $(k).value = s[k] || "";
+  for (const k of ["careful", "background", "agent_cursor", "web", "practice", "sounds", "listen", "speak", "phone", "update_auto"]) $(k).checked = s[k];
   for (const k of ["update_interval", "update_channel"]) $(k).value = s[k];
   updates(d.updates);
   for (const r of all("[name=provider]")) r.checked = (r.value === "other") === s.provider;
@@ -45,12 +52,20 @@ async function load() {
   $("phone_more").hidden = !s.phone; if (!s.phone) code(null);
   $("web_more").hidden = !s.web; $("web_key").textContent = d.web_key ? "Saved in the keychain. Your questions go to Brave Search" : "Without a key, Swooplet searches Wikipedia";
   $("key").textContent = s.key.replace("Alt", d.mac ? "⌥ Option" : "Alt").replace(/\+/g, " + ");
+  renderLocalModels(d.local_models || {});
+  renderModelDownload(d.model_download || {});
+  $("model_meta").textContent = d.status || "";
+  $("classifier_meta").textContent = !s.classifier ? "Built-in · local" : s.classifier === "laya" ? "Laya · local" : s.classifier === "nanojev" ? "NanoJev · local" : "Open model";
+  $("iphone_meta").textContent = s.phone ? "On" : "Off";
+  $("language_meta").textContent = !s.language ? "Auto" : s.language === "ar" ? "العربية" : "English";
+  $("behaviour_meta").textContent = `${s.careful ? "Ask first" : "Fast"}${s.background ? " · background" : ""}`;
+  $("permissions_meta").textContent = (d.accessibility && d.screen) ? "Granted" : "Permission needed";
   loadMemory();
 }
 async function save(change) { try { await call("set_settings", { settings: { ...s, ...change } }); } catch (e) { say(e, true); } await load(); }
 function say(t, bad) { $("result").textContent = t; $("result").classList.toggle("bad", !!bad); }
 
-for (const k of ["careful", "background", "agent_cursor", "web", "practice", "sounds", "listen", "phone", "update_auto"]) $(k).onchange = () => save({ [k]: $(k).checked });
+for (const k of ["careful", "background", "agent_cursor", "web", "practice", "sounds", "listen", "speak", "phone", "update_auto"]) $(k).onchange = () => save({ [k]: $(k).checked });
 for (const k of ["update_interval", "update_channel"]) $(k).onchange = () => save({ [k]: $(k).value });
 $("update_check").onclick = async () => { $("update_status").textContent = "Checking for updates…"; await call("update_check"); if (!T) load(); };
 
@@ -58,6 +73,7 @@ $("update_check").onclick = async () => { $("update_status").textContent = "Chec
 function updates(u) {
   if (!u) return;
   const when = u.last_check ? ` · last checked ${new Date(u.last_check * 1000).toLocaleString()}` : "";
+  $("updates_meta").textContent = u.busy ? "Working…" : u.offers.length ? "Update ready" : "Up to date";
   $("update_status").innerHTML = "";
   const head = document.createElement("span");
   head.textContent = `Swooplet ${u.version}`;
@@ -91,7 +107,14 @@ function updates(u) {
 function code(svg) { $("phone_code").hidden = $("phone_new").hidden = !svg; $("phone_code").innerHTML = svg || ""; $("phone_show").textContent = svg ? "Hide code" : "Show code"; }
 async function newCode(fresh) { try { code(await call("phone_code", { fresh })); $("phone_hint").textContent = fresh ? "The old code no longer works. Scan this one" : "Whoever scans the code can control this computer"; } catch (e) { code(null); $("phone_hint").textContent = e; } }
 $("phone_show").onclick = () => ($("phone_code").hidden ? newCode(false) : code(null)); $("phone_new").onclick = () => newCode(true);
-for (const k of ["vendor_model", "url"]) $(k).onchange = () => save({ [k]: $(k).value.trim() });
+for (const k of ["vendor_model", "url", "classifier_url", "classifier_model"]) $(k).onchange = () => save({ [k]: $(k).value.trim() });
+$("classifier").onchange = () => {
+  const v = $("classifier").value;
+  const base = v === "laya" ? "http://127.0.0.1:8000" : v === "nanojev" ? "http://127.0.0.1:8765" : v === "openai" ? "http://127.0.0.1:11434/v1" : "";
+  const url = $("classifier_url").value.trim() || base;
+  $("classifier_url").value = url;
+  save({ classifier: v, classifier_url: url });
+};
 for (const r of all("[name=provider]")) r.onchange = () => save({ provider: r.value === "other" });
 $("vendor").onchange = () => { const v = vendors.find((v) => v.id === $("vendor").value); $("vendor_model").value = v.model; $("url").value = v.url; save({ vendor: v.id, vendor_model: v.model, url: v.url }); };
 for (const b of all("[data-pick]")) b.onclick = async () => { const p = await call("pick", { what: b.dataset.pick }); if (p) save({ [b.dataset.pick]: p }); };
@@ -103,7 +126,7 @@ $("key").onclick = () => { $("key").textContent = "Press the new keys"; const ta
   e.preventDefault(); if (e.key === "Escape") { removeEventListener("keydown", take); return load(); } if (["Alt", "Control", "Shift", "Meta"].includes(e.key)) return;
   const mods = [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.metaKey && "Super"].filter(Boolean); if (!mods.length) return; removeEventListener("keydown", take); save({ key: [...mods, e.code.replace(/^(Key|Digit)/, "")].join("+") });
 }; addEventListener("keydown", take); };
-addEventListener("focus", load); if (T) { T.event.listen("changed", load); T.event.listen("update", load); } load();
+addEventListener("focus", load); if (T) { T.event.listen("changed", load); T.event.listen("update", load); T.event.listen("local_model", (e) => { if (e.payload && e.payload.kind) { localModels[e.payload.kind] = e.payload.state || e.payload; renderLocalModels(localModels); } else load(); }); T.event.listen("model_download", (e) => renderModelDownload(e.payload || {})); } load();
 
 /** The displays the phone can be shown; only the chosen one is streamed. */
 function displays(d) {
@@ -122,6 +145,75 @@ $("lang").value = I18N.choice; $("lang").onchange = () => { I18N.choice = $("lan
 if (T) {
   call("ready").then((own) => own && Glass.use({ radius: 18, margin: 0 }));
   T.event.listen("behind", (e) => { const i = new Image(); i.onload = () => Glass.behind(i); i.src = e.payload; });
+}
+
+/** ---------- main Swooplet-Omni model from Hugging Face ---------- */
+function renderModelDownload(md) {
+  const status = $("model_download_status"), btn = $("model_download");
+  if (!status || !btn) return;
+  if (md.present) {
+    status.textContent = "Swooplet-Omni-2B is on this computer (pulled from Hugging Face)";
+    btn.textContent = "Download again"; btn.disabled = false;
+  } else if (md.running || (md.progress > 0 && md.progress < 1)) {
+    status.textContent = `${md.message || "Downloading from Hugging Face…"} · ${Math.round((md.progress || 0) * 100)}%`;
+    btn.textContent = "Downloading…"; btn.disabled = true;
+  } else if (md.error) {
+    status.textContent = md.error; btn.textContent = "Try again"; btn.disabled = false;
+  } else {
+    status.textContent = "Not on this computer yet · pulled on demand from Hugging Face";
+    btn.textContent = "Download"; btn.disabled = false;
+  }
+}
+if ($("model_download")) $("model_download").onclick = async () => {
+  $("model_download").disabled = true;
+  try { const r = await call("download_model"); renderModelDownload(r || {}); } catch (e) { $("model_download_status").textContent = String(e); $("model_download").disabled = false; }
+};
+
+/** ---------- local open-source models ---------- */
+let localModels = {};
+function renderLocalModels(lm) {
+  if (!lm || typeof lm !== "object") lm = {};
+  localModels = lm;
+  for (const kind of ["laya", "nanojev"]) {
+    const st = lm[kind] || {}, status = $("local_" + kind + "_status"), btn = $("local_" + kind + "_get"), use = $("local_" + kind + "_use");
+    if (!status || !btn) continue;
+    if (st.installed) {
+      status.textContent = `Downloaded locally${st.runtime_ready ? " · ready" : " · runtime setup pending"}${st.message ? " · " + st.message : ""}`;
+      btn.textContent = "Re-download"; btn.disabled = false;
+      if (use) use.disabled = false;
+    } else if (st.progress > 0 && st.progress < 1) {
+      status.textContent = `Downloading locally… ${Math.round(st.progress * 100)}%${st.message ? " · " + st.message : ""}`;
+      btn.textContent = "Downloading…"; btn.disabled = true;
+      if (use) use.disabled = true;
+    } else {
+      status.textContent = st.message && !st.installed && /fail|could not|error/i.test(st.message)
+        ? st.message
+        : (kind === "laya" ? "Not downloaded · 843 MB · runs locally on CPU" : "Not downloaded · 2.4 GB · 0.6B local model");
+      btn.textContent = "Download"; btn.disabled = false;
+      if (use) use.disabled = !st.installed;
+    }
+  }
+}
+async function getLocalModel(kind) {
+  const status = $("local_" + kind + "_status");
+  try {
+    status.textContent = "Starting local download…";
+    const res = await call("local_model_download", { kind });
+    renderLocalModels(res || {});
+  } catch (e) { status.textContent = String(e); renderLocalModels(localModels); }
+}
+async function useLocalModel(kind) {
+  try {
+    const r = await call("local_model_use", { kind });
+    const url = (r && r.url) || (kind === "laya" ? "http://127.0.0.1:8000" : "http://127.0.0.1:8765");
+    await save({ classifier: kind, classifier_url: url, classifier_model: "" });
+    say((r && r.message) || "Using the local model");
+  } catch (e) { say(String(e), true); }
+}
+for (const kind of ["laya", "nanojev"]) {
+  const b = $("local_" + kind + "_get"), u = $("local_" + kind + "_use");
+  if (b) b.onclick = () => getLocalModel(kind);
+  if (u) u.onclick = () => useLocalModel(kind);
 }
 
 /** ---------- memory ---------- */
@@ -154,7 +246,11 @@ function renderMemory() {
   $("mem_pause").checked = mem.paused;
   $("mem_pause").disabled = !mem.available;
   $("mem_count").textContent = !mem.available ? "Memory could not be opened on this computer"
-    : mem.paused ? `Paused · ${list.length} kept` : list.length ? `${list.length} remembered · corrections and preferences are learned on their own` : "Nothing yet · corrections and preferences are learned on their own";
+    : mem.paused ? `Paused · ${list.length} kept` : list.length ? `${list.length} remembered${mem.screen_learning ? " · screen learning on" : " · corrections and preferences are learned on their own"}` : `Nothing yet${mem.screen_learning ? " · screen learning on, waiting for a window" : " · corrections and preferences are learned on their own"}`;
+  $("mem_summary").textContent = !mem.available ? "Unavailable" : mem.paused ? `Paused · ${list.length} kept` : `${list.length} remembered${mem.screen_learning ? " · screen learning on" : ""}`;
+  $("mem_screen").checked = mem.screen_learning ?? true;
+  $("mem_screen").disabled = !mem.available;
+  $("mem_screen").onchange = () => save({ mem_screen: $("mem_screen").checked });
   $("mem_path").textContent = mem.path || "";
   $("mem_add_row").hidden = !mem.available;
   $("mem_clear").disabled = !list.length;
@@ -184,6 +280,7 @@ function memRow(e) {
     return row;
   }
   const chip = Object.assign(document.createElement("span"), { className: "mem-kind", textContent: e.kind });
+  chip.dataset.kind = e.kind;
   const body = document.createElement("div"); body.className = "mem-body";
   const meta = [e.tags.length ? e.tags.map((t) => "#" + t).join(" ") : "", memWhen(e.created), e.uses ? `used ${e.uses}×` : ""].filter(Boolean).join(" · ");
   body.append(Object.assign(document.createElement("span"), { className: "mem-text", textContent: e.text }),

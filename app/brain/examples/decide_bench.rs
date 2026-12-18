@@ -11,7 +11,7 @@
 //! whether Options::judge may default on.
 use std::time::Instant;
 use swooplet_brain::decide::{
-    BlockerAction, Decider, KeywordDecider, LocalDecider, Safety, cases, consent, intent, safety,
+    BlockerAction, Decider, OwnClassifier, LocalDecider, Safety, cases, consent, intent, safety,
 };
 use swooplet_brain::net::{Model, Stopper};
 use swooplet_brain::words::{ends, no, risky, yes};
@@ -188,7 +188,7 @@ fn main() {
         }
     }
     base.print();
-    run_gates("structured (no model)", &KeywordDecider).print();
+    run_gates("our classifier (no model)", &OwnClassifier).print();
     // Held-out spot checks, not tuned against: where lexical scoring ends.
     let stop = Stopper::default();
     for (label, ask) in [
@@ -200,7 +200,7 @@ fn main() {
     ] {
         println!(
             "  held-out safety {label:?}: want ask={ask} structured ask={} keyword ask={}",
-            safety(&KeywordDecider, label, "", &stop) == Safety::Ask,
+            safety(&OwnClassifier, label, "", &stop) == Safety::Ask,
             risky(label) || ends(label)
         );
     }
@@ -210,7 +210,7 @@ fn main() {
     ] {
         println!(
             "  held-out consent {said:?}: want {want:?} structured {:?}",
-            consent(&KeywordDecider, said, false, &stop)
+            consent(&OwnClassifier, said, false, &stop)
         );
     }
     match std::env::var("SWOOPLET_DECIDE_PORT")

@@ -194,6 +194,18 @@ impl Mind {
             Mind::Provider(p) => p.chat(WRITER, known(a)?, None, 800, stop, piece),
         }
     }
+    /// Natural conversation (greetings, questions, small talk): the main
+    /// model answers in its own words, with no action parsing and no
+    /// hardcoded replies.
+    pub fn reply(&self, a: &Ask, stop: &Stopper, piece: impl FnMut(&str) -> bool) -> Result<(), String> {
+        match self {
+            Mind::Local(m) => {
+                let (what, media) = Self::plain(m, a);
+                m.stream(&reply_prompt(&what), &media, 500, stop, piece)
+            }
+            Mind::Provider(p) => p.chat(REPLIER, known(a)?, None, 500, stop, piece),
+        }
+    }
     /// Answers a question about a picture of the screen.
     /// `before`: the question and answer just before this one.
     pub fn tell(&self, picture: String, a: &Ask, before: Option<(&str, &str)>, stop: &Stopper, piece: impl FnMut(&str) -> bool) -> Result<(), String> {

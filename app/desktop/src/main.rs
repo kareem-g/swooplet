@@ -1,13 +1,17 @@
 //! Swooplet: a small glass popup that does what you type or say.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod cursor;
+#[cfg(target_os = "linux")]
+mod cursor_native;
 mod engine;
 mod host;
 mod live;
+mod local_models;
 mod mic;
 mod phone;
 mod settings;
 mod sound;
+mod speak;
 
 use serde_json::{Value, json};
 use settings::Settings;
@@ -101,6 +105,8 @@ struct App {
     live: live::Live,
     /// the running request has its own panel
     panel: AtomicBool,
+    /// the panel is showing a blocker and waiting for the person's choice
+    blocked: AtomicBool,
     /// how tall the card last said it is, so it can follow the pill
     card_height: Mutex<f64>,
     /// web search, when it is switched on
@@ -212,16 +218,36 @@ fn room(app: &AppHandle) -> Option<(f64, f64, f64, f64)> {
 /// picture) to that put both at the top left of the leftmost display.
 fn pill_at(app: &AppHandle) -> Option<(i32, i32, i32, i32, f64)> {
     let (x, y, wide, high, k) = anchor(app)?;
-    Some((
+    let wanted = (
         ((x + (wide - PILL.0) / 2.0 - EDGE) * k).round() as i32,
         ((y + high - PILL.1 - PILL_LIFT - EDGE) * k).round() as i32,
         ((PILL.0 + 2.0 * EDGE) * k).round() as i32,
         ((PILL.1 + 2.0 * EDGE) * k).round() as i32,
-        k,
-    ))
+    );
+    // Once the pill is mapped, anchor the card to where it really is: a
+    // window manager may have resized or shifted it, and guessing height
+    // made the card overlap the pill in some sessions.
+    if let Some(w) = window(app, "pill") {
+        if w.is_visible().unwrap_or(false) {
+            if let (Ok(pos), Ok(size)) = (w.outer_position(), w.outer_size()) {
+                if size.width > 0 && size.height > 0 && size.width < 4000 && size.height < 600 {
+                    return Some((pos.x, pos.y, size.width as i32, size.height as i32, k));
+                }
+            }
+        }
+    }
+    Some((wanted.0, wanted.1, wanted.2, wanted.3, k))
 }
 fn place_pill(app: &AppHandle) {
-    if let (Some(w), Some((x, y, _, _, _))) = (window(app, "pill"), pill_at(app)) {
+    if let (Some(w), Some((x, y, pw, ph, _))) = (window(app, "pill"), pill_at(app)) {
+        // A GTK/WebKit session can map the hidden pill at a taller natural
+        // height before its requested size is applied; keep it compact.
+        let k = w.scale_factor().unwrap_or(1.0);
+        let want_w = ((PILL.0 + 2.0 * EDGE) * k).round() as u32;
+        let want_h = ((PILL.1 + 2.0 * EDGE) * k).round() as u32;
+        if w.is_visible().unwrap_or(false) && w.outer_size().is_ok_and(|z| z.width != want_w || z.height != want_h) {
+            let _ = w.set_size(LogicalSize::new(PILL.0 + 2.0 * EDGE, PILL.1 + 2.0 * EDGE));
+        }
         let _ = w.set_position(PhysicalPosition::new(x, y));
     }
     // the card belongs to the pill: if it is up, it moves with it
@@ -286,9 +312,9 @@ fn show(app: &AppHandle, w: &WebviewWindow, talk: bool) {
     let s = app.state::<App>();
     host::show(w, true);
     settle(app);
-    if s.mind.lock().unwrap().is_err() {
-        let _ = s.engine.send(()); // try again: the person may have changed something
-    }
+    // keep_engine owns starting/restarting the model. Asking it to restart
+    // here raced with the first start and could leave a long task without a
+    // model for a minute just after launch.
     talk_now(app, talk);
 }
 fn close(app: &AppHandle) {
@@ -366,9 +392,12 @@ fn open_settings(app: &AppHandle) {
             let _ = w.set_focus();
             return;
         }
-        // capture what is behind it before it shows, so the glass blurs the real desktop
+        // show cleanly: the settings panel uses its own frosted gradient
+        // (no stale desktop capture or vertical streak artifacts)
         place_settings(app);
-        glass_behind(app, &w, true);
+        let _ = w.show();
+        let _ = w.set_focus();
+        settle(app);
         return;
     }
     let mut b = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into())).title("Swooplet settings").inner_size(600.0, 700.0).min_inner_size(520.0, 420.0).visible(false);
@@ -383,8 +412,19 @@ fn open_settings(app: &AppHandle) {
         b = b.transparent(true).decorations(false).shadow(false);
     }
     if let Ok(w) = b.build() {
+        // Alt+F4 / WM close hides the settings page instead of destroying
+        // the transparent webview window (which can hit an X Render error).
+        let ww = w.clone();
+        w.on_window_event(move |e| {
+            if let WindowEvent::CloseRequested { api, .. } = e {
+                api.prevent_close();
+                let _ = ww.hide();
+            }
+        });
         place_settings(app);
-        glass_behind(app, &w, true);
+        let _ = w.show();
+        let _ = w.set_focus();
+        settle(app);
     }
 }
 /// Settings centred on the anchor display (the chosen one, else main),
@@ -397,34 +437,6 @@ fn place_settings(app: &AppHandle) -> Option<Rect> {
     let (px, py) = (x + (wide - sw) / 2.0, y + (high - sh) / 2.0);
     let _ = w.set_position(LogicalPosition::new(px, py));
     Some(Rect { x: px * k, y: py * k, w: sw * k, h: sh * k })
-}
-/// Sends the settings page a picture of what is behind it, then shows it. On the Mac the window
-/// material does the blur itself, so it just shows.
-fn glass_behind(app: &AppHandle, w: &WebviewWindow, show: bool) {
-    if cfg!(target_os = "macos") {
-        if show {
-            let _ = w.show();
-            let _ = w.set_focus();
-        }
-        return;
-    }
-    // the place it will really take, worked out from the anchor display:
-    // read back before its first show, a window reports 0,0 and the glass
-    // picture came from the top left of the leftmost display
-    let rect = place_settings(app);
-    let (app, w) = (app.clone(), w.clone());
-    std::thread::spawn(move || {
-        if let Some(r) = rect {
-            if let Some(b) = host::glimpse(r) {
-                let _ = app.emit_to("settings", "behind", format!("data:image/jpeg;base64,{b}"));
-            }
-        }
-        if show {
-            let _ = w.show();
-            let _ = w.set_focus();
-            settle(&app);
-        }
-    });
 }
 #[tauri::command]
 fn settings_hide(app: AppHandle) {
@@ -463,12 +475,14 @@ fn talk(app: AppHandle, on: bool) {
 #[tauri::command]
 fn stop(app: AppHandle, s: State<App>) {
     let t = Instant::now();
+    speak::hush();
     s.stop_all();
     log(format_args!("latency: stop->halt {} ms", t.elapsed().as_millis()));
     say(&app, "stopped", "Stopped");
 }
 /// The person said "stop", "never mind", "no wait" or something like it.
 fn halt(app: &AppHandle) {
+    speak::hush();
     let s = app.state::<App>();
     *s.halted.lock().unwrap() = Some(Instant::now());
     s.speaking.store(false, SeqCst);
@@ -611,6 +625,111 @@ fn settings_window(app: AppHandle) {
 fn folders(app: &AppHandle) -> (PathBuf, PathBuf) {
     (app.path().app_data_dir().unwrap_or_default().join("models"), app.path().resource_dir().unwrap_or_default())
 }
+
+// ---------- first-run model download from Hugging Face ----------
+#[derive(Clone, Default)]
+struct ModelDl {
+    running: bool,
+    progress: f64,
+    message: String,
+    error: String,
+}
+static MODEL_DL: std::sync::OnceLock<Mutex<ModelDl>> = std::sync::OnceLock::new();
+fn model_dl() -> &'static Mutex<ModelDl> {
+    MODEL_DL.get_or_init(|| Mutex::new(ModelDl::default()))
+}
+fn needs_model_download(app: &AppHandle, set: &Settings) -> bool {
+    if set.provider || !set.model.trim().is_empty() || !set.senses.trim().is_empty() {
+        return false;
+    }
+    let (folder, beside) = folders(app);
+    let [_, model, senses] = engine::look(&folder, &beside, set);
+    model.is_err() || senses.is_err()
+}
+fn model_download_json(app: &AppHandle) -> Value {
+    let st = { model_dl().lock().unwrap().clone() };
+    let (folder, beside) = folders(app);
+    let set = app.state::<App>().set();
+    let [_, model, senses] = engine::look(&folder, &beside, &set);
+    let present = model.is_ok() && senses.is_ok();
+    let mut message = if !st.error.is_empty() { st.error.clone() } else { st.message.clone() };
+    if !st.running && present { message = "Downloaded from Hugging Face".into(); }
+    json!({
+        "repo": update::MODEL_REPO,
+        "page": format!("https://huggingface.co/{}", update::MODEL_REPO),
+        "running": st.running,
+        "progress": if present { 1.0 } else { st.progress },
+        "message": message, "error": st.error, "present": present, "ready": present,
+    })
+}
+fn start_model_download(app: &AppHandle) {
+    {
+        let mut st = model_dl().lock().unwrap();
+        if st.running { return; }
+        *st = ModelDl { running: true, progress: 0.0, message: "Looking up the Swooplet model on Hugging Face…".into(), error: String::new() };
+    }
+    let _ = app.emit_to("settings", "model_download", model_download_json(app));
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let result: Result<(), String> = (|| {
+            let offer = update::Checker::default()
+                .model_offer(update::MODEL_REPO, "https://huggingface.co")?
+                .ok_or_else(|| "No Swooplet Omni model files were found on Hugging Face".to_string())?;
+            let (folder, _) = folders(&app);
+            std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+            let total: u64 = offer.files.iter().map(|f| f.size).sum();
+            let mut done_before = 0u64;
+            for f in &offer.files {
+                {
+                    let mut st = model_dl().lock().unwrap();
+                    st.message = format!("Downloading {} from Hugging Face…", f.name);
+                }
+                let _ = app.emit_to("settings", "model_download", model_download_json(&app));
+                let mut last_percent = u64::MAX;
+                let mut progress = |got: u64, size: u64| {
+                    let total_here = if size > 0 { size } else { f.size };
+                    let pct = if total > 0 { ((done_before + got.min(total_here)) as f64 / total as f64).min(1.0) } else { 0.0 };
+                    let whole = (pct * 100.0) as u64;
+                    if whole != last_percent {
+                        last_percent = whole;
+                        {
+                            let mut st = model_dl().lock().unwrap();
+                            st.progress = pct;
+                        }
+                        let _ = app.emit_to("settings", "model_download", model_download_json(&app));
+                    }
+                };
+                update::download(f, &folder, &mut progress)?;
+                done_before += f.size;
+            }
+            Ok(())
+        })();
+        {
+            let mut st = model_dl().lock().unwrap();
+            st.running = false;
+            match &result {
+                Ok(()) => { st.progress = 1.0; st.message = "Model downloaded from Hugging Face".into(); st.error.clear(); }
+                Err(e) => { st.error = e.clone(); st.message = format!("Download failed: {e}"); }
+            }
+        }
+        if let Err(e) = &result {
+            eprintln!("[model-download] {e}");
+        }
+        let _ = app.emit_to("settings", "model_download", model_download_json(&app));
+        let _ = app.emit_to("settings", "changed", ());
+        if result.is_ok() {
+            let s = app.state::<App>();
+            *s.mind.lock().unwrap() = Err("The model is starting".into());
+            let _ = s.engine.send(());
+        }
+    });
+}
+#[tauri::command(async)]
+fn download_model(app: AppHandle) -> Value {
+    start_model_download(&app);
+    model_download_json(&app)
+}
+
 #[tauri::command(async)]
 fn settings(app: AppHandle, s: State<App>) -> Value {
     let set = s.set();
@@ -628,6 +747,8 @@ fn settings(app: AppHandle, s: State<App>) -> Value {
         "web_key": set.web && !settings::load_key(settings::SEARCH).is_empty(),
         "has_key": set.provider && !settings::load_key(&set.vendor).is_empty(),
         "accessibility": sees, "screen": shoots, "mac": cfg!(target_os = "macos"), "status": status, "settings": set,
+        "local_models": local_models::all_status(&app),
+        "model_download": model_download_json(&app),
         "displays": displays(&app), "chosen": chosen_display(&app, &set.display), "updates": update_json(&app),
     })
 }
@@ -645,6 +766,7 @@ fn set_settings(app: AppHandle, s: State<App>, settings: Settings) -> Result<(),
     settings.save(&s.file)?;
     let mind = |s: &Settings| (s.provider, s.model.clone(), s.senses.clone(), s.engine.clone(), s.vendor.clone(), s.vendor_model.clone(), s.url.clone());
     let (other, web, phone, display) = (mind(&settings) != mind(&old), settings.web != old.web, settings.phone != old.phone, settings.display.clone());
+    let cursor_off = old.agent_cursor && !settings.agent_cursor;
     *s.settings.lock().unwrap() = settings;
     if web {
         web_search(&s);
@@ -655,6 +777,10 @@ fn set_settings(app: AppHandle, s: State<App>, settings: Settings) -> Result<(),
     if display != old.display {
         host::choose_display(&display);
         s.phones.tell("displays", displays_payload(&app));
+    }
+    #[cfg(target_os = "linux")]
+    if cursor_off {
+        cursor_native::hide();
     }
     if other {
         *s.mind.lock().unwrap() = Err("The model is starting".into());
@@ -712,6 +838,10 @@ fn web_search(s: &App) {
 fn test(s: State<App>) -> Result<f64, String> {
     let m = s.mind.lock().unwrap().clone();
     m?.test()
+}
+#[tauri::command(async)]
+fn speak_test(app: AppHandle) {
+    speak::say(&app, "Hello, I am Swooplet. This is the Kokoro af heart voice speaking locally on your computer.");
 }
 
 
@@ -1106,7 +1236,13 @@ struct Popup(AppHandle);
 impl Popup {
     /// The panel stays for questions and long tasks; after anything else the old one goes away.
     fn panel_ends(&self) {
-        if self.0.state::<App>().panel.swap(false, SeqCst) {
+        let s = self.0.state::<App>();
+        // A blocker needs an answer: keep its explanation and choices up,
+        // even while the pill already says what is in the way.
+        if s.blocked.load(SeqCst) {
+            return;
+        }
+        if s.panel.swap(false, SeqCst) {
             show_all(&self.0, "card", "end", json!(null));
         } else if let Some(c) = window(&self.0, "card") {
             let _ = c.hide();
@@ -1127,6 +1263,13 @@ impl Tell for Popup {
         if kind == Kind::Sorry {
             self.panel_ends();
             chime(&self.0, Cue::Sorry);
+        } else if self.0.state::<App>().blocked.swap(false, SeqCst) {
+            // a new command took over: the old blocker card is no longer true
+            if let Some(c) = window(&self.0, "card") {
+                let _ = c.hide();
+            }
+            self.0.state::<App>().panel.store(false, SeqCst);
+            let _ = self.0.emit_to("pill", "panel", false);
         }
     }
     /// The answer comes from the buttons, the keyboard or the voice. No answer means no.
@@ -1141,12 +1284,15 @@ impl Tell for Popup {
         self.confirm_inner(&verdict.text, Some(verdict))
     }
     fn answer(&self, text: &str, finished: bool) {
+        self.0.state::<App>().blocked.store(false, SeqCst);
         if finished {
             log(format_args!("answer: {text}"));
+            speak::say(&self.0, text);
         }
         show_all(&self.0, "card", "answer", json!({"text": text, "finished": finished}));
     }
     fn plan(&self, ask: &str, steps: &[String]) {
+        self.0.state::<App>().blocked.store(false, SeqCst);
         self.0.state::<App>().panel.store(true, SeqCst);
         let _ = self.0.emit_to("pill", "panel", true);
         show_all(&self.0, "card", "card", json!({"ask": ask, "steps": steps}));
@@ -1176,7 +1322,19 @@ impl Tell for Popup {
         show_all(&self.0, "pill", "remembered", json!({"id": id, "text": text}));
         let _ = self.0.emit_to("settings", "changed", ());
     }
+    fn blocked(&self, why: &str, options: &[String]) {
+        let s = self.0.state::<App>();
+        s.blocked.store(true, SeqCst);
+        s.panel.store(true, SeqCst);
+        let _ = self.0.emit_to("pill", "panel", true);
+        // Show the explanation and real choices on the card; tapping an
+        // option sends its label as the next request, which resumes the
+        // stopped task at its checkpoint.
+        log(format_args!("blocked: {why} | options: {}", options.join(", ")));
+        show_all(&self.0, "card", "blocked", json!({"why": why, "options": options}));
+    }
     fn done(&self, did: &[String], seconds: f64) {
+        self.0.state::<App>().blocked.store(false, SeqCst);
         self.panel_ends();
         log(format_args!("done: {} ({seconds:.3} s)", did.join(", ")));
         show_all(&self.0, "pill", "pill", json!({"state": "done", "text": did.join(", "), "seconds": seconds}));
@@ -1224,6 +1382,7 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
         let job = jobs.recv_timeout(Duration::from_millis(600));
         let set = s.set();
         brain.options = Options { careful: set.careful, practice: set.practice, language: set.language.clone(), judge: false };
+        brain.classifier = set.classifier();
         brain.web = s.web.lock().unwrap().clone();
         match job {
             Ok(Job::Type(_, _, round) | Job::Hear(_, _, round) | Job::Follow(_, _, round)) if round != s.round() => {} // stopped before it began
@@ -1332,6 +1491,35 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
         }
     }
 }
+/// A step that stopped making progress is cancelled by the watchdog, so a
+/// hung model call or desktop call can never freeze the popup forever. The
+/// stop button still works at any moment; this is the safety net for when
+/// nobody is watching. Override the budget with SWOOPLET_STEP_TIMEOUT (s).
+fn watch_steps(app: AppHandle) {
+    let limit_ms = std::env::var("SWOOPLET_STEP_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v >= 5)
+        .unwrap_or(75)
+        * 1000;
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let stalled = {
+            let s = app.state::<App>();
+            s.stopper.busy() && s.stopper.stalled_ms() > limit_ms
+        };
+        if !stalled {
+            continue;
+        }
+        let s = app.state::<App>();
+        eprintln!("[watchdog] step made no progress for {} ms; stopping it", limit_ms);
+        *s.halted.lock().unwrap() = Some(Instant::now());
+        s.stop_all();
+        say(&app, "sorry", "Stopped: that step took too long. Say \"continue\" to resume where it stopped");
+        chime(&app, Cue::No);
+    }
+}
+
 /// A task ended early. What the person sees next depends on why.
 fn stopped(app: &AppHandle) {
     let s = app.state::<App>();
@@ -1545,6 +1733,20 @@ fn phone_code(s: State<App>, fresh: bool) -> Result<String, String> {
     let code = qrcode::QrCode::new(phone::link(&k, &computer_name())).map_err(|e| e.to_string())?;
     Ok(code.render::<qrcode::render::svg::Color>().min_dimensions(220, 220).build())
 }
+// ---------- local open-source models ----------
+#[tauri::command(async)]
+fn local_model_download(app: AppHandle, kind: String) -> Result<Value, String> {
+    local_models::start_download(&app, &kind)
+}
+#[tauri::command(async)]
+fn local_model_status(app: AppHandle) -> Value {
+    local_models::all_status(&app)
+}
+#[tauri::command(async)]
+fn local_model_use(app: AppHandle, kind: String) -> Result<Value, String> {
+    local_models::use_model(&app, &kind)
+}
+
 // ---------- memory ----------
 
 /// The memories as the settings page and the phone show them.
@@ -1555,9 +1757,10 @@ fn memory_payload(s: &App) -> Value {
             let mut v = m.snapshot();
             v["available"] = json!(true);
             v["path"] = json!(m.path().display().to_string());
+            v["screen_learning"] = json!(s.set().mem_screen && !m.paused());
             v
         }
-        None => json!({"available": false, "paused": false, "memories": [], "path": ""}),
+        None => json!({"available": false, "paused": false, "screen_learning": false, "memories": [], "path": ""}),
     }
 }
 /// After a change: the phones and the settings page hear about it, and
@@ -1710,6 +1913,23 @@ fn from_phone(app: &AppHandle, id: u64, g: phone::Got) {
             let (px, py) = tap_point(app, x, y);
             let _ = s.jobs.send(Job::Control(Act::Click(How::Click, Spot::At(px, py))));
         }
+        Got::Move(x, y) => {
+            let (px, py) = tap_point(app, x, y);
+            let _ = s.jobs.send(Job::Control(Act::Move(Spot::At(px, py))));
+        }
+        Got::Double(x, y) => {
+            let (px, py) = tap_point(app, x, y);
+            let _ = s.jobs.send(Job::Control(Act::Click(How::Double, Spot::At(px, py))));
+        }
+        Got::Right(x, y) => {
+            let (px, py) = tap_point(app, x, y);
+            let _ = s.jobs.send(Job::Control(Act::Click(How::Right, Spot::At(px, py))));
+        }
+        Got::Drag(x1, y1, x2, y2) => {
+            let (ax, ay) = tap_point(app, x1, y1);
+            let (bx, by) = tap_point(app, x2, y2);
+            let _ = s.jobs.send(Job::Control(Act::Drag(Spot::At(ax, ay), Spot::At(bx, by))));
+        }
         Got::Type(t) => {
             let _ = s.jobs.send(Job::Control(Act::Type(t, false)));
         }
@@ -1753,6 +1973,9 @@ fn from_phone(app: &AppHandle, id: u64, g: phone::Got) {
 pub(crate) fn cursor_event(app: &AppHandle, e: &cursor::CursorEvent) {
     let s = app.state::<App>();
     if !s.set().agent_cursor { return; }
+    #[cfg(target_os = "linux")]
+    cursor_native::send(e.clone());
+    #[cfg(not(target_os = "linux"))]
     for label in app.webview_windows().keys().filter(|l| l.starts_with("cursor-")) {
         let _ = app.emit_to(label, "cursor", e.json());
     }
@@ -1767,7 +1990,7 @@ pub(crate) fn cursor_event(app: &AppHandle, e: &cursor::CursorEvent) {
 fn build(app: &AppHandle) -> tauri::Result<()> {
     for (name, title, page, size) in [("pill", "Swooplet", "pill.html", PILL), ("card", "Swooplet answer", "card.html", (CARD.0, 120.0))] {
         let mut b = WebviewWindowBuilder::new(app, name, WebviewUrl::App(page.into())).title(title).inner_size(size.0 + 2.0 * EDGE, size.1 + 2.0 * EDGE);
-        b = b.decorations(false).transparent(true).always_on_top(true).skip_taskbar(true).visible_on_all_workspaces(true).resizable(name == "card" && cfg!(target_os = "linux")).visible(false).focused(false).accept_first_mouse(true).shadow(cfg!(target_os = "macos"));
+        b = b.decorations(false).transparent(true).always_on_top(true).skip_taskbar(true).visible_on_all_workspaces(true).resizable(cfg!(target_os = "linux")).visible(false).focused(false).accept_first_mouse(true).shadow(cfg!(target_os = "macos"));
         #[cfg(target_os = "macos")]
         {
             use tauri::window::{Effect, EffectState, EffectsBuilder};
@@ -1789,9 +2012,13 @@ fn build(app: &AppHandle) -> tauri::Result<()> {
     gtk::prelude::WidgetExt::realize(&d.gtk_window()?); // a window that was never shown can't let clicks through yet
     d.set_ignore_cursor_events(true)?;
     host::float(&d);
-    // The glass agent cursor: one click-through overlay per display,
-    // exactly covering it, told its own rect so it can localise events
-    // (main at 1920,0 included). It never takes focus or clicks.
+    // The glass agent cursor: one click-through overlay per display.
+    // Linux draws it with native GTK/Cairo (transparent WebKitGTK windows
+    // accumulated old pixels and left ghost rings/labels); other platforms
+    // keep the shared web overlay.
+    #[cfg(target_os = "linux")]
+    cursor_native::init(app);
+    #[cfg(not(target_os = "linux"))]
     for disp in host::displays(app) {
         let (x, y, w, h) = (disp["x"].as_f64().unwrap_or(0.0), disp["y"].as_f64().unwrap_or(0.0), disp["w"].as_f64().unwrap_or(0.0), disp["h"].as_f64().unwrap_or(0.0));
         if w <= 0.0 || h <= 0.0 { continue; }
@@ -1801,8 +2028,6 @@ fn build(app: &AppHandle) -> tauri::Result<()> {
             .title("Swooplet cursor").decorations(false).transparent(true).always_on_top(true)
             .skip_taskbar(true).visible_on_all_workspaces(true).focused(false).shadow(false)
             .position(x, y).inner_size(w, h).build()?;
-        #[cfg(target_os = "linux")]
-        gtk::prelude::WidgetExt::realize(&cw.gtk_window()?);
         cw.set_ignore_cursor_events(true)?;
         host::float(&cw);
         let _ = cw.show();
@@ -1837,6 +2062,62 @@ fn build(app: &AppHandle) -> tauri::Result<()> {
         });
     }
     Ok(())
+}
+
+/// Continuous screen learning: watches the front app and window while
+/// Swooplet runs (24/7 in the tray or popup), until the person switches it
+/// off in Settings or presses Pause memory. Only stable app + cleaned window
+/// titles are stored, filtered for secrets and sensitive windows; a quick
+/// change (Alt-Tab flip) is ignored until the same screen is seen twice.
+fn screen_learner(app: AppHandle) {
+    // One reader on this thread; it never exits, so learning runs 24/7 while
+    // Swooplet lives in the tray or popup, until Settings or Pause stops it.
+    let computer = host::Computer::new(app.clone());
+    let mut last_key = String::new();
+    let mut last_saved_key = String::new();
+    loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let s = app.state::<App>();
+        if !s.set().mem_screen {
+            last_key.clear();
+            last_saved_key.clear();
+            continue;
+        }
+        let Some(mem) = s.memory.clone() else { continue };
+        if mem.lock().unwrap().paused() {
+            last_key.clear();
+            last_saved_key.clear();
+            continue;
+        }
+        let Some(scr) = computer.screen() else { continue };
+        let app_name = scr.app.trim().to_string();
+        let title = scr.title.trim().to_string();
+        if app_name.is_empty() && title.is_empty() {
+            continue;
+        }
+        let key = format!("{app_name}\n{title}");
+        // Wait until the same window has been in front for two polls, so
+        // Alt-Tab flipping and popup focus never becomes a memory.
+        if key != last_key {
+            last_key = key;
+            continue;
+        }
+        if key == last_saved_key {
+            continue;
+        }
+        log(format_args!("screen learner: front app {app_name:?} title {title:?}"));
+        let res = mem.lock().unwrap().learn_from_screen(&app_name, &title);
+        if let Ok(Some(_)) = res {
+            last_saved_key = key;
+            let v = memory_payload(&s);
+            s.phones.tell("memory", &v);
+            let _ = app.emit_to("settings", "changed", ());
+        } else if res.is_ok() {
+            // Filtered as sensitive/blank: remember that we decided it, until
+            // the front window changes, so we do not retry every 5 seconds.
+            last_saved_key = last_key.clone();
+        }
+    }
 }
 
 fn main() {
@@ -1896,7 +2177,7 @@ fn main() {
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _, e| key(app, e.state == ShortcutState::Pressed)).build())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![ready, submit, talk, stop, reply, hide, rest, card_size, pen_done, drawn, settings_window, settings_hide, settings, set_settings, save_key, pick, permission, test, open_page, phone_code, memory_list, memory_add, memory_edit, memory_forget, memory_clear, memory_pause, memory_export, update_check, update_act, update_rollback])
+        .invoke_handler(tauri::generate_handler![ready, submit, talk, stop, reply, hide, rest, card_size, pen_done, drawn, settings_window, settings_hide, settings, set_settings, save_key, pick, permission, test, open_page, phone_code, local_model_download, local_model_status, local_model_use, download_model, speak_test, memory_list, memory_add, memory_edit, memory_forget, memory_clear, memory_pause, memory_export, update_check, update_act, update_rollback])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -1935,7 +2216,7 @@ fn main() {
                     show_all(&pill, "pill", "pill", json!({"state": "hear", "text": w.text, "guess": w.guess}));
                 }
             });
-            app.manage(App { live, talk, round: AtomicU64::new(0), halted: Mutex::default(), speech_at: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), memory, panel: AtomicBool::new(false), card_height: Mutex::new(120.0), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, updates: Mutex::new(updates), update_file, updating: AtomicBool::new(false), mind: Mutex::new(Err("The model is starting".into())) });
+            app.manage(App { live, talk, round: AtomicU64::new(0), halted: Mutex::default(), speech_at: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), memory, panel: AtomicBool::new(false), blocked: AtomicBool::new(false), card_height: Mutex::new(120.0), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, updates: Mutex::new(updates), update_file, updating: AtomicBool::new(false), mind: Mutex::new(Err("The model is starting".into())) });
             let h = app.handle().clone();
             // Default display is the MAIN one everywhere (agent vision,
             // phone stream, Settings, iOS). One-time migration: an old
@@ -1987,8 +2268,22 @@ fn main() {
                 phone::serve(s.phones.clone(), phone::PORT, move |id, g| from_phone(&to, id, g), move || host::glance(&chosen_display(&look, &look.state::<App>().set().display)), |_| log(format_args!("phone: waiting")));
             });
             std::thread::spawn(move || follow(d, talk_rx));
+            let wd = h.clone();
+            std::thread::spawn(move || watch_steps(wd));
             let u = h.clone();
             std::thread::spawn(move || watch_updates(u));
+            let sl = h.clone();
+            std::thread::spawn(move || screen_learner(sl));
+            let lm = h.clone();
+            std::thread::spawn(move || local_models::autostart(&lm));
+            let md = h.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(2));
+                let set = md.state::<App>().set();
+                if needs_model_download(&md, &set) {
+                    start_model_download(&md);
+                }
+            });
             if offer_rollback {
                 let u = h.clone();
                 std::thread::spawn(move || {

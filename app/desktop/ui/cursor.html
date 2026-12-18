@@ -6,15 +6,10 @@
 <link rel="stylesheet" href="cursor.css">
 </head>
 <body>
-<!-- One of these windows per display, exactly covering it, always click-through.
-     Visual only: the pill/card already say what is happening, so this is aria-hidden. -->
-<svg id="fx" aria-hidden="true"></svg>
-<div id="orb" aria-hidden="true" hidden>
-  <span id="core"></span>
-  <span id="dots"><i></i><i></i><i></i></span>
-  <svg id="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9.5 12 4l6 5.5M6 14.5 12 20l6-5.5"/></svg>
-</div>
-<div id="chip" aria-hidden="true" hidden></div>
+<!-- One window per display, exactly covering it, always click-through.
+     Everything is drawn on one transparent canvas cleared every frame, so
+     moved glyphs and changed labels never leave stale pixels behind. -->
+<canvas id="wipe" aria-hidden="true"></canvas>
 <script src="cursor-core.js"></script>
 <script src="cursor.js"></script>
 </body>

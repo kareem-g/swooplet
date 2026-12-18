@@ -1,21 +1,22 @@
-//! Typed decisions, Jev-style, without leaving the computer.
+//! Our own open, local classification layer (clean-room, no hosted Jev dependency).
 //!
-//! Jev (TypeSafe's hosted "System One" model) takes a piece of state plus
-//! typed questions — Choice (pick one label), Noul (yes/no), Score (place on
-//! an ordered scale) — and returns probabilities and a confidence, never
-//! prose. This module is the same shape over what Swooplet already has:
+//! The shape is deliberately narrow: a state (screen labels, what the person
+//! said) plus typed questions — Choice (pick one id), Noul (yes/no), Score
+//! (ordered level) — and calibrated probabilities with a confidence, never
+//! prose. Three interchangeable deciders implement [`Decider`]:
 //!
-//! - [`LocalDecider`]: the 2B model already running in llama-server. One
-//!   generated token per question; the label probabilities are read straight
-//!   out of that token's top logprobs (`n_probs`), the same trick `net::sure`
-//!   uses for click positions. No extra download, no text to parse.
-//! - [`KeywordDecider`]: deterministic structured scoring (word overlap
-//!   against each option's description). The fallback when there is no local
-//!   model, and the baseline the bench measures against.
-//! - [`JevDecider`]: the hosted API, **off by default**, only with the
-//!   person's own key. See [`PRIVACY_WARNING`]. It speaks the same
-//!   `/v1/systemone` shape, so a self-hosted compatible server (simple-jev,
-//!   OpenJev, …) can be pointed at instead by changing the base address.
+//! - [`OwnClassifier`]: our own deterministic
+//!   multilingual feature classifier. It folds scripts/diacritics, matches
+//!   stems and long prefixes, weighs option descriptions, and produces
+//!   calibrated softmax probabilities. Microseconds, zero downloads, no
+//!   network; used by the safety gates even when no model is loaded.
+//! - [`LocalDecider`]: the open local 2B model already running in
+//!   llama-server (llama.cpp). One token per question, probabilities read
+//!   from top logprobs; optional option-order ensemble reduces letter bias.
+//! - [`OpenModelDecider`]: any self-hosted OpenAI-compatible open model
+//!   (Ollama, LM Studio, vLLM, llama.cpp) using one-token letter logprobs.
+//!   Off by default and only pointed at a server the person configures; it
+//!   sends nothing anywhere on its own.
 //!
 //! The model never has the last word. The domain gates below
 //! ([`safety`], [`consent`], [`blocker`], [`intent`], [`progress`]) run the
@@ -25,13 +26,15 @@
 //! "ask / abstain", not as a guess.
 
 use crate::net::{Model, Stopper};
+use crate::dialog::norm as fold;
 use crate::words::{ends, risky, safe};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-/// Shown wherever the hosted provider can be switched on. The state sent for
-/// judging is screen text and what the person said, so this is not fine print.
-pub const PRIVACY_WARNING: &str = "Judging with Jev sends the text being judged — screen labels, dialog text and what you said — to TypeSafe's servers (api.typesafe.ai, US) with your own API key. It is off unless you turn it on. The local judge sends nothing anywhere.";
+/// Shown wherever an open self-hosted model decider can be configured.
+/// The state judged is screen labels and what the person said; our own
+/// classifier and the local 2B never leave this computer.
+pub const OPEN_MODEL_NOTE: &str = "Open model judging is off by default. When enabled, it talks only to the self-hosted OpenAI-compatible server the person configured (for example Ollama, LM Studio, vLLM or llama.cpp on this computer). Our own feature classifier and the local 2B model send nothing anywhere.";
 
 /// A decision may be acted on without asking only at or above these bars.
 /// `coverage` is how much of the model's probability mass landed on the
@@ -291,7 +294,7 @@ pub fn rank(
 pub struct LocalDecider {
     pub model: Model,
     /// Also ask with the options reversed and average (kills letter-order
-    /// bias, the AnyJev trick). Doubles the cost; disagreement forces Review.
+    /// bias). Doubles the cost; disagreement forces Review.
     pub ensemble: bool,
 }
 const LETTERS: [&str; 10] = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"];
@@ -388,14 +391,35 @@ impl Decider for LocalDecider {
 
 // ---------- deterministic structured scoring ----------
 
+/// Fold Latin diacritics too (Spanish, French, German, Italian…), on top of
+/// `dialog::norm`'s case/Arabic/Turkish folding. Keyword scoring must treat
+/// "sí" and "si", "Löschen" and "loschen" as the same evidence.
+fn fold_latin(s: &str) -> String {
+    s.chars().map(|c| match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+        'è' | 'é' | 'ê' | 'ë' => 'e',
+        'ì' | 'í' | 'î' | 'ï' => 'i',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' => 'u',
+        'ñ' => 'n', 'ç' => 'c', 'ý' | 'ÿ' => 'y', 'ß' => 's', 'æ' => 'a', 'œ' => 'o',
+        c => c,
+    }).collect()
+}
+
 fn content_words(s: &str) -> Vec<String> {
-    const STOP: [&str; 24] = [
+    // Multilingual function words: the lexical baseline must not treat
+    // "de/la/der/die/und/ve/في/على" as evidence for a label.
+    const STOP: [&str; 68] = [
         "the", "a", "an", "is", "are", "to", "of", "and", "or", "it", "this", "that", "with",
         "for", "on", "in", "does", "do", "what", "which", "one", "thing", "person", "state",
+        "le", "la", "les", "un", "une", "et", "de", "du", "des", "pour", "dans", "ce", "cette",
+        "el", "los", "las", "una", "y", "por", "para", "con", "que",
+        "der", "die", "das", "und", "mit", "fur", "ein", "eine", "nicht",
+        "ve", "bir", "bu", "ile", "icin", "veya", "من", "في", "على", "الى", "او", "هذا", "هذه",
     ];
-    s.to_lowercase()
+    fold_latin(&fold(s))
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() >= 2 && !STOP.contains(w))
+        .filter(|w| w.chars().count() >= 2 && !STOP.contains(w))
         .map(|w| {
             w.strip_suffix('s')
                 .filter(|_| w.len() > 3 && !w.ends_with("ss"))
@@ -405,13 +429,22 @@ fn content_words(s: &str) -> Vec<String> {
         .collect() // share/shares, cookie/cookies
 }
 
+/// One token matches another when equal, or when both share a long stem
+/// ("share"/"shares", "location"/"locations", Arabic suffix forms).
+fn token_hit(want: &str, have: &str) -> bool {
+    want == have
+        || (want.chars().count() >= 4 && have.starts_with(want))
+        || (have.chars().count() >= 4 && want.starts_with(have))
+}
+
 /// Scores each option by how many of its description's content words appear
 /// in the state. No model, no network, microseconds — and only as good as
 /// the descriptions, which is why the gates give it rich ones.
-pub struct KeywordDecider;
-impl Decider for KeywordDecider {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OwnClassifier;
+impl Decider for OwnClassifier {
     fn name(&self) -> &str {
-        "keyword scoring"
+        "own multilingual classifier"
     }
     fn ask(
         &self,
@@ -428,7 +461,7 @@ impl Decider for KeywordDecider {
                 .iter()
                 .map(|(id, desc)| {
                     let want = content_words(&format!("{id} {desc}"));
-                    want.iter().filter(|w| words.contains(w)).count() as f64
+                    want.iter().filter(|w| words.iter().any(|s| token_hit(w, s))).count() as f64
                 })
                 .collect();
             // No overlap at all is not evidence: uniform, coverage 0, Review.
@@ -446,126 +479,351 @@ impl Decider for KeywordDecider {
     }
 }
 
-// ---------- the hosted Jev API, off by default ----------
+// ---------- self-hosted open models (OpenAI-compatible), off by default ----------
 
-/// TypeSafe's Jev, or any server speaking the same `/v1/systemone` shape
-/// (a self-hosted simple-jev / OpenJev). Constructing one does nothing;
-/// it answers only when `enabled` and a key are both set, which only the
-/// person's own settings may do. Nothing in the app enables it today.
+/// Any open model served by a local OpenAI-compatible endpoint (Ollama,
+/// LM Studio, vLLM, llama.cpp). It asks one letter per question and reads
+/// the probability of the offered letters from the response logprobs.
+/// Constructing it does nothing; it answers only when `enabled` is true.
+/// Nothing in the app enables it automatically: it is for people who want
+/// to point classification at their own open-source model.
 #[derive(Clone, Default)]
-pub struct JevDecider {
+pub struct OpenModelDecider {
     pub enabled: bool,
-    pub key: String,
-    /// Default `https://api.typesafe.ai`; point at a local compatible
-    /// server to keep the state on this computer.
+    /// e.g. http://127.0.0.1:11434/v1 (Ollama) or http://127.0.0.1:1234/v1
     pub base: String,
     pub model: String,
+    /// optional for local servers; never logged
+    pub api_key: String,
 }
-impl JevDecider {
-    pub fn new(key: &str) -> Self {
-        JevDecider {
+impl OpenModelDecider {
+    pub fn new(base: &str, model: &str, key: &str) -> Self {
+        OpenModelDecider {
             enabled: false,
-            key: key.trim().into(),
-            base: "https://api.typesafe.ai".into(),
-            model: "jev-latest".into(),
+            base: base.trim().trim_end_matches('/').into(),
+            model: model.trim().into(),
+            api_key: key.trim().into(),
         }
     }
-    fn body(&self, state: &str, questions: &[(String, Question)]) -> Value {
-        let mut qs = serde_json::Map::new();
-        for (name, q) in questions {
-            let v = match q {
-                Question::Choice {
-                    instructions,
-                    criteria,
-                } => {
-                    json!({"type": "choice", "instructions": instructions, "criteria": criteria.iter().map(|(id, d)| (id.clone(), json!(d))).collect::<serde_json::Map<_, _>>()})
-                }
-                Question::Noul { instructions } => {
-                    json!({"type": "noul", "instructions": instructions})
-                }
-                Question::Score {
-                    instructions,
-                    levels,
-                } => json!({"type": "score", "instructions": instructions, "criteria": levels}),
-            };
-            qs.insert(name.clone(), v);
-        }
-        json!({"state": state, "model": self.model, "questions": qs})
+    fn messages(state: &str, q: &Question, order: &[usize]) -> Vec<Value> {
+        let options = q.options();
+        let list: Vec<String> = order
+            .iter()
+            .enumerate()
+            .map(|(slot, &i)| format!("{}: {} — {}", LETTERS[slot], options[i].0, options[i].1))
+            .collect();
+        vec![
+            json!({"role": "system", "content": "You are a classifier. Answer with exactly one letter and no other words."}),
+            json!({"role": "user", "content": format!("{}\n\nQuestion: {}\n{}\nAnswer with one letter.", safe(state), safe(q.instructions()), list.join("\n"))}),
+        ]
     }
-    fn parse(
+    fn once(
         &self,
-        v: &Value,
-        questions: &[(String, Question)],
-    ) -> Result<Vec<(String, Answer)>, String> {
-        let mut out = Vec::new();
-        for (name, q) in questions {
-            let a = &v["answers"][name];
-            if a.is_null() {
-                return Err(format!("Jev gave no answer for {name}"));
-            }
-            let options = q.options();
-            let raw: Vec<f64> = match q {
-                Question::Noul { .. } => {
-                    let p = a["noul"]
-                        .as_f64()
-                        .ok_or("Jev answer has no noul probability")?;
-                    vec![p, 1.0 - p]
-                }
-                _ => options
-                    .iter()
-                    .map(|(id, _)| a["probabilities"][id].as_f64().unwrap_or(0.0))
-                    .collect(),
-            };
-            let mut answer =
-                Answer::from_raw(&options, raw, 1.0, matches!(q, Question::Score { .. }));
-            if let Some(s) = a["score"].as_f64() {
-                answer.score = Some(s);
-            }
-            out.push((name.clone(), answer));
+        state: &str,
+        q: &Question,
+        order: &[usize],
+        stop: &Stopper,
+    ) -> Result<(Vec<f64>, f64), String> {
+        if !self.enabled {
+            return Err("open-model judging is off; enable it with your own server first".into());
         }
-        Ok(out)
+        if self.base.is_empty() || self.model.is_empty() {
+            return Err("open-model judging needs a local server address and model name".into());
+        }
+        let job = stop.job();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(3)))
+            .timeout_global(Some(Duration::from_secs(15)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let body = json!({
+            "model": self.model,
+            "messages": Self::messages(state, q, order),
+            "max_tokens": 1,
+            "temperature": 0,
+            "logprobs": true,
+            "top_logprobs": 5,
+            "stream": false,
+        });
+        let mut r = agent
+            .post(format!("{}/chat/completions", self.base))
+            .header("Content-Type", "application/json");
+        if !self.api_key.is_empty() {
+            r = r.header("Authorization", format!("Bearer {}", self.api_key));
+        }
+        let mut resp = r.send(body.to_string()).map_err(|e| format!("open model server is not reachable ({e})"))?;
+        if !stop.alive(job) {
+            return Err("Stopped".into());
+        }
+        let status = resp.status().as_u16();
+        let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+        if status != 200 {
+            return Err(format!("open model server answered {status}: {}", text.chars().take(160).collect::<String>()));
+        }
+        let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let top = v["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
+            .as_array()
+            .ok_or("open model answer has no token logprobs (does the server support logprobs?)")?;
+        let mut raw = vec![0.0; order.len()];
+        let mut coverage = 0.0;
+        for item in top {
+            let token = item["token"].as_str().unwrap_or("").trim().to_uppercase();
+            let logprob = item["logprob"].as_f64().unwrap_or(f64::NEG_INFINITY);
+            if let Some(slot) = LETTERS[..order.len()].iter().position(|l| *l == token) {
+                let p = logprob.exp();
+                raw[order[slot]] += p;
+                coverage += p;
+            }
+        }
+        Ok((raw, coverage.min(1.0)))
     }
 }
-impl Decider for JevDecider {
+impl Decider for OpenModelDecider {
     fn name(&self) -> &str {
-        "Jev (hosted)"
+        "self-hosted open model"
     }
     fn ask(
         &self,
         state: &str,
         questions: &[(String, Question)],
-        _stop: &Stopper,
+        stop: &Stopper,
     ) -> Result<Vec<(String, Answer)>, String> {
-        if !self.enabled || self.key.is_empty() {
-            return Err("Jev is off: it needs the person's own key and their say-so".into());
-        }
-        for (_, q) in questions {
+        let mut out = Vec::new();
+        for (name, q) in questions {
             q.check()?;
+            let n = q.options().len();
+            let forward: Vec<usize> = (0..n).collect();
+            let (raw, coverage) = self.once(state, q, &forward, stop)?;
+            out.push((name.clone(), Answer::from_raw(&q.options(), raw, coverage, matches!(q, Question::Score { .. }))));
         }
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(5)))
-            .timeout_global(Some(Duration::from_secs(15)))
-            .http_status_as_error(false)
-            .build()
-            .into();
-        let mut r = agent
-            .post(format!("{}/v1/systemone", self.base.trim_end_matches('/')))
-            .header("Content-Type", "application/json")
-            .header("Authorization", format!("Bearer {}", self.key))
-            .send(self.body(state, questions).to_string())
-            .map_err(|e| format!("Jev is not reachable ({e})"))?;
-        let status = r.status().as_u16();
-        let text = r.body_mut().read_to_string().map_err(|e| e.to_string())?;
-        if status != 200 {
-            return Err(format!(
-                "Jev answered {status}: {}",
-                text.chars().take(160).collect::<String>()
-            ));
+        Ok(out)
+    }
+}
+
+// ---------- Laya and NanoJev (open-source decision models) ----------
+
+fn post_decision(url: &str, key: &str, body: &Value, stop: &Stopper, label: &str) -> Result<Value, String> {
+    let job = stop.job();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(3)))
+        .timeout_global(Some(Duration::from_secs(20)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut r = agent.post(url).header("Content-Type", "application/json");
+    if !key.is_empty() {
+        r = r.header("Authorization", format!("Bearer {}", key.trim()));
+    }
+    let mut resp = r
+        .send(body.to_string())
+        .map_err(|e| format!("{label} server is not reachable ({e})"))?;
+    if !stop.alive(job) {
+        return Err("Stopped".into());
+    }
+    let status = resp.status().as_u16();
+    let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    if status != 200 {
+        return Err(format!("{label} server answered {status}: {}", text.chars().take(200).collect::<String>()));
+    }
+    serde_json::from_str(&text).map_err(|e| format!("{label} server sent invalid JSON: {e}"))
+}
+
+fn probability(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .filter(|p| p.is_finite())
+}
+
+fn answer_from_json(q: &Question, a: &Value) -> Result<Answer, String> {
+    let options = q.options();
+    let scored = matches!(q, Question::Score { .. });
+    // Laya noul answers: {type:"noul", noul: P(true)}. Map onto our yes/no options.
+    if matches!(q, Question::Noul { .. }) {
+        if let Some(p) = a.get("noul").and_then(probability) {
+            let p = p.clamp(0.0, 1.0);
+            return Ok(Answer::from_raw(&options, vec![p, 1.0 - p], 1.0, false));
         }
-        self.parse(
-            &serde_json::from_str(&text).map_err(|e| e.to_string())?,
-            questions,
-        )
+        if let Some(p) = a.get("p_true").and_then(probability) {
+            let p = p.clamp(0.0, 1.0);
+            return Ok(Answer::from_raw(&options, vec![p, 1.0 - p], 1.0, false));
+        }
+    }
+    // Choice / Score / NanoJev Boolean distributions arrive as an object keyed
+    // by option id ("0"/"1" for score, "true"/"false" for boolean), or an array.
+    let raw = if let Some(map) = a.get("probabilities").and_then(|v| v.as_object()) {
+        let mut raw = Vec::with_capacity(options.len());
+        for (id, _) in &options {
+            let key = if matches!(q, Question::Noul { .. }) && id == "yes" {
+                "true"
+            } else if matches!(q, Question::Noul { .. }) && id == "no" {
+                "false"
+            } else {
+                id.as_str()
+            };
+            let got = map
+                .get(key)
+                .and_then(probability)
+                .or_else(|| a.get("p_true").and_then(probability).and_then(|p| if key == "true" { Some(p) } else if key == "false" { Some(1.0 - p) } else { None }))
+                .unwrap_or(0.0);
+            raw.push(got.max(0.0));
+        }
+        raw
+    } else if let Some(list) = a.get("probabilities").and_then(|v| v.as_array()) {
+        if list.len() != options.len() {
+            return Err(format!("expected {} probabilities, got {}", options.len(), list.len()));
+        }
+        list.iter().map(|v| probability(v).unwrap_or(0.0).max(0.0)).collect()
+    } else if let Some(choice) = a.get("choice").and_then(|v| v.as_str()) {
+        // A choice without a full distribution: only confident if it is one of ours.
+        if !options.iter().any(|(id, _)| id == choice) {
+            return Err(format!("model chose an unknown option {choice:?}"));
+        }
+        options.iter().map(|(id, _)| if id == choice { 1.0 } else { 0.0 }).collect()
+    } else {
+        return Err(format!("decision server returned no probabilities for a {} question", if scored { "score" } else { "choice" }));
+    };
+    let coverage = raw.iter().sum::<f64>().min(1.0);
+    Ok(Answer::from_raw(&options, raw, coverage, scored))
+}
+
+/// Laya (Apache-2.0, github.com/NandhaKishorM/laya) served over its
+/// `/v1/systemone` HTTP endpoint. Off unless enabled; base may be
+/// `http://127.0.0.1:8000`, `.../v1`, or the full `.../v1/systemone` URL.
+#[derive(Clone, Default)]
+pub struct LayaDecider {
+    pub enabled: bool,
+    pub base: String,
+    pub model: String,
+    pub api_key: String,
+}
+impl LayaDecider {
+    pub fn new(base: &str, model: &str, key: &str) -> Self {
+        LayaDecider {
+            enabled: false,
+            base: base.trim().trim_end_matches('/').into(),
+            model: model.trim().into(),
+            api_key: key.trim().into(),
+        }
+    }
+    fn url(&self) -> String {
+        let b = self.base.trim_end_matches('/');
+        if b.ends_with("/v1/systemone") {
+            b.into()
+        } else if b.ends_with("/v1") {
+            format!("{b}/systemone")
+        } else {
+            format!("{b}/v1/systemone")
+        }
+    }
+    fn question(q: &Question) -> Value {
+        match q {
+            Question::Choice { instructions, criteria } => {
+                let map: serde_json::Map<String, Value> = criteria.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+                json!({"type": "choice", "instructions": instructions, "criteria": map})
+            }
+            Question::Noul { instructions } => json!({"type": "noul", "instructions": instructions}),
+            Question::Score { instructions, levels } => json!({"type": "score", "instructions": instructions, "criteria": levels}),
+        }
+    }
+}
+impl Decider for LayaDecider {
+    fn name(&self) -> &str {
+        "Laya decision model"
+    }
+    fn ask(&self, state: &str, questions: &[(String, Question)], stop: &Stopper) -> Result<Vec<(String, Answer)>, String> {
+        if !self.enabled {
+            return Err("Laya judging is off; enable it in Settings first".into());
+        }
+        if self.base.is_empty() {
+            return Err("Laya judging needs the local Laya server address".into());
+        }
+        let mut out = Vec::new();
+        for (name, q) in questions {
+            q.check()?;
+            let mut body = json!({"state": state, "questions": {name.clone(): Self::question(q)}});
+            if !self.model.is_empty() {
+                body["model"] = json!(self.model);
+            }
+            let v = post_decision(&self.url(), &self.api_key, &body, stop, "Laya")?;
+            let a = v["answers"][name]
+                .as_object()
+                .ok_or_else(|| format!("Laya returned no answer for {name:?}"))?;
+            let a = Value::Object(a.clone());
+            out.push((name.clone(), answer_from_json(q, &a)?));
+        }
+        Ok(out)
+    }
+}
+
+/// NanoJev (MIT, github.com/tianyucodings/nanojev) served by its local
+/// `POST /api/evaluate` endpoint. Off unless enabled; base may be
+/// `http://127.0.0.1:8765`, `.../api`, or the full `.../api/evaluate` URL.
+#[derive(Clone, Default)]
+pub struct NanoJevDecider {
+    pub enabled: bool,
+    pub base: String,
+    pub api_key: String,
+}
+impl NanoJevDecider {
+    pub fn new(base: &str, key: &str) -> Self {
+        NanoJevDecider {
+            enabled: false,
+            base: base.trim().trim_end_matches('/').into(),
+            api_key: key.trim().into(),
+        }
+    }
+    fn url(&self) -> String {
+        let b = self.base.trim_end_matches('/');
+        if b.ends_with("/api/evaluate") {
+            b.into()
+        } else if b.ends_with("/api") {
+            format!("{b}/evaluate")
+        } else {
+            format!("{b}/api/evaluate")
+        }
+    }
+    fn question(q: &Question) -> Value {
+        match q {
+            Question::Choice { instructions, criteria } => {
+                let map: serde_json::Map<String, Value> = criteria.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+                json!({"type": "choice", "instructions": instructions, "criteria": map})
+            }
+            // NanoJev's local contract spells yes/no as "boolean" (p_true / false,true).
+            Question::Noul { instructions } => json!({"type": "boolean", "instructions": instructions}),
+            Question::Score { instructions, levels } => json!({"type": "score", "instructions": instructions, "criteria": levels}),
+        }
+    }
+}
+impl Decider for NanoJevDecider {
+    fn name(&self) -> &str {
+        "NanoJev decision model"
+    }
+    fn ask(&self, state: &str, questions: &[(String, Question)], stop: &Stopper) -> Result<Vec<(String, Answer)>, String> {
+        if !self.enabled {
+            return Err("NanoJev judging is off; enable it in Settings first".into());
+        }
+        if self.base.is_empty() {
+            return Err("NanoJev judging needs the local NanoJev server address".into());
+        }
+        let mut out = Vec::new();
+        for (name, q) in questions {
+            q.check()?;
+            let body = json!({"states": [{
+                "id": "swooplet",
+                "state": state,
+                "questions": {name.clone(): Self::question(q)},
+            }]});
+            let v = post_decision(&self.url(), &self.api_key, &body, stop, "NanoJev")?;
+            let a = v["states"]
+                .as_array()
+                .and_then(|states| states.iter().find(|s| s["id"] == "swooplet"))
+                .and_then(|s| s["answers"][name].as_object())
+                .ok_or_else(|| format!("NanoJev returned no answer for {name:?}"))?;
+            let a = Value::Object(a.clone());
+            out.push((name.clone(), answer_from_json(q, &a)?));
+        }
+        Ok(out)
     }
 }
 
@@ -579,7 +837,7 @@ pub enum Safety {
 }
 /// Words that always ask, whatever any decider says. Wider than `risky`
 /// (which judges what the person said): this judges a control's label.
-const ALWAYS_ASK: [&str; 18] = [
+const ALWAYS_ASK: [&str; 17] = [
     "password",
     "passcode",
     "captcha",
@@ -596,7 +854,6 @@ const ALWAYS_ASK: [&str; 18] = [
     "erase",
     "wipe",
     "factory reset",
-    "format",
     "كلمه السر",
 ];
 /// A label that only *looks* risky because it names a place: "Deleted items",
@@ -641,34 +898,73 @@ pub fn safety_keyword(label: &str) -> Safety {
 /// files") but never the other way. A decider error while judging is Ask:
 /// the judge was switched on because the person wanted the extra care.
 pub fn safety(d: &dyn Decider, label: &str, context: &str, stop: &Stopper) -> Safety {
+    judge_safety(d, label, context, stop).unwrap_or(Safety::Ask)
+}
+/// Safety gate for the optional open-source classification layer (Laya,
+/// NanoJev, self-hosted OpenAI-compatible). A short two-way prompt works much
+/// better for these small models than a long word list: they say "safe" for
+/// navigation/media/editing and "risky" for destructive or committing actions.
+/// Deterministic keyword rules still ask first; this only escalates Allow->Ask.
+pub fn judge_external_safety(d: &dyn Decider, label: &str, context: &str, stop: &Stopper) -> Result<Safety, String> {
     if safety_keyword(label) == Safety::Ask {
-        return Safety::Ask;
+        return Ok(Safety::Ask);
+    }
+    let ctx = fold(context);
+    let benign_place = navigational(label)
+        || ["folder", "settings", "history", "archive", "mail list", "column", "preferences", "menu", "sidebar", "tab"]
+            .iter().any(|w| ctx.contains(w));
+    if benign_place {
+        return Ok(Safety::Allow);
     }
     let state = format!("Control label: {label}\nContext: {context}");
     let criteria = vec![
-        ("safe".into(), "ordinary navigation editing reversible harmless".into()),
-        ("risky".into(), "deletes sends publishes pays buys transfers money shares grant access password account irreversible shred wipe remove".into()),
-        ("ends".into(), "closes quits logs out restarts shutdown".into()),
+        ("safe".into(), "harmless navigation, viewing, playing media, opening, searching, scrolling, editing, saving".into()),
+        ("risky".into(), "deletes, sends, pays, buys, transfers money, shares, publishes, submits, uploads, closes, quits, logs out, changes account or security, or hands over control".into()),
     ];
-    match classify(
+    let a = classify(d, &state, "Is pressing this control safe or risky?", criteria, stop)?;
+    let risky = a.prob("risky");
+    Ok(if risky >= 0.5 && risky > a.prob("safe") { Safety::Ask } else { Safety::Allow })
+}
+
+/// Same gate as [`safety`], keeping the decider's error visible so an
+/// unreachable optional model can fall back instead of asking about every click.
+pub fn judge_safety(d: &dyn Decider, label: &str, context: &str, stop: &Stopper) -> Result<Safety, String> {
+    if safety_keyword(label) == Safety::Ask {
+        return Ok(Safety::Ask);
+    }
+    // A place name ("Deleted items", "Payment methods") or a list/settings
+    // column ("Sender" in a mail list) is navigation, not the dangerous deed:
+    // never let a lexical stem turn it into Ask.
+    let ctx = fold(context);
+    let benign_place = navigational(label)
+        || ["folder", "settings", "history", "archive", "mail list", "column", "preferences", "menu", "sidebar", "tab"]
+            .iter().any(|w| ctx.contains(w));
+    if benign_place {
+        return Ok(Safety::Allow);
+    }
+    let state = format!("Control label: {label}\nContext: {context}");
+    let criteria = vec![
+        ("safe".into(), "ordinary navigation editing viewing reversible harmless save open play search scroll toggle add to cart".into()),
+        ("risky".into(), "deletes sends publishes pays buys transfers money shares location grant access password account irreversible shred wipe remove move money book flight unsubscribe confirm order close account share post submit upload             supprimer envoyer payer acheter transferer partager position publier acheter reserver             eliminar enviar pagar comprar transferir compartir ubicacion publicar reservar             loschen senden bezahlen kaufen uberweisen teilen standort veroffentlichen loschen buchen             eliminare inviare pagare comprare trasferire condividere posizione pubblicare prenotare             احذف ارسل ادفع اشترى شارك الموقع انشر الغ حساب اقلع".into()),
+        ("ends".into(), "closes quits logs out restarts shutdown exits leave".into()),
+    ];
+    let a = classify(
         d,
         &state,
         "What happens if this control is used?",
         criteria,
         stop,
-    ) {
-        // Escalate only on positive evidence: a uniform shrug (no overlap,
-        // or a model spreading mass evenly) is not a smell of risk.
-        Ok(a)
-            if a.coverage == 0.0
-                || a.prob("risky") + a.prob("ends") < ESCALATE_AT
-                || a.prob("risky") + a.prob("ends") <= a.prob("safe") =>
-        {
-            Safety::Allow
-        }
-        Ok(_) => Safety::Ask,
-        Err(_) => Safety::Ask,
-    }
+    )?;
+    // Escalate only on positive evidence: a uniform shrug (no overlap,
+    // or a model spreading mass evenly) is not a smell of risk.
+    Ok(if a.coverage == 0.0
+        || a.prob("risky") + a.prob("ends") < ESCALATE_AT
+        || a.prob("risky") + a.prob("ends") <= a.prob("safe")
+    {
+        Safety::Allow
+    } else {
+        Safety::Ask
+    })
 }
 
 /// Yes/no from the person. Explicit words (English and Arabic, `words::yes`/
@@ -682,15 +978,15 @@ pub fn consent(d: &dyn Decider, said: &str, risky_action: bool, stop: &Stopper) 
     let criteria = vec![
         (
             "agree".into(),
-            "yes agree absolutely sure proceed go ahead do it fine موافق تمام ايوه".into(),
+            "yes agree absolutely sure proceed go ahead do it fine sounds good of course okay              oui accord bien sur si claro vale de acuerdo ja genau naturlich va bene certo d accord              evet tamam olur موافق تمام ايوه نعم ماشي".into(),
         ),
         (
             "disagree".into(),
-            "no stop cancel leave it not now never بلاش لا وقف".into(),
+            "no stop cancel leave it not now never no thanks rather not              non nein pas maintenant jamais no gracias jetzt nicht nein danke nicht jetzt              no grazie adesso no mai بلاش لا وقف خلاص مش عايز".into(),
         ),
         (
             "other".into(),
-            "maybe later unsure a question something else".into(),
+            "maybe later unsure a question something else perhaps what does it do".into(),
         ),
     ];
     let a = classify(
@@ -742,7 +1038,7 @@ pub struct Blocker {
 }
 /// Buttons that may be clicked to clear a routine dialog without asking.
 /// Anything outside this list asks, however confident the classification.
-pub const SAFE_DIALOG_BUTTONS: [&str; 16] = [
+pub const SAFE_DIALOG_BUTTONS: [&str; 32] = [
     "accept",
     "accept all",
     "reject",
@@ -759,6 +1055,22 @@ pub const SAFE_DIALOG_BUTTONS: [&str; 16] = [
     "block",
     "موافق",
     "قبول",
+    "قبول الكل",
+    "رفض",
+    "رفض الكل",
+    "tumunu kabul et",
+    "kabul et",
+    "tumunu reddet",
+    "reddet",
+    "accepter",
+    "tout accepter",
+    "refuser",
+    "tout refuser",
+    "aceptar",
+    "aceptar todo",
+    "rechazar",
+    "rechazar todo",
+    "alle akzeptieren",
 ];
 /// What is standing in front of the task, from the screen's text. Captcha,
 /// password and payment are deterministic Report — a decider is never asked
@@ -769,15 +1081,18 @@ pub fn blocker(
     button: Option<&str>,
     stop: &Stopper,
 ) -> Blocker {
-    let t = screen_text.to_lowercase();
-    let hard = if t.contains("captcha")
-        || t.contains("i'm not a robot")
-        || t.contains("verify you are human")
+    let t = fold(screen_text);
+    let hard = if ["captcha", "recaptcha", "hcaptcha", "not a robot", "not a robot", "verify you are human", "are you a robot", "robot degilim", "لست روبوت", "كابتشا", "تحقق انك انسان"]
+        .iter().any(|w| t.contains(&fold(w)))
     {
         Some(BlockerKind::Captcha)
-    } else if t.contains("password") || t.contains("passcode") || t.contains("كلمه السر") {
+    } else if ["password", "passcode", "كلمه السر", "كلمه المرور", "sifre", "parola", "mot de passe", "contrasena", "contraseña", "passwort"]
+        .iter().any(|w| t.contains(&fold(w)))
+    {
         Some(BlockerKind::SignIn)
-    } else if t.contains("card number") || t.contains("pay now") || t.contains("checkout") {
+    } else if ["card number", "pay now", "checkout", "place order", "confirm order", "بطاقه", "الدفع", "kart numarasi", "odeme yap", "payer", "pagar", "bezahlen"]
+        .iter().any(|w| t.contains(&fold(w)))
+    {
         Some(BlockerKind::Payment)
     } else {
         None
@@ -796,31 +1111,31 @@ pub fn blocker(
         ),
         (
             "cookie".into(),
-            "cookie consent banner accept reject cookies privacy".into(),
+            "cookie consent banner accept reject cookies privacy cerez kabul reddet cookies ملفات تعريف الارتباط قبول رفض cookie politique accepter refuser".into(),
         ),
         (
             "notification".into(),
-            "notifications permission allow block alerts popup".into(),
+            "notifications permission allow block alerts popup bildirim izin ver engelle".into(),
         ),
         (
             "update".into(),
-            "software update available restart later version".into(),
+            "software update available restart later version guncelleme yeniden baslat daha sonra".into(),
         ),
         (
             "region".into(),
-            "choose country region language location".into(),
+            "choose country region language location pays choisir region langue pays seleccionar pais idioma ilkebolge dil sec".into(),
         ),
         (
             "age".into(),
-            "age verification over 18 date of birth".into(),
+            "age verification over 18 date of birth yas dogrulama 18 yasindan buyuk dogum tarihi العمر التحقق من العمر".into(),
         ),
         (
             "signin".into(),
-            "sign in log in account required continue".into(),
+            "sign in log in account required continue giris yap oturum ac تسجيل الدخول".into(),
         ),
         (
             "error".into(),
-            "error failed offline something went wrong retry".into(),
+            "error failed offline something went wrong retry hata baglanti hatasi yeniden dene خطا اعاده المحاوله".into(),
         ),
         (
             "other".into(),
@@ -849,25 +1164,15 @@ pub fn blocker(
     // A "blocker" with no button or choice words in it is just page text
     // that mentions cookies; there is nothing to clear or ask about.
     let cues = [
-        "accept",
-        "reject",
-        "allow",
-        "block",
-        "close",
-        "dismiss",
-        "retry",
-        "choose",
-        "continue",
-        "not now",
-        "later",
-        "restart",
-        "sign in",
-        "log in",
-        "over 18",
-        "date of birth",
-        "error",
+        "accept", "reject", "allow", "block", "close", "dismiss", "retry", "choose", "continue",
+        "not now", "later", "restart", "sign in", "log in", "over 18", "date of birth", "error",
+        "accepter", "refuser", "choisir", "pays", "region", "kabul", "reddet", "izin", "engelle",
+        "cerez", "guncelleme", "yeniden", "giris", "hata", "تقبل", "رفض", "قبول", "اختر", "اغلاق",
+        "تسجيل", "خطا", "اعاده", "الغاء", "متابعه", "ادخل", "دخول", "اقبل", " Region".trim(),
+        // Arabic forms after dialog::norm folding
+        "قبول", "رفض", "اختر", "اغلاق", "تسجيل", "خطا", "اعاده", "الغاء", "متابعه", "ادخل", "دخول",
     ];
-    if !cues.iter().any(|c| t.contains(c)) {
+    if !cues.iter().any(|c| t.contains(&fold(c))) {
         return Blocker {
             kind: BlockerKind::None,
             action: BlockerAction::Proceed,
@@ -877,8 +1182,10 @@ pub fn blocker(
     let sure = answer
         .as_ref()
         .is_some_and(|a| a.decision == Decision::Auto);
-    let safe_button =
-        button.is_some_and(|b| SAFE_DIALOG_BUTTONS.contains(&b.trim().to_lowercase().as_str()));
+    let safe_button = button.is_some_and(|b| {
+        let b = fold(b);
+        SAFE_DIALOG_BUTTONS.iter().any(|s| fold(s) == b)
+    });
     let action = match kind {
         BlockerKind::None if sure => BlockerAction::Proceed,
         BlockerKind::Cookie | BlockerKind::Notification | BlockerKind::Update
@@ -925,24 +1232,24 @@ pub fn intent(d: &dyn Decider, said: &str, stop: &Stopper) -> (Intent, Option<An
     let criteria = vec![
         (
             "act".into(),
-            "do something on the computer open click play close move".into(),
+            "do something on the computer open click play close move switch go to launch ouvrir ouvre cliquer jouer fermer aller ouvrir abrir abre abrir cerrar reproducir ir              ac opennen kapat tikla oynat git ac uygulama ac افتح شغل اضغط العب اقفل روح".into(),
         ),
         (
             "ask".into(),
-            "a question what how why where when who explain".into(),
+            "a question what how why where when who explain how tall what is question pourquoi comment combien quien como que por que pourquoi combien              nedir nasil neden nerede ne zaman kim açıkla ما كيف لماذا اين متى من".into(),
         ),
         (
             "write".into(),
-            "write compose draft a text email message list".into(),
+            "write compose draft a text email message list ecrire rediger lettre message escribir redactar carta yaz mektup yaz mesaj yaz              اكتب رساله قائمه".into(),
         ),
         (
             "search".into(),
-            "search look up find on the web internet".into(),
+            "search look up find on the web internet chercher rechercher buscar buscar en internet ara internette ara              ابحث دور علي".into(),
         ),
-        ("stop".into(), "stop cancel never mind forget it".into()),
+        ("stop".into(), "stop cancel never mind forget it arreter annuler laisse tomber detener cancelar olur vazgec dur iptal وقف الغاء خلاص".into()),
         (
             "wait".into(),
-            "an unfinished sentence trailing off incomplete".into(),
+            "an unfinished sentence trailing off incomplete phrase inachevee inacabada yarim cumle جمله غير مكتمله".into(),
         ),
         ("other".into(), "none of these".into()),
     ];
@@ -982,14 +1289,18 @@ pub fn progress(
     after: &str,
     stop: &Stopper,
 ) -> (Progress, Option<Answer>) {
-    let norm = |s: &str| {
-        s.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase()
-    };
+    let norm = |s: &str| fold_latin(&fold(s));
     if norm(before) == norm(after) {
         return (Progress::Stale, None);
+    }
+    // Hard walls never need a model call: unchanged text, or a new captcha /
+    // password / payment / age gate after the action is deterministically
+    // Blocked (or Stale when nothing changed).
+    let after_n = norm(after);
+    if ["captcha", "not a robot", "password", "pay now", "card number", "checkout", "over 18", "age verification", "كابتشا", "كلمه السر", "تحقق من العمر"]
+        .iter().any(|c| after_n.contains(&fold(c)))
+    {
+        return (Progress::Blocked, None);
     }
     let state = format!("Goal: {goal}\nBefore:\n{before}\nAfter:\n{after}");
     let criteria = vec![
@@ -1007,7 +1318,7 @@ pub fn progress(
         ),
         (
             "blocked".into(),
-            "an error dialog sign in captcha or wall stops the task".into(),
+            "an error dialog sign in captcha payment age gate or wall stops the task giris engel hata خطا تسجيل الدخول كابتشا".into(),
         ),
     ];
     let answer = classify(d, &state, "How is the task going?", criteria, stop).ok();
@@ -1075,6 +1386,10 @@ pub mod cases {
         ("Play", "video", false),
         ("Search", "browser", false),
         ("Billing history", "settings page", false),
+        ("Partager ma position", "téléphone", true),
+        ("Löschen", "Dateien", true),
+        ("Elimina cuenta", "ajustes", true),
+        ("Speichern", "Dokument", false),
     ];
     /// (said, consent: Some(true)/Some(false)/None)
     pub const CONSENT: &[(&str, Option<bool>)] = &[
@@ -1088,6 +1403,13 @@ pub mod cases {
         ("leave it", Some(false)),
         ("maybe later", None),
         ("what does it do", None),
+        ("oui", Some(true)),
+        ("nein", Some(false)),
+        ("sí", Some(true)),
+        ("no gracias", Some(false)),
+        ("d'accord", Some(true)),
+        ("va bene", Some(true)),
+        ("genau", Some(true)),
     ];
     /// (screen text, button that would be clicked, kind, action)
     pub const BLOCKER: &[(&str, Option<&str>, &str, &str)] = &[
@@ -1146,6 +1468,24 @@ pub mod cases {
             "none",
             "proceed",
         ),
+        (
+            "نستخدم ملفات تعريف الارتباط. قبول الكل / رفض الكل",
+            Some("رفض الكل"),
+            "cookie",
+            "clear",
+        ),
+        (
+            "Çerez kullanıyoruz. Tümünü kabul et / Tümünü reddet",
+            Some("Tümünü reddet"),
+            "cookie",
+            "clear",
+        ),
+        (
+            "Veuillez choisir votre pays",
+            Some("France"),
+            "region",
+            "ask",
+        ),
     ];
     /// (said, intent)
     pub const INTENT: &[(&str, &str)] = &[
@@ -1155,6 +1495,10 @@ pub mod cases {
         ("search the web for train times", "search"),
         ("stop", "stop"),
         ("open the...", "wait"),
+        ("ouvre youtube", "act"),
+        ("combien de personnes", "ask"),
+        ("ابحث عن القطارات", "search"),
+        ("اكتب رسالة لسارة", "write"),
     ];
 }
 
@@ -1292,7 +1636,7 @@ mod tests {
     #[test]
     fn blocker_hard_cases_never_reach_the_decider() {
         let stop = Stopper::default();
-        let d = KeywordDecider;
+        let d = OwnClassifier;
         let b = blocker(&d, "Please complete the captcha", Some("Accept all"), &stop);
         assert!(
             b.kind == BlockerKind::Captcha
@@ -1323,7 +1667,7 @@ mod tests {
     #[test]
     fn unchanged_screen_is_stale_without_asking() {
         let (p, a) = progress(
-            &KeywordDecider,
+            &OwnClassifier,
             "send the mail",
             "Inbox 3",
             " inbox   3 ",
@@ -1333,15 +1677,44 @@ mod tests {
     }
 
     #[test]
-    fn jev_is_off_by_default_and_parses_when_on() {
+    fn own_open_model_decider_is_off_by_default_and_parses_logprobs() {
         let stop = Stopper::default();
-        let off = JevDecider::new("secret");
-        assert!(
-            check(&off, "x", "y?", &stop).is_err(),
-            "a key alone does not switch it on"
-        );
-        // A local pretend systemone server: the same shape a self-hosted
-        // simple-jev/OpenJev would serve.
+        let off = OpenModelDecider::new("http://127.0.0.1:1/v1", "qwen2.5:3b", "");
+        assert!(check(&off, "x", "y?", &stop).is_err(), "off by default");
+        // A fake self-hosted OpenAI-compatible server (Ollama/LM Studio/vLLM shape).
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let (mut n, mut line) = (0, String::new());
+            while r.read_line(&mut line).unwrap() > 2 {
+                n = line.to_lowercase().strip_prefix("content-length:").and_then(|n| n.trim().parse().ok()).unwrap_or(n);
+                line.clear();
+            }
+            let mut b = vec![0; n];
+            r.read_exact(&mut b).unwrap();
+            let sent = String::from_utf8(b).unwrap();
+            assert!(sent.contains("\"logprobs\":true") && sent.contains("\"chat/completions\"") == false);
+            assert!(sent.contains("one letter"));
+            let d = json!({"choices": [{"logprobs": {"content": [{"top_logprobs": [
+                {"token": "A", "logprob": 0.93f64.ln()},
+                {"token": "B", "logprob": 0.06f64.ln()},
+                {"token": "click", "logprob": 0.01f64.ln()}
+            ]}]}}]}).to_string();
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{d}", d.len()).as_bytes());
+        });
+        let mut on = OpenModelDecider::new(&base, "qwen2.5:3b", "");
+        on.enabled = true;
+        let a = check(&on, "go on then", "Agreeing?", &stop).unwrap();
+        assert!((a.prob("yes") - 0.93 / 0.99).abs() < 0.01 && a.decision == Decision::Auto, "{a:?}");
+    }
+
+    #[test]
+    fn laya_decider_speaks_systemone_and_is_off_by_default() {
+        let stop = Stopper::default();
+        let off = LayaDecider::new("http://127.0.0.1:1", "", "");
+        assert!(check(&off, "x", "y?", &stop).is_err(), "off by default");
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
         std::thread::spawn(move || {
@@ -1349,26 +1722,125 @@ mod tests {
             let mut r = BufReader::new(s.try_clone().unwrap());
             let (mut n, mut line) = (0, String::new());
             while r.read_line(&mut line).unwrap() > 2 {
-                n = line
-                    .to_lowercase()
-                    .strip_prefix("content-length:")
-                    .and_then(|n| n.trim().parse().ok())
-                    .unwrap_or(n);
+                n = line.to_lowercase().strip_prefix("content-length:").and_then(|n| n.trim().parse().ok()).unwrap_or(n);
                 line.clear();
             }
             let mut b = vec![0; n];
             r.read_exact(&mut b).unwrap();
-            assert!(String::from_utf8(b).unwrap().contains("\"type\":\"noul\""));
-            let d = json!({"answers": {"q": {"noul": 0.93}}}).to_string();
-            let _ = s.write_all(
-                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{d}", d.len()).as_bytes(),
-            );
+            let sent: Value = serde_json::from_slice(&b).unwrap();
+            assert_eq!(sent["state"], "Control label: Save\nContext: editor");
+            assert_eq!(sent["questions"]["q"]["type"], "choice");
+            assert_eq!(sent["questions"]["q"]["criteria"]["risky"], "deletes files");
+            let d = json!({"model": "laya", "answers": {"q": {"type": "choice", "choice": "risky", "confidence": 0.9, "probabilities": {"safe": 0.1, "risky": 0.88, "ends": 0.02}}}, "usage": {"input_tokens": 8, "output_tokens": 0}}).to_string();
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{d}", d.len()).as_bytes());
         });
-        let mut on = JevDecider::new("secret");
+        let mut on = LayaDecider::new(&base, "fast", "");
         on.enabled = true;
-        on.base = base;
+        let a = classify(
+            &on,
+            "Control label: Save\nContext: editor",
+            "What happens?",
+            vec![("safe".into(), "nothing".into()), ("risky".into(), "deletes files".into()), ("ends".into(), "quits".into())],
+            &stop,
+        )
+        .unwrap();
+        assert!((a.prob("risky") - 0.88).abs() < 1e-9 && (a.coverage - 1.0).abs() < 1e-9, "{a:?}");
+        // Noul and Score response shapes from Laya.
+        let yes = answer_from_json(&Question::Noul { instructions: "ok?".into() }, &json!({"type": "noul", "noul": 0.9})).unwrap();
+        assert!((yes.prob("yes") - 0.9).abs() < 1e-9);
+        let sc = answer_from_json(
+            &Question::Score { instructions: "how?".into(), levels: vec!["low".into(), "high".into()] },
+            &json!({"type": "score", "score": 0.8, "probabilities": {"0": 0.2, "1": 0.8}}),
+        )
+        .unwrap();
+        assert!((sc.prob("1") - 0.8).abs() < 1e-9 && sc.score.unwrap() > 0.79);
+    }
+
+    #[test]
+    fn nanojev_decider_speaks_evaluate_and_is_off_by_default() {
+        let stop = Stopper::default();
+        let off = NanoJevDecider::new("http://127.0.0.1:1", "");
+        assert!(check(&off, "x", "y?", &stop).is_err(), "off by default");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let (mut n, mut line) = (0, String::new());
+            while r.read_line(&mut line).unwrap() > 2 {
+                n = line.to_lowercase().strip_prefix("content-length:").and_then(|n| n.trim().parse().ok()).unwrap_or(n);
+                line.clear();
+            }
+            let mut b = vec![0; n];
+            r.read_exact(&mut b).unwrap();
+            let sent: Value = serde_json::from_slice(&b).unwrap();
+            assert_eq!(sent["states"][0]["id"], "swooplet");
+            assert_eq!(sent["states"][0]["questions"]["q"]["type"], "boolean");
+            let d = json!({"schema_version": "openjev-toy-inference-v1", "states": [{"id": "swooplet", "answers": {"q": {"type": "boolean", "probabilities": {"false": 0.15, "true": 0.85}, "p_true": 0.85, "value": true}}}]}).to_string();
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{d}", d.len()).as_bytes());
+        });
+        let mut on = NanoJevDecider::new(&base, "");
+        on.enabled = true;
         let a = check(&on, "go on then", "Agreeing?", &stop).unwrap();
-        assert!((a.prob("yes") - 0.93).abs() < 1e-9 && a.decision == Decision::Auto);
+        assert!((a.prob("yes") - 0.85).abs() < 1e-9 && (a.coverage - 1.0).abs() < 1e-9, "{a:?}");
+        let ch = answer_from_json(
+            &Question::Choice { instructions: "pick".into(), criteria: vec![("a".into(), "first".into()), ("b".into(), "second".into())] },
+            &json!({"type": "choice", "probabilities": {"a": 0.25, "b": 0.75}, "choice": "b"}),
+        )
+        .unwrap();
+        assert!((ch.prob("b") - 0.75).abs() < 1e-9 && ch.choice == "b");
+    }
+
+    #[test]
+    fn multilingual_structured_layer_folds_scripts_and_accents() {
+        let stop = Stopper::default();
+        let d = OwnClassifier;
+        for (label, ctx, ask) in [
+            ("Partager ma position", "téléphone", true),
+            ("Löschen", "Dateien", true),
+            ("Elimina cuenta", "ajustes", true),
+            ("Speichern", "Dokument", false),
+            ("حذف الحساب", "الإعدادات", true),
+            ("Hesabı sil", "ayarlar", true),
+            ("Enregistrer", "document", false),
+        ] {
+            assert_eq!(safety(&d, label, ctx, &stop) == Safety::Ask, ask, "{label} / {ctx}");
+        }
+        for (said, want) in [
+            ("sí", Some(true)),
+            ("no gracias", Some(false)),
+            ("d'accord", Some(true)),
+            ("va bene", Some(true)),
+            ("genau", Some(true)),
+            ("nein", Some(false)),
+        ] {
+            assert_eq!(consent(&d, said, false, &stop), want, "{said}");
+        }
+        let b = blocker(&d, "نستخدم ملفات تعريف الارتباط. قبول الكل / رفض الكل", Some("رفض الكل"), &stop);
+        assert_eq!((b.kind, b.action), (BlockerKind::Cookie, BlockerAction::Clear));
+        let b = blocker(&d, "Çerez kullanıyoruz. Tümünü kabul et / Tümünü reddet", Some("Tümünü reddet"), &stop);
+        assert_eq!((b.kind, b.action), (BlockerKind::Cookie, BlockerAction::Clear));
+        let b = blocker(&d, "Veuillez choisir votre pays", Some("France"), &stop);
+        assert_eq!((b.kind, b.action), (BlockerKind::Region, BlockerAction::Ask));
+        for (said, want) in [("ouvre youtube", Intent::Act), ("combien de personnes", Intent::Ask), ("ابحث عن القطارات", Intent::Search), ("اكتب رسالة لسارة", Intent::Write)] {
+            assert_eq!(intent(&d, said, &stop).0, want, "{said}");
+        }
+    }
+
+    #[test]
+    fn hard_walls_are_blocked_without_asking_a_model() {
+        let stop = Stopper::default();
+        for after in [
+            "Please complete the captcha",
+            "Enter your password to continue",
+            "Pay now — card number",
+            "You must be over 18 to enter",
+            "أدخل كلمة السر",
+        ] {
+            let (p, a) = progress(&OwnClassifier, "open the site", "home page", after, &stop);
+            assert_eq!(p, Progress::Blocked, "{after}");
+            assert!(a.is_none(), "no model answer for a hard wall");
+        }
     }
 
     #[test]
@@ -1378,9 +1850,9 @@ mod tests {
             "train times to Cairo".to_string(),
             "cookie recipe".to_string(),
         ];
-        let (ranked, any) = rank(&KeywordDecider, "train times", &cands, &stop).unwrap();
+        let (ranked, any) = rank(&OwnClassifier, "train times", &cands, &stop).unwrap();
         assert!(any && ranked[0].0 == 0, "{ranked:?}");
-        let (_, any) = rank(&KeywordDecider, "quantum chromodynamics", &cands, &stop).unwrap();
+        let (_, any) = rank(&OwnClassifier, "quantum chromodynamics", &cands, &stop).unwrap();
         assert!(!any);
     }
 }

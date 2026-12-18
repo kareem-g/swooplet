@@ -426,8 +426,15 @@ pub fn detect(screen: &Screen, said: &str, blocked: bool, tried: &[String], pref
     }
 
     // ---- age gate: the adult owner confirms and enters ----
-    let age_ctx = has(&ctx, &["18", "age verification", "verify your age", "are you over", "years old", "adult", "العمر", "سنك", "yas dogrulama", "yasiniz", "yetiskin"])
-        && has(&ctx, &["18", "age", "adult", "العمر", "yetiskin", "yas"]);
+    // Require an explicit age/verification phrase: a bare number like
+    // "Memory usage - 18.1 MB" or "18 items" is not an age gate.
+    let age_ctx = has(&ctx, &[
+        "age verification", "verify your age", "age gate", "are you over 18", "over 18",
+        "are you 18", "18 or older", "under 18", "years old", "adults only",
+        "adult content", "enter your age", "date of birth", "birth date", "birthday",
+        "العمر", "فوق 18", "اقل من 18", "للبالغين", "عمرك", "سنك", "تاريخ الميلاد",
+        "yas dogrulama", "yasindan buyuk", "yasiniz", "18 yas", "yetiskin", "dogum tarihi",
+    ]) && has(&ctx, &["18", "age", "adult", "العمر", "عمر", "سن", "بالغ", "yas", "yetiskin"]);
     if age_ctx {
         // an unchecked "I am 18 / I agree" checkbox comes before Enter
         if let Some(c) = cands.iter().find(|c| {
@@ -436,7 +443,12 @@ pub fn detect(screen: &Screen, said: &str, blocked: bool, tried: &[String], pref
         }) {
             return Some(click(Kind::AgeGate, screen, c, "ticking the age confirmation"));
         }
-        if let Some(c) = pick_contains(&cands, &["i am 18", "im 18", "i am over 18", "over 18", "18 or older", "18+", "yes i am", "عمري 18", "فوق 18", "اكبر من 18", "18 yasindayim", "18 yasindan buyugum", "18 yasindan buyuk"], tried) {
+        // "18+" must be matched on the raw label: norm() drops '+', which made
+        // "18+" match any text containing the number 18 (e.g. memory usage).
+        if let Some(c) = cands.iter().find(|c| !tried.contains(&c.label) && c.row.name.to_lowercase().split_whitespace().any(|w| w.trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '+') == "18+")) {
+            return Some(click(Kind::AgeGate, screen, c, "confirming 18+"));
+        }
+        if let Some(c) = pick_contains(&cands, &["i am 18", "im 18", "i am over 18", "over 18", "18 or older", "yes i am", "عمري 18", "فوق 18", "اكبر من 18", "18 yasindayim", "18 yasindan buyugum", "18 yasindan buyuk"], tried) {
             return Some(click(Kind::AgeGate, screen, c, "confirming 18+"));
         }
         if let Some(c) = pick(&cands, &["enter", "enter site", "i agree", "agree", "yes", "دخول", "ادخل", "اوافق", "نعم", "giris", "siteye gir", "kabul ediyorum", "evet"], tried) {
@@ -668,6 +680,28 @@ mod tests {
         // unchecked age checkbox first, then Enter on the next round
         let s = screen("Example", &[("text", "Are you 18?"), ("checkbox", "I agree I am 18"), ("button", "Enter")]);
         assert_eq!(label(&go(&s)), "I agree I am 18");
+    }
+
+    #[test]
+    fn unrelated_number_18_is_not_an_age_gate() {
+        for (title, items) in [
+            ("127.0.0.1 Block Test - Solved - Google Chrome", vec![("text", "Solved. You can continue now."), ("item", "127.0.0.1 Block Test - Solved - Memory usage - 18.1 MB")]),
+            ("Files", vec![("text", "18 items selected"), ("button", "Open")]),
+            ("Shop", vec![("text", "Sale: 18% off"), ("button", "Buy")]),
+        ] {
+            let s = screen(title, &items);
+            assert!(detect(&s, "continue", false, &[], &[]).is_none(), "{title} misclassified as a blocker: {:?}", detect(&s, "continue", false, &[], &[]).map(|p| (p.kind, p.label)));
+        }
+        // Real age wording still matches.
+        for items in [
+            vec![("text", "You must be 18 years old to view this content."), ("button", "Enter")],
+            vec![("text", "Age verification"), ("button", "Enter")],
+            vec![("text", "هل عمرك فوق 18؟"), ("button", "دخول")],
+            vec![("text", "Yaş doğrulama: 18 yaşından büyük müsünüz?"), ("button", "18 yaşındayım")],
+        ] {
+            let s = screen("Example", &items);
+            assert!(matches!(detect(&s, "play", false, &[], &[]).map(|p| p.kind), Some(Kind::AgeGate)), "{items:?}");
+        }
     }
 
     #[test]

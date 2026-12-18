@@ -389,7 +389,18 @@ pub fn parse_hf(v: &Value, kind: Kind, repo: &str, web: &str, notes: &str) -> Op
         })
     }).collect();
     files.sort_by(|a, b| a.name.cmp(&b.name));
-    if files.is_empty() || (kind == Kind::Model && !files.iter().any(|f| f.name.to_lowercase().contains("mmproj"))) {
+    if kind == Kind::Model {
+        // A repo can publish several quantizations. Download the smallest
+        // complete pair (main weights + mmproj) instead of every variant.
+        let is_sense = |f: &File| f.name.to_lowercase().contains("mmproj");
+        let smallest = |sense: bool| files.iter().filter(|f| is_sense(f) == sense).min_by_key(|f| if f.size == 0 { u64::MAX } else { f.size }).cloned();
+        let (main, senses) = (smallest(false), smallest(true));
+        files = match (main, senses) {
+            (Some(a), Some(b)) => vec![a, b],
+            _ => return None,
+        };
+    }
+    if files.is_empty() {
         return None;
     }
     Some(Offer {
@@ -583,6 +594,14 @@ impl Checker {
         let mut text = String::new();
         resp.into_body().into_reader().take(4_000_000).read_to_string(&mut text).map_err(|_| "offline".to_string())?;
         serde_json::from_str(&text).map_err(|_| "an answer I don't understand".into())
+    }
+
+    /// The newest model files on Hugging Face, independent of other updates.
+    /// Used for the first-run download when the app ships without weights.
+    pub fn model_offer(&self, repo: &str, web: &str) -> Result<Option<Offer>, String> {
+        let v = self.get(&format!("{}/models/{repo}?blobs=true", self.hf_api))?;
+        let notes = self.get(&format!("{}/models/{repo}/commits/main", self.hf_api)).map(|c| parse_commits(&c)).unwrap_or_default();
+        Ok(parse_hf(&v, Kind::Model, repo, web, &notes))
     }
 
     /// One check of all three sources. Offers that survive skip/snooze come

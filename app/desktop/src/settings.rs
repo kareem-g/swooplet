@@ -33,8 +33,16 @@ pub struct Settings {
     pub sounds: bool,
     /// listen as soon as the popup opens
     pub listen: bool,
+    /// speak answers back with the local Kokoro voice (af_heart)
+    #[serde(default = "yes")]
+    pub speak: bool,
     /// a phone that has scanned the code can send commands
     pub phone: bool,
+    /// learn what apps and pages are in front, continuously in the
+    /// background, until paused or switched off (screen text is filtered
+    /// for secrets and sensitive windows; nothing is uploaded)
+    #[serde(default = "yes")]
+    pub mem_screen: bool,
     /// which display the phone is shown, by its place and size ("1920,0,2560,1440"); empty: the main one
     pub display: String,
     /// one-time migration done: the default display is the MAIN one.
@@ -49,6 +57,13 @@ pub struct Settings {
     pub update_interval: String,
     /// "stable" | "beta"
     pub update_channel: String,
+    /// optional open-source decision model for classification:
+    /// "" (built-in own classifier) | "laya" | "nanojev" | "openai"
+    pub classifier: String,
+    /// local server address for the chosen classifier
+    pub classifier_url: String,
+    /// model name (self-hosted OpenAI-compatible model; optional for Laya)
+    pub classifier_model: String,
 }
 fn yes() -> bool { true }
 impl Default for Settings {
@@ -71,13 +86,18 @@ impl Default for Settings {
             web: false,
             sounds: true,
             listen: true,
+            speak: true,
             phone: false,
+            mem_screen: true,
             display: String::new(),
             display_main_migrated: false,
             key: if cfg!(target_os = "macos") { "Alt+Space" } else { "Ctrl+Alt+Space" }.into(),
             update_auto: true,
             update_interval: "daily".into(),
             update_channel: "stable".into(),
+            classifier: String::new(),
+            classifier_url: String::new(),
+            classifier_model: String::new(),
         }
     }
 }
@@ -108,7 +128,41 @@ impl Settings {
         }
         Ok(Mind::Provider(Provider::new(url, &key, &self.vendor_model)))
     }
+
+    /// Optional open-source classification model chosen in Settings. The
+    /// built-in own classifier always stays on; this one can only add
+    /// caution when it spots risk. Keys come from the environment
+    /// (`SWOOPLET_CLASSIFIER_KEY`), never from the plain settings file.
+    pub fn classifier(&self) -> Option<std::sync::Arc<dyn swooplet_brain::decide::Decider + Send + Sync>> {
+        use std::sync::Arc;
+        use swooplet_brain::decide::{LayaDecider, NanoJevDecider, OpenModelDecider};
+        let kind = self.classifier.trim().to_lowercase();
+        let url = self.classifier_url.trim();
+        if url.is_empty() {
+            return None;
+        }
+        let key = std::env::var("SWOOPLET_CLASSIFIER_KEY").unwrap_or_default();
+        match kind.as_str() {
+            "laya" => {
+                let mut d = LayaDecider::new(url, &self.classifier_model, &key);
+                d.enabled = true;
+                Some(Arc::new(d))
+            }
+            "nanojev" | "nano-jev" => {
+                let mut d = NanoJevDecider::new(url, &key);
+                d.enabled = true;
+                Some(Arc::new(d))
+            }
+            "openai" | "open-model" | "open" => {
+                let mut d = OpenModelDecider::new(url, &self.classifier_model, &key);
+                d.enabled = !self.classifier_model.trim().is_empty();
+                Some(Arc::new(d))
+            }
+            _ => None,
+        }
+    }
 }
+
 
 /// The name that the key for web search is kept under.
 pub const SEARCH: &str = "brave-search";

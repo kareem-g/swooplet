@@ -29,16 +29,10 @@ jobs:
           for f in earlybird.safetensors tokenizer.json LICENSE NOTICE; do curl -fsSL --retry 8 --retry-all-errors -o "$f" "https://huggingface.co/sahilmahendrakar/Earlybird-29M/resolve/b24d6bd6b92ab2a0ef31e438b775662d495c0860/$f"; done
           echo "ef56c731f5270515e27f2fbd32a95b86b47b34874a58fccd1800d4f154695be2  earlybird.safetensors" | shasum -a 256 -c
           echo "3f8d7c0b5de24149c35ed0a56d88af2ab2a2a0b6c25a90448efa802b074ab987  tokenizer.json" | shasum -a 256 -c
-      - name: Model
-        run: |
-          mkdir models && cd models
-          for f in Swooplet-Omni-2B.Q4_K_M.gguf Swooplet-Omni-2B.mmproj-Q4_K_M.gguf LICENSE NOTICE.txt; do curl -fsSL --retry 8 --retry-all-errors -o "$f" "$PAGE/$f"; done
-          echo "87e863020ea6678a1ad8ff6458591e38930f008ce353d1fdbed2e1b8b9c2e05b  Swooplet-Omni-2B.Q4_K_M.gguf" | shasum -a 256 -c
-          echo "2fcbe4b22db0732dbf5dd7216a1c952835a5d5f13aab9ee3b4bcddc83310c6df  Swooplet-Omni-2B.mmproj-Q4_K_M.gguf" | shasum -a 256 -c
       - name: Build
         run: |
           rustup toolchain install stable --profile minimal && rustup default stable
-          ENGINE=$PWD/engine MODEL=$PWD/models app/desktop/mac_app.sh --release
+          ENGINE=$PWD/engine app/desktop/mac_app.sh --release
           du -sh app/target/release/Swooplet.app; strings -a app/target/release/Swooplet.app/Contents/MacOS/swooplet | grep -oE '/Users/[a-z]+' | sort | uniq -c
       - name: Pack
         run: |
@@ -51,15 +45,12 @@ jobs:
           open /Applications/Swooplet.app; for i in $(seq 60); do sleep 2; pgrep -f "Swooplet.app/Contents/Resources/engine/llama-server" >/dev/null && break; done; sleep 20
           pgrep -x swooplet && echo "the app runs"; pgrep -f "Contents/Resources/engine/llama-server -m" && echo "it started its own engine with its own model"
           sysctl -n kern.memorystatus_level; screencapture -x screen.png || true; pkill -x swooplet; sleep 4; pgrep -f llama-server && echo "the engine is still there" || echo "the engine ended with the app"
-          D=/Applications/Swooplet.app/Contents/Resources; "$D/engine/llama-server" -m $D/models/Swooplet-Omni-2B.Q4_K_M.gguf --mmproj $D/models/Swooplet-Omni-2B.mmproj-Q4_K_M.gguf -c 4096 -np 1 -ngl 99 -b 1024 -ub 1024 --cache-ram 0 --image-max-tokens 600 --port 8091 > engine.log 2>&1 &
-          python3 -m venv venv && . venv/bin/activate && pip -q install pillow huggingface_hub
-          hf download kareemgameel/Swooplet-Omni-2B swooplet.py examples/command.wav examples/screen.png --local-dir swooplet
-          cd swooplet; python ../.github/try_model.py || { tail -20 ../engine.log; exit 1; }
+          # The app pulls Swooplet-Omni-2B from Hugging Face on first start; no model is bundled in the DMG.
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: screen, path: screen.png, if-no-files-found: ignore }
       - name: Release
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          { echo "Swooplet for Mac, everything in one file: the app, the engine and the model. For Macs with an Apple chip (M1 or newer)."; echo; echo "1. Open the file and drag Swooplet into Applications."; echo "2. Open it. macOS stops it the first time, because the app is not registered with Apple. Go to System Settings, Privacy & Security, and choose Open Anyway."; echo "3. Allow Accessibility (to click and type) and Screen Recording (to look at the screen) when it asks."; echo; echo '```'; shasum -a 256 Swooplet-Mac.dmg; echo '```'; } > notes.md
+          { echo "Swooplet for Mac: the app and engine. Swooplet downloads Swooplet-Omni-2B from Hugging Face on first run. For Macs with an Apple chip (M1 or newer)."; echo; echo "1. Open the file and drag Swooplet into Applications."; echo "2. Open it. macOS stops it the first time, because the app is not registered with Apple. Go to System Settings, Privacy & Security, and choose Open Anyway."; echo "3. Allow Accessibility (to click and type) and Screen Recording (to look at the screen) when it asks."; echo; echo '```'; shasum -a 256 Swooplet-Mac.dmg; echo '```'; } > notes.md
           gh release create "mac-${{ github.run_number }}" Swooplet-Mac.dmg --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Mac test ${{ github.run_number }}" --notes-file notes.md

@@ -87,6 +87,11 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// Current Unix time in seconds, for callers that checkpoint a plan.
+pub fn now_secs() -> u64 {
+    now()
+}
+
 fn tidy(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -250,11 +255,18 @@ pub struct TaskState {
     /// What the person said when they interrupted, if anything.
     pub pending: String,
     pub note: String,
+    /// Checkpoint of a multi-step plan, in order. Kept across a failure,
+    /// an interruption and an app restart, so "continue" never repeats a
+    /// step that already succeeded.
+    pub steps: Vec<String>,
+    /// Index of the next step to run (0-based). On failure it stays on the
+    /// failed step; on success it advances past it.
+    pub next: usize,
 }
 
 impl Default for TaskState {
     fn default() -> Self {
-        TaskState { goal: String::new(), status: TaskStatus::Idle, started: 0, updated: 0, done: Vec::new(), pending: String::new(), note: String::new() }
+        TaskState { goal: String::new(), status: TaskStatus::Idle, started: 0, updated: 0, done: Vec::new(), pending: String::new(), note: String::new(), steps: Vec::new(), next: 0 }
     }
 }
 
@@ -418,6 +430,8 @@ impl Context {
             }
         }
         let t = &v["task"];
+        let steps: Vec<String> = t["steps"].as_array().map(|a| a.iter().filter_map(|d| d.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let next = (t["next"].as_u64().unwrap_or(0) as usize).min(steps.len());
         ctx.task = TaskState {
             goal: t["goal"].as_str().unwrap_or("").to_string(),
             status: TaskStatus::parse(t["status"].as_str().unwrap_or("")),
@@ -426,6 +440,8 @@ impl Context {
             done: t["done"].as_array().map(|a| a.iter().filter_map(|d| d.as_str().map(str::to_string)).collect()).unwrap_or_default(),
             pending: t["pending"].as_str().unwrap_or("").to_string(),
             note: t["note"].as_str().unwrap_or("").to_string(),
+            steps,
+            next,
         };
         if matches!(ctx.task.status, TaskStatus::Running | TaskStatus::Waiting) {
             ctx.task.status = TaskStatus::Interrupted;
@@ -505,20 +521,26 @@ impl Context {
 
     /// A new goal, or the interrupted one picked up again when the person
     /// repeats it or says what they interrupted with.
-    pub fn begin_task_at(&mut self, at: u64, goal: &str) {
+    pub fn begin_task_at(&mut self, at: u64, goal: &str) -> bool {
         let goal = clean(goal, MAX_COMMAND_CHARS);
         if goal.is_empty() {
-            return;
+            return false;
         }
-        let resumed = self.task.status == TaskStatus::Interrupted
+        // Resume an interrupted or failed task when the same goal is asked
+        // again (or its pending "what the person wanted instead"). The
+        // plan checkpoint survives, so completed steps are not repeated.
+        let resumable = matches!(self.task.status, TaskStatus::Interrupted | TaskStatus::Failed | TaskStatus::Waiting);
+        let resumed = resumable
             && (goal.eq_ignore_ascii_case(&self.task.goal) || goal.eq_ignore_ascii_case(&self.task.pending));
         if !resumed {
             self.task.done.clear();
             self.task.pending.clear();
             self.task.note.clear();
+            self.task.steps.clear();
+            self.task.next = 0;
             self.task.started = at;
         } else {
-            self.task.note = "resumed".to_string();
+            self.task.note = if self.task.steps.is_empty() { "resumed".to_string() } else { format!("resumed at step {}/{}", self.task.next + 1, self.task.steps.len()) };
         }
         self.task.goal = goal.clone();
         self.task.status = TaskStatus::Running;
@@ -528,6 +550,65 @@ impl Context {
         if !already {
             self.push(at, EventKind::Task, goal, "", "");
         }
+        resumed
+    }
+
+    /// Checkpoint a multi-step plan. Returns the index to start at: the
+    /// saved one when the same plan is resumed, else 0. Never moves the
+    /// checkpoint backwards, so a retry or restart cannot redo done steps.
+    pub fn plan_task_at(&mut self, at: u64, goal: &str, steps: &[String]) -> usize {
+        if steps.is_empty() {
+            return 0;
+        }
+        let same_goal = self.task.goal.eq_ignore_ascii_case(goal.trim());
+        let same_steps = self.task.steps.len() == steps.len()
+            && self.task.steps.iter().zip(steps).all(|(a, b)| a.trim().eq_ignore_ascii_case(b.trim()));
+        if same_goal && same_steps && self.task.next <= steps.len() {
+            self.task.updated = at;
+            self.dirty = true;
+            return self.task.next;
+        }
+        self.task.steps = steps.iter().map(|s| clean(s, MAX_COMMAND_CHARS)).collect();
+        self.task.next = 0;
+        self.task.updated = at;
+        self.dirty = true;
+        0
+    }
+
+    /// A plan step succeeded: advance the durable checkpoint past it.
+    pub fn advance_step_at(&mut self, at: u64, index: usize) -> usize {
+        let next = (index + 1).min(self.task.steps.len());
+        if next > self.task.next {
+            self.task.next = next;
+        }
+        self.task.updated = at;
+        self.dirty = true;
+        self.task.next
+    }
+
+    /// A plan step failed: keep the checkpoint on that step so "continue"
+    /// retries exactly where it stopped.
+    pub fn checkpoint_failed_at(&mut self, at: u64, index: usize, why: &str) -> usize {
+        if !self.task.steps.is_empty() {
+            self.task.next = index.min(self.task.steps.len());
+            self.task.updated = at;
+            self.task.note = clean(why, MAX_ACTION_CHARS);
+            self.dirty = true;
+        }
+        self.task.next
+    }
+
+    /// Is there a saved plan with steps still to do?
+    pub fn can_resume(&self) -> bool {
+        !self.task.steps.is_empty()
+            && self.task.next < self.task.steps.len()
+            && matches!(self.task.status, TaskStatus::Interrupted | TaskStatus::Failed | TaskStatus::Waiting)
+    }
+
+    /// Steps still to do, in order, from the saved checkpoint.
+    pub fn remaining_steps(&self) -> &[String] {
+        let at = self.task.next.min(self.task.steps.len());
+        &self.task.steps[at..]
     }
 
     pub fn finish_task(&mut self, status: TaskStatus, note: &str) {
@@ -545,6 +626,9 @@ impl Context {
         }
         if status != TaskStatus::Interrupted {
             self.task.pending.clear();
+        }
+        if status == TaskStatus::Done {
+            self.task.next = self.task.steps.len();
         }
         self.verify_pending = true;
         self.dirty = true;
@@ -746,10 +830,17 @@ impl Context {
                 if !self.task.pending.is_empty() {
                     task_line += &format!("; person then said: {}", self.task.pending);
                 }
+                if !self.task.steps.is_empty() {
+                    let at = self.task.next.min(self.task.steps.len());
+                    task_line += &format!("; plan: {}", self.task.steps.join(" -> "));
+                    if at < self.task.steps.len() && matches!(self.task.status, TaskStatus::Interrupted | TaskStatus::Failed | TaskStatus::Waiting) {
+                        task_line += &format!("; next step {}/{}: {}", at + 1, self.task.steps.len(), self.task.steps[at]);
+                    }
+                }
                 if !self.task.note.is_empty() {
                     task_line += &format!("; {}", self.task.note);
                 }
-                task_line = cut(&task_line, 320);
+                task_line = cut(&task_line, 480);
             }
         }
 
@@ -1072,6 +1163,7 @@ impl Context {
                 "started": self.task.started, "updated": self.task.updated,
                 "done": self.task.done, "pending": self.task.pending,
                 "note": self.task.note,
+                "steps": self.task.steps, "next": self.task.next,
             },
         });
         let body = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
@@ -1265,6 +1357,42 @@ mod tests {
         let block = c.assemble("continue telling Mesut", "");
         assert!(block.contains("Mesut") && block.contains("interrupted"), "{block}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_checkpoint_advances_stays_on_failure_and_survives_restart() {
+        let dir = folder("checkpoint");
+        let steps = vec!["open notes".to_string(), "click save".to_string(), "press tab".to_string()];
+        {
+            let mut c = Context::open(&dir).unwrap();
+            assert!(!c.begin_task_at(100, "open notes, then click save, then press tab"));
+            assert_eq!(c.plan_task_at(101, "open notes, then click save, then press tab", &steps), 0);
+            c.advance_step_at(102, 0);
+            assert_eq!(c.task().next, 1);
+            c.checkpoint_failed_at(103, 1, "that is gone");
+            c.finish_task_at(104, TaskStatus::Failed, "that is gone");
+            assert!(c.can_resume());
+            assert_eq!(c.remaining_steps(), &steps[1..]);
+            assert!(c.assemble("continue", "").contains("click save"), "{}", c.assemble("continue", ""));
+            c.save().unwrap();
+        }
+        let mut c = Context::open(&dir).unwrap();
+        assert_eq!(c.task().status, TaskStatus::Failed);
+        assert_eq!((c.task().next, c.task().steps.len()), (1, 3));
+        // repeating the same goal resumes (does not clear the checkpoint)
+        assert!(c.begin_task_at(200, "open notes, then click save, then press tab"));
+        assert_eq!(c.task().next, 1, "checkpoint preserved across restart");
+        // a new task clears it
+        assert!(!c.begin_task_at(300, "open calculator"));
+        assert!(c.task().steps.is_empty() && c.task().next == 0 && !c.can_resume());
+        // old context files without steps still load
+        let old = folder("oldctx");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(FILE_NAME), r#"{"version":1,"task":{"goal":"x","status":"interrupted","done":[]}}"#).unwrap();
+        let c = Context::open(&old).unwrap();
+        assert!(c.task().steps.is_empty() && c.task().next == 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&old);
     }
 
     #[test]

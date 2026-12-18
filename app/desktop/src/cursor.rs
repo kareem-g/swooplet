@@ -119,7 +119,9 @@ pub fn for_act(a: &Act, seq: u64, resolve: impl Fn(&Spot) -> Option<((f64, f64),
         Act::Type(_, _) => Some(CursorEvent::new("type", seq)),
         Act::Key(k, _) => {
             let mut e = CursorEvent::new("key", seq);
-            e.name = k.clone();
+            // Never typed text; a readable key name for the one action chip
+            // ("ctrl+t" -> "Ctrl+T", "space" -> "Space").
+            e.name = key_label(k);
             Some(e)
         }
         Act::Scroll(_, _) => Some(CursorEvent::new("scroll", seq)),
@@ -135,6 +137,31 @@ pub fn for_act(a: &Act, seq: u64, resolve: impl Fn(&Spot) -> Option<((f64, f64),
     }?;
     e.seq = seq;
     Some(e)
+}
+
+/// Human-readable key/shortcut label for the cursor chip. Keeps the
+/// structure of the shortcut but never carries typed text.
+pub fn key_label(k: &str) -> String {
+    let one = |part: &str| match part.to_lowercase().as_str() {
+        "ctrl" | "control" => "Ctrl".to_string(),
+        "cmd" | "command" => "Cmd".to_string(),
+        "alt" | "option" => "Alt".to_string(),
+        "shift" => "Shift".to_string(),
+        "win" | "super" => "Win".to_string(),
+        "enter" | "return" => "Enter".to_string(),
+        "space" => "Space".to_string(),
+        "escape" | "esc" => "Esc".to_string(),
+        "tab" => "Tab".to_string(),
+        "backspace" => "Backspace".to_string(),
+        "delete" | "del" => "Delete".to_string(),
+        "up" | "down" | "left" | "right" => {
+            let mut c = part.chars();
+            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+        }
+        p if p.chars().count() == 1 => p.to_uppercase(),
+        _ => part.to_string(),
+    };
+    k.split('+').map(one).collect::<Vec<_>>().join("+")
 }
 
 fn named(kind: &'static str, name: &str, seq: u64) -> Option<CursorEvent> {
@@ -195,6 +222,13 @@ mod tests {
         let v = e.phone_json(Some(main));
         assert_eq!(v["inside"], false);
         assert_eq!(v["u"], 0.0);
+    }
+
+    #[test]
+    fn key_names_are_readable_not_garbled() {
+        assert_eq!(key_label("ctrl+t"), "Ctrl+T");
+        assert_eq!(key_label("space"), "Space");
+        assert_eq!(key_label("shift+tab"), "Shift+Tab");
     }
 
     #[test]

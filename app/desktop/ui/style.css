@@ -95,15 +95,15 @@ svg.i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-widt
 
 /* ---------- circles and arrows on the screen ---------- */
 #draw { position: fixed; inset: 0; width: 100%; height: 100%; }
-#draw path, #draw rect { fill: none; stroke: var(--c); stroke-width: 5; stroke-linecap: round; stroke-linejoin: round; filter: drop-shadow(0 1px 4px rgb(0 0 0 / 0.4)); }
-#draw .ring { stroke-width: 4; fill: color-mix(in srgb, var(--c) 10%, transparent); }
-#draw .ink { stroke-width: 4.5; }
-#draw .new .line { stroke-dasharray: 1; stroke-dashoffset: 1; animation: ink 0.4s var(--late, 0s) cubic-bezier(0.3, 0.7, 0.3, 1) forwards; }
+#draw path, #draw rect, #draw polygon, #draw circle, #draw ellipse { fill: none; stroke: var(--c); stroke-width: 5.5; stroke-linecap: round; stroke-linejoin: round; filter: drop-shadow(0 2px 5px rgb(0 0 0 / 0.5)) drop-shadow(0 0 1px rgb(255 255 255 / 0.35)); }
+#draw .ring { stroke-width: 4; fill: color-mix(in srgb, var(--c) 12%, transparent); }
+#draw .ink { stroke-width: 5.5; }
+#draw .new .line { stroke-dasharray: 1; stroke-dashoffset: 1; animation: ink 0.45s var(--late, 0s) cubic-bezier(0.3, 0.7, 0.3, 1) forwards; }
 @keyframes ink { to { stroke-dashoffset: 0; } }
 html.pen body { cursor: crosshair; background: rgb(0 0 0 / 0.02); touch-action: none; }
 .tag, .words { position: fixed; max-width: 60vw; color: #fff; }
-.tag { padding: 5px 12px; border-radius: 99px; background: var(--c); font-weight: 600; font-size: 14px; box-shadow: 0 2px 12px rgb(0 0 0 / 0.35); }
-.words { color: var(--c); font-size: 30px; font-weight: 700; line-height: 1.2; letter-spacing: -0.015em; text-align: center; white-space: pre-wrap; paint-order: stroke fill; -webkit-text-stroke: 4px #fff; filter: drop-shadow(0 1px 3px rgb(0 0 0 / 0.5)); }
+.tag { padding: 5px 12px; border-radius: 99px; background: var(--c); font-weight: 600; font-size: 14px; box-shadow: 0 3px 14px rgb(0 0 0 / 0.4); }
+.words { color: var(--c); font-size: 31px; font-weight: 750; line-height: 1.22; letter-spacing: -0.015em; text-align: center; white-space: pre-wrap; paint-order: stroke fill; -webkit-text-stroke: 4.5px #fff; filter: drop-shadow(0 2px 5px rgb(0 0 0 / 0.6)); text-shadow: 0 2px 9px rgb(0 0 0 / 0.45); }
 .new.tag, .new.words { animation: show 0.25s 0.3s both; }
 @keyframes show { from { opacity: 0; } }
 
@@ -122,3 +122,11 @@ html.pen body { cursor: crosshair; background: rgb(0 0 0 / 0.02); touch-action: 
 #update .acts { display: flex; gap: 6px; margin-top: 12px; }
 #update .acts button { min-height: 34px; padding: 0 16px; background: var(--fill); font-size: 14px; font-weight: 550; }
 #update .acts .go { background: var(--solid); color: var(--on-solid); }
+
+/* blocker card: why it stopped and real choices; persists until answered */
+#blocked { display: grid; gap: 10px; margin-top: 6px; }
+#blocked h2 { margin: 0; font-size: 17px; font-weight: 650; }
+#blocked p { margin: 0; color: var(--soft); overflow-wrap: anywhere; }
+#blocked .acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+#blocked .acts button { min-height: 34px; padding: 0 16px; background: var(--fill); font-size: 14px; font-weight: 550; }
+#blocked .acts .go { background: var(--solid); color: var(--on-solid); }

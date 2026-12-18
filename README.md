@@ -78,7 +78,7 @@ You don't have to press anything while you talk. Open the popup, speak, and stop
 
 ## Install on a Mac
 
-For Macs with an Apple chip (M1 or newer). The app, the engine and the model are all in one file.
+For Macs with an Apple chip (M1 or newer). The app and the engine are in one file; Swooplet downloads the Swooplet-Omni-2B model from Hugging Face on first start (so model downloads count on Hugging Face).
 
 1. Download [Swooplet-Mac.dmg](https://github.com/kareem-g/swooplet/releases/latest/download/Swooplet-Mac.dmg), open it, and drag Swooplet into Applications.
 2. Open Swooplet. macOS stops it the first time, because the app is not registered with Apple. If you trust it, go to **System Settings, Privacy & Security** and choose **Open Anyway**.
@@ -94,16 +94,15 @@ After an update, macOS asks for these again. Remove the old Swooplet from both l
 
 ## Install on Linux
 
-For Debian, Ubuntu, Mint and similar systems, 64-bit. You need both files from the [newest release](https://github.com/kareem-g/swooplet/releases/latest):
+For Debian, Ubuntu, Mint and similar systems, 64-bit. You need the app from the [newest release](https://github.com/kareem-g/swooplet/releases/latest):
 
 1. the app: `Swooplet_…_amd64.deb`
-2. the model: `swooplet-model_…_all.deb` (1.4 GB)
 
 ```bash
-sudo apt install ./Swooplet_*_amd64.deb ./swooplet-model_*_all.deb
+sudo apt install ./Swooplet_*_amd64.deb
 ```
 
-Then start **Swooplet** from your apps. Starting it a second time also opens the popup, so you can bind it to any key.
+Then start **Swooplet** from your apps. On first start it pulls the Swooplet-Omni-2B model from Hugging Face into its own data folder (about 1.4 GB, counted on Hugging Face); progress is shown in Settings. Starting it a second time also opens the popup, so you can bind it to any key.
 
 | Needs | |
 |---|---|

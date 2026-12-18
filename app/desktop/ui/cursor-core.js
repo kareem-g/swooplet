@@ -184,6 +184,21 @@ const CursorCore = (() => {
       window: () => "النافذة",
       otherDisplay: () => "على الشاشة التانية",
     },
+    tr: {
+      click: (n) => (n ? `${n} tıklanıyor` : "Tıklanıyor"),
+      double: (n) => (n ? `${n} çift tıklanıyor` : "Çift tıklanıyor"),
+      right: (n) => (n ? `${n} sağ tıklanıyor` : "Sağ tıklanıyor"),
+      drag: () => "Sürükleniyor",
+      type: () => "Yazılıyor",
+      key: (n) => (n ? `${n} basılıyor` : "Tuşa basılıyor"),
+      scroll: () => "Kaydırılıyor",
+      open: (n) => (n ? `${n} açılıyor` : "Açılıyor"),
+      guide: (n) => n || "Burada",
+      menu: (n) => (n ? `${n} açılıyor` : "Menü açılıyor"),
+      set: (n) => n || "Değiştiriliyor",
+      window: () => "Pencere",
+      otherDisplay: () => "Diğer ekranda",
+    },
   };
 
   /** Language of a command: Arabic script wins, else the settings language, else English. */
@@ -295,7 +310,11 @@ const CursorCore = (() => {
         case "right":
           if (hasPoint) goTo(e.x, e.y, nowMs);
           state = "acting";
-          // Ripple fires on arrival: schedule it at segment end, not event time.
+          // Light the target first (when the host knows its rect), then the
+          // ripple fires when the tile arrives, never at event time.
+          if (e.rect && (e.rect.w > 0 || e.rect.h > 0)) {
+            guide = { shape: "highlight", rect: e.rect, untilMs: nowMs + 700 };
+          }
           ripples.push({ x: hasPoint ? e.x : pos && pos.x, y: hasPoint ? e.y : pos && pos.y, startMs: nowMs + (seg ? seg.ms : 0), kind: e.kind });
           if (e.kind === "double") {
             ripples.push({ x: hasPoint ? e.x : pos && pos.x, y: hasPoint ? e.y : pos && pos.y, startMs: nowMs + (seg ? seg.ms : 0) + 160, kind: e.kind });
@@ -361,6 +380,9 @@ const CursorCore = (() => {
       }
       trail = trail.filter((t) => nowMs - t.t < DESIGN.trailMs);
       ripples = ripples.filter((r) => nowMs - r.startMs < DESIGN.rippleMs);
+      // One clean click feedback, never a stack of concentric rings from a
+      // quick double-click or synthetic events.
+      if (ripples.length > 1) ripples = ripples.slice(-1);
       if (guide && nowMs > guide.untilMs) guide = null;
 
       const idleFor = nowMs - lastEventMs;
@@ -380,7 +402,7 @@ const CursorCore = (() => {
         pos, state, label, ghost, opacity, kind,
         ripples: ripples.map((r) => {
           const t = clamp((nowMs - r.startMs) / DESIGN.rippleMs, 0, 1);
-          return { x: r.x, y: r.y, kind: r.kind, t, radius: DESIGN.rippleFrom + (DESIGN.rippleTo - DESIGN.rippleFrom) * easeInOutCubic(t), alpha: (1 - t) * 0.85, started: nowMs >= r.startMs };
+          return { x: r.x, y: r.y, kind: r.kind, t, radius: DESIGN.rippleFrom + (DESIGN.rippleTo - DESIGN.rippleFrom) * easeInOutCubic(t), alpha: (1 - t) * 0.55, started: nowMs >= r.startMs };
         }).filter((r) => r.started),
         trail: trail.map((t) => ({ x: t.x, y: t.y, alpha: 1 - (nowMs - t.t) / DESIGN.trailMs })),
         guide,

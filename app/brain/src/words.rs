@@ -8,6 +8,11 @@ pub const HEAD: &str = "<|im_start|>system\nYou control the computer. Answer onl
 pub const SAID: &str = "The person said:";
 pub const ANSWER: &str = "<|im_end|>\n<|im_start|>assistant\n<think></think>";
 pub const WRITER: &str = "You write text that is typed straight into the app the person has open. Reply with only that text, with no introduction, no explanation and no markdown. Use exactly what the person gave you and keep it short. Lists have one item per line. Emails start with the greeting and end with a short closing. Never invent names, times or facts; leave them out.";
+/// Natural conversation: no hardcoded command mapping, just the model's answer.
+pub const REPLIER: &str = "You are Swooplet, a warm and capable computer assistant running on the person's own computer. Reply naturally and briefly to whatever they say, in their language. Answer their question or request as well as you can from your own knowledge. Do not output action syntax, command names, JSON or markdown unless they ask for formatting. Never say you are a list of programmed phrases; just give the pure answer.";
+pub fn reply_prompt(what: &str) -> String {
+    format!("<|im_start|>system\n{REPLIER}<|im_end|>\n<|im_start|>user\n{}{ANSWER}", safe(what))
+}
 /// Picture sizes in blocks of 32x32, as in training: the whole screen, then a close-up.
 pub const LOOK: u32 = 600;
 pub const CLOSE: u32 = 200;
@@ -1088,7 +1093,6 @@ fn arabic_site(name: &str) -> &'static str {
         "جوجل مابس" | "خرايط جوجل" => "maps.google.com",
         "ترجمه جوجل" => "translate.google.com",
         "كلود" | "claude" => "claude.ai",
-        "مثال" | "مثال" | "مثال" | "مثال" | "example" => "example.com",
         _ => "",
     }
 }
@@ -1334,7 +1338,7 @@ pub fn turkish_send(said: &str) -> Option<(String, String)> {
 }
 /// The tab named in "go to the existing YouTube tab", if any.
 pub fn tab_target(said: &str) -> Option<String> {
-    // "Açık olan example sekmesine git", "YouTube sekmesini aç": the tab
+    // "Açık olan YouTube sekmesine git", "YouTube sekmesini aç": the tab
     // named in Turkish, the one already open, never a new one.
     {
         let (_, norm) = turkish_tokens(said);
@@ -1396,7 +1400,7 @@ pub fn tab_target(said: &str) -> Option<String> {
 }
 /// A browser task named in the words themselves, whatever is in front now
 /// (or even when nothing can be seen): "open new chrome tab and open
-/// example site" must work by keyboard without first reading the screen.
+/// YouTube site" must work by keyboard without first reading the screen.
 /// Returns the browser app to focus first, and the keyboard steps.
 pub fn browser_steps_named(said: &str, rows: &[Row]) -> Option<(String, Vec<Step>)> {
     let low = said.to_lowercase();
@@ -1417,7 +1421,7 @@ pub fn browser_steps_named(said: &str, rows: &[Row]) -> Option<(String, Vec<Step
     {
         let low_tr = said.to_lowercase();
         if low_tr.contains("sekme") || low_tr.contains("ana ekran") {
-            let site = ["youtube", "example", "whatsapp", "github", "gmail", "telegram", "instagram", "facebook", "reddit", "netflix", "spotify"]
+            let site = ["youtube", "whatsapp", "github", "gmail", "telegram", "instagram", "facebook", "reddit", "netflix", "spotify"]
                 .iter().find(|w| low_tr.contains(**w));
             if let Some(site) = site {
                 let en = format!("open new chrome tab and open {site} site");
@@ -1454,7 +1458,7 @@ pub fn browser_steps(said: &str, app: &str, rows: &[Row]) -> Option<Vec<Step>> {
     let tr_new_tab = arp.contains(" yeni sekme ") && turkish_stem(&arp, &["ac", "olustur"]);
     let new_tab = (low.contains("new") && low.contains("tab") && ["open", "create", "make", "start"].iter().any(|v| low.starts_with(v) || low.contains(&format!(" {v} ")))) || ar_new_tab || tr_new_tab;
     // what to search for or open, if the person said it in the same breath:
-    // "open new chrome tab and open example site", "search for x and open the site"
+    // "open new chrome tab and open youtube site", "search for x and open the site"
     let query = |s: &str| -> Option<String> {
         let l = s.to_lowercase();
         for v in ["search for ", "search ", "google ", "look up ", "go to ", "visit ", "open "] {
@@ -1477,7 +1481,7 @@ pub fn browser_steps(said: &str, app: &str, rows: &[Row]) -> Option<Vec<Step>> {
                 if v == "open " && !site && !q.contains('.') {
                     continue;
                 }
-                // "open example site" and "search for example and open the site" mean the site itself
+                // "open youtube site" and "search for youtube and open the site" mean the site itself
                 if site && !q.contains('.') && !q.contains(' ') {
                     return Some(format!("{q}.com"));
                 }
@@ -1760,13 +1764,13 @@ mod tests {
         assert_eq!(b("open the calculator"), None);
         assert_eq!(b("open new chrome tab and open example site"), Some(vec![Step::Key("newtab".into(), 1), Step::Key("address".into(), 1), Step::Type("example.com".into()), Step::Key("enter".into(), 1)]));
         // named in the words: works even when the screen cannot be read at all
-        assert_eq!(browser_steps_named("open new chrome tab and open example site", &[]),
-            Some(("Google Chrome".into(), vec![Step::Key("newtab".into(), 1), Step::Key("address".into(), 1), Step::Type("example.com".into()), Step::Key("enter".into(), 1)])));
+        assert_eq!(browser_steps_named("open new chrome tab and open youtube site", &[]),
+            Some(("Google Chrome".into(), vec![Step::Key("newtab".into(), 1), Step::Key("address".into(), 1), Step::Type("youtube.com".into()), Step::Key("enter".into(), 1)])));
         assert_eq!(browser_steps_named("open the calculator", &[]), None);
         // Arabic + Egyptian: same keyboard recipe, no screen needed
-        for said in ["افتح تبويب جديد في كروم وافتح موقع مثال", "افتح تاب جديد في الكروم وافتح موقع مثال"] {
+        for said in ["افتح تبويب جديد في كروم وافتح موقع يوتيوب", "افتح تاب جديد في الكروم وافتح موقع يوتيوب"] {
             assert_eq!(browser_steps_named(said, &[]),
-                Some(("Google Chrome".into(), vec![Step::Key("newtab".into(), 1), Step::Key("address".into(), 1), Step::Type("example.com".into()), Step::Key("enter".into(), 1)])), "{said}");
+                Some(("Google Chrome".into(), vec![Step::Key("newtab".into(), 1), Step::Key("address".into(), 1), Step::Type("youtube.com".into()), Step::Key("enter".into(), 1)])), "{said}");
         }
         assert_eq!(b("search for example and open the site"), Some(vec![Step::Key("address".into(), 1), Step::Type("example.com".into()), Step::Key("enter".into(), 1)]));
         assert_eq!(b("switch tabs"), Some(vec![Step::Key("nexttab".into(), 1)]));
@@ -1995,14 +1999,14 @@ mod tests {
         assert_eq!(b("tam ekrandan çık"), key("escape"));
         assert_eq!(browser_steps("YouTube'u aç", "Calculator", &[]), None);
         // the tab that is already open, by name, then a video on it
-        assert_eq!(steps_in("Açık olan example sekmesine git ve bir video aç"),
-            ["Açık olan example sekmesine git", "bir video aç"]);
-        assert_eq!(tab_target("Açık olan example sekmesine git ve bir video aç"), Some("example".into()));
+        assert_eq!(steps_in("Açık olan YouTube sekmesine git ve bir video aç"),
+            ["Açık olan YouTube sekmesine git", "bir video aç"]);
+        assert_eq!(tab_target("Açık olan YouTube sekmesine git ve bir video aç"), Some("youtube".into()));
         assert_eq!(tab_target("YouTube sekmesini aç"), Some("youtube".into()));
         assert_eq!(tab_target("yeni sekme aç"), None);
         assert_eq!(tab_target("üçüncü sekme"), None);
-        let tabs = vec![Row { role: "tab", name: "example".into(), ..Default::default() }];
-        assert_eq!(browser_steps("Açık olan example sekmesine git ve bir video aç", "Chromium", &tabs),
+        let tabs = vec![Row { role: "tab", name: "YouTube".into(), ..Default::default() }];
+        assert_eq!(browser_steps("Açık olan YouTube sekmesine git ve bir video aç", "Chromium", &tabs),
             Some(vec![Step::Click(How::Click, To::Row(1)), Step::Next("click a video".into())]));
         // one sentence that is not two steps
         assert_eq!(steps_in("Mesut'a kedi ve köpek hakkında hikaye gönder"), ["Mesut'a kedi ve köpek hakkında hikaye gönder"]);
@@ -2028,7 +2032,7 @@ mod tests {
             Some(vec![Step::Key("newtab".into(), 1), Step::Key("address".into(), 1), Step::Type("youtube.com".into()), Step::Key("enter".into(), 1)]));
         assert_eq!(b("sekmeler arasinda gecis yap"), key("nexttab"));
         assert_eq!(r("ana ekrana gec"), Some(Reflex::Do(Step::Key("desktop".into(), 1))));
-        assert_eq!(tab_target("acik olan example sekmesine git ve bir video ac"), Some("example".into()));
+        assert_eq!(tab_target("acik olan youtube sekmesine git ve bir video ac"), Some("youtube".into()));
     }
     #[test]
     fn blanks_are_left_out() {

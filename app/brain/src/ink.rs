@@ -13,6 +13,11 @@ pub enum Shape {
     Cross,
     Check,
     Star,
+    Triangle,
+    Diamond,
+    Heart,
+    Smile,
+    Plus,
     Text,
 }
 impl Shape {
@@ -26,6 +31,11 @@ impl Shape {
             Shape::Cross => "cross",
             Shape::Check => "check",
             Shape::Star => "star",
+            Shape::Triangle => "triangle",
+            Shape::Diamond => "diamond",
+            Shape::Heart => "heart",
+            Shape::Smile => "smile",
+            Shape::Plus => "plus",
             Shape::Text => "text",
         }
     }
@@ -106,6 +116,11 @@ fn shape_of(word: &str) -> Option<Shape> {
         "cross" => Shape::Cross,
         "check" | "checkmark" | "tick" => Shape::Check,
         "star" => Shape::Star,
+        "triangle" => Shape::Triangle,
+        "diamond" | "rhombus" => Shape::Diamond,
+        "heart" => Shape::Heart,
+        "smile" | "smiley" | "smiley face" | "smile face" => Shape::Smile,
+        "plus" | "plus sign" | "crosshair" => Shape::Plus,
         _ => return None,
     })
 }
@@ -136,11 +151,11 @@ pub fn ink(said: &str) -> Option<Ink> {
     if let Some(n) = erase {
         let rest = w.small[n..].join(" ");
         let rest = ["the ", "all the ", "all ", "my ", "that ", "those ", "your "].iter().find_map(|p| rest.strip_prefix(p)).unwrap_or(&rest).trim_end_matches(" on the screen").trim_end_matches(" from the screen").to_string();
-        let marks = ["drawing", "drawings", "arrow", "arrows", "circle", "circles", "box", "boxes", "mark", "marks", "ring", "label", "labels", "annotations", "everything you drew"];
+        let marks = ["drawing", "drawings", "arrow", "arrows", "circle", "circles", "box", "boxes", "mark", "marks", "ring", "label", "labels", "annotations", "heart", "hearts", "star", "stars", "triangle", "triangles", "diamond", "diamonds", "smile", "smiles", "text", "texts", "everything you drew"];
         return (marks.contains(&rest.as_str()) || (rest == "screen" && w.small[0] == "clear")).then_some(Ink::Clear);
     }
     // "on the screen" says clearly that it is about drawing
-    let on_screen = ["on the screen", "on my screen", "on screen", "over the screen", "on top of the screen"].iter().find_map(|p| w.find(p));
+    let on_screen = ["on the screen", "on my screen", "to the screen", "to my screen", "onto the screen", "on screen", "over the screen", "on top of the screen"].iter().find_map(|p| w.find(p));
     if let Some((a, b)) = on_screen {
         w.cut(a, b);
     }
@@ -189,10 +204,11 @@ pub fn ink(said: &str) -> Option<Ink> {
     w.skip(&["me"]);
     w.skip(&["a big", "an", "a", "the", "some", "big"]);
     // words on the screen: 'add a label saying "click here" next to the save button'
-    let label = w.skip(&["text", "words", "word", "label", "note", "title", "message"]);
+    let label = w.skip(&["text", "words", "word", "label", "note", "title", "message", "caption", "writing"]);
     let first = w.small.first().map(String::as_str).unwrap_or("");
     let shape = if label { None } else { shape_of(first) };
-    if let Some(shape) = shape.filter(|s| clear || draw || *s == Shape::Arrow || w.small.get(1).is_some_and(|n| n == "around")) {
+    let located = w.small.iter().any(|n| ["around", "next", "beside", "near", "above", "below", "under", "over"].contains(&n.as_str()));
+    if let Some(shape) = shape.filter(|s| clear || draw || *s == Shape::Arrow || located) {
         w.cut(0, 1);
         w.skip(&["mark", "sign", "icon"]);
         let found = WHERE.iter().filter_map(|p| w.find(p)).min();
@@ -200,7 +216,7 @@ pub fn ink(said: &str) -> Option<Ink> {
         return made(shape, String::new(), target(&w.text(from, n)));
     }
     if (clear && !w.big.is_empty()) || label {
-        w.skip(&["saying", "that says", "which says", "says", "with"]);
+        w.skip(&["saying", "that says", "which says", "says", "with", "that reads", "which reads", "reading", "to say", "as"]);
         // the last place word splits the text from where it goes; "write meet me at noon on the screen" has none after "on the screen" was taken out
         let near = ["next to", "on top of", "beside", "near", "above", "below", "under", "over", "at the", "in the", "on the", "by the"];
         let split = near.iter().filter_map(|p| (1..w.small.len()).rev().find_map(|i| w.starts(i, p).map(|n| (i, i + n)))).max();
@@ -241,6 +257,11 @@ mod tests {
         assert_eq!(d("draw an arrow here").2, Target::Place(0.5, 0.45));
         assert_eq!(d("draw an arrow at my mouse").2, Target::Mouse);
         assert_eq!(d("underline the title on the screen"), (Shape::Underline, "".into(), at("title"), "blue"));
+        assert_eq!(d("draw a green triangle around the warning"), (Shape::Triangle, "".into(), at("warning"), "green"));
+        assert_eq!(d("put a purple diamond next to the total"), (Shape::Diamond, "".into(), at("total"), "purple"));
+        assert_eq!(d("draw a red heart around the like button"), (Shape::Heart, "".into(), at("like button"), "red"));
+        assert_eq!(d("add a yellow smiley on the screen").0, Shape::Smile);
+        assert_eq!(d("draw a pink plus beside the save button"), (Shape::Plus, "".into(), at("save button"), "pink"));
     }
     #[test]
     fn words_on_the_screen() {
@@ -248,6 +269,9 @@ mod tests {
         assert_eq!(d("write Click here next to the save button on the screen"), (Shape::Text, "Click here".into(), at("save button"), "blue"));
         assert_eq!(d("add a red label saying \"Old price\" above the total"), (Shape::Text, "Old price".into(), at("total"), "red"));
         assert_eq!(d("type Welcome on my screen at the top"), (Shape::Text, "Welcome".into(), Target::Place(0.5, 0.14), "blue"));
+        assert_eq!(d("add text Hello everyone on the screen"), (Shape::Text, "Hello everyone".into(), Target::Place(0.5, 0.45), "blue"));
+        assert_eq!(d("put the text Meeting at noon to the screen"), (Shape::Text, "Meeting at noon".into(), Target::Place(0.5, 0.45), "blue"));
+        assert_eq!(d("add on screen text Please wait in orange"), (Shape::Text, "Please wait".into(), Target::Place(0.5, 0.45), "orange"));
     }
     #[test]
     fn not_about_drawing() {

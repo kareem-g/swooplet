@@ -1,25 +1,25 @@
 "use strict";
 /*
- * Desktop agent-cursor overlay renderer. One window per display; Rust tells
- * this window which display it covers ("cursor-display") and broadcasts every
- * executor event ("cursor") to all of them. Each window converts global
- * logical points to its own local points and only paints what is near it, so
- * the orb crossing from the second display (0,0) to the main one (1920,0)
- * just works — no primary-display assumption anywhere.
- *
- * 60fps / low CPU: transform + opacity only, element-sized backdrop blur,
- * and the rAF loop stops completely once the cursor has faded out.
+ * Desktop agent-cursor overlay renderer: one transparent canvas per display,
+ * cleared and redrawn every frame. Rust tells this window which display it
+ * covers ("cursor-display") and broadcasts executor events ("cursor"). The
+ * drawing is the Swooplet logo glyph itself with one clean action chip and a
+ * single subtle click ring — no blue icon tile, no stacked ripples, no stale
+ * pixels. The rAF loop stops completely once hidden/faded.
  */
 (() => {
   const C = window.CursorCore;
-  const orb = document.getElementById("orb");
-  const chip = document.getElementById("chip");
-  const fx = document.getElementById("fx");
-  const NS = "http://www.w3.org/2000/svg";
+  const canvas = document.getElementById("wipe");
+  const ctx = canvas.getContext("2d");
   const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const darkQuery = matchMedia("(prefers-color-scheme: dark)");
   const cursor = C.createCursor({ reducedMotion: reduced });
 
-  // Which display this window covers. Default: the whole window at 0,0 (demo/harness).
+  // Swooplet logo mark paths (same viewBox 0 0 24 24 as pill.html).
+  const TAIL = new Path2D("M3.5 5.5c5-.9 8.6 1.5 9.9 6.1");
+  const ARROW = new Path2D("m11.4 11.5 9.1 3.3-4 1.9-1.9 4z");
+  const CHEV = new Path2D("M6 9.5 12 4l6 5.5M6 14.5 12 20l6-5.5");
+
   let display = { id: "demo", x: 0, y: 0, w: innerWidth, h: innerHeight, scale: devicePixelRatio || 1, main: true };
   const q = new URLSearchParams(location.search);
   if (q.has("dx")) {
@@ -32,45 +32,159 @@
   }
   addEventListener("visibilitychange", () => { if (!document.hidden) wake(); });
 
-  const el = (name, at) => {
-    const e = document.createElementNS(NS, name);
-    for (const k in at) e.setAttribute(k, at[k]);
-    fx.append(e);
-    return e;
-  };
+  function roundRect(g, x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    g.beginPath();
+    g.moveTo(x + r, y);
+    g.arcTo(x + w, y, x + w, y + h, r);
+    g.arcTo(x + w, y + h, x, y + h, r);
+    g.arcTo(x, y + h, x, y, r);
+    g.arcTo(x, y, x + w, y, r);
+    g.closePath();
+  }
+
+  function drawGlyph(g, x, y, opacity, state, ghost) {
+    const size = 28;
+    const k = size / 24;
+    g.save();
+    g.translate(x - size / 2, y - size / 2);
+    g.scale(k, k);
+    g.globalAlpha = opacity * (ghost ? 0.55 : 1);
+    g.lineJoin = "round";
+    g.lineCap = "round";
+    // soft dark shadow + blue-ink rim keep the white glyph readable on any page
+    g.shadowColor = "rgba(0,0,0,0.50)";
+    g.shadowBlur = 4;
+    g.shadowOffsetY = 1.5;
+    g.strokeStyle = "rgba(8,45,125,0.95)";
+    g.fillStyle = "rgba(8,45,125,0.95)";
+    g.lineWidth = state === "typing" ? 3.8 : 3.6;
+    g.stroke(TAIL);
+    g.stroke(ARROW);
+    g.fill(ARROW);
+    g.shadowColor = "transparent";
+    g.shadowBlur = 0;
+    g.shadowOffsetY = 0;
+    // subtle blue glow while typing
+    if (state === "typing") {
+      g.shadowColor = "rgba(108,178,255,0.75)";
+      g.shadowBlur = 7;
+    }
+    g.strokeStyle = "#fff";
+    g.fillStyle = "#fff";
+    g.lineWidth = 2.35;
+    if (state === "typing" && !reduced) {
+      g.setLineDash([5, 14]);
+      g.lineDashOffset = -((performance.now() / 900) * 19) % 19;
+    }
+    g.stroke(TAIL);
+    g.setLineDash([]);
+    g.fill(ARROW);
+    g.lineWidth = 0.9;
+    g.stroke(ARROW);
+    g.restore();
+  }
+
+  function drawDots(g, x, y, opacity, now) {
+    const bx = x + 7, by = y + 9;
+    g.save();
+    g.globalAlpha = opacity;
+    g.shadowColor = "rgba(0,0,0,0.28)";
+    g.shadowBlur = 5; g.shadowOffsetY = 2;
+    roundRect(g, bx, by, 22, 13, 7);
+    g.fillStyle = darkQuery.matches ? "rgba(16,23,38,0.88)" : "rgba(255,255,255,0.92)";
+    g.fill();
+    g.shadowColor = "transparent"; g.shadowBlur = 0; g.shadowOffsetY = 0;
+    g.strokeStyle = darkQuery.matches ? "rgba(255,255,255,0.4)" : "rgba(255,255,255,0.95)";
+    g.lineWidth = 1; g.stroke();
+    const accent = darkQuery.matches ? "#6cb2ff" : "#0a6cff";
+    for (let i = 0; i < 3; i++) {
+      const ph = reduced ? 0 : Math.sin((now / 170) - i * 0.8);
+      g.globalAlpha = opacity * (0.55 + 0.35 * (ph * 0.5 + 0.5));
+      g.beginPath();
+      g.arc(bx + 5 + i * 6, by + 6.5 - (reduced ? 0 : ph * 1.2), 1.5, 0, Math.PI * 2);
+      g.fillStyle = accent;
+      g.fill();
+    }
+    g.restore();
+  }
+
+  function drawChevron(g, x, y, opacity, now) {
+    g.save();
+    g.translate(x, y + 17 + (reduced ? 0 : Math.sin(now / 210) * 1.5));
+    g.scale(14 / 24, 14 / 24);
+    g.translate(-12, -12);
+    g.globalAlpha = opacity;
+    g.strokeStyle = darkQuery.matches ? "#b9dcff" : "#0a6cff";
+    g.lineWidth = 2.7; g.lineCap = "round"; g.lineJoin = "round";
+    g.shadowColor = "rgba(0,0,0,0.45)";
+    g.shadowBlur = 2.5; g.shadowOffsetY = 1;
+    g.stroke(CHEV);
+    g.restore();
+  }
+
+  const FONT = '600 12.5px -apple-system, "Segoe UI Variable Text", "Segoe UI", "Adwaita Sans", Cantarell, system-ui, sans-serif';
+  function chipSize(g, label) {
+    g.save();
+    g.font = FONT;
+    const maxText = 236;
+    let text = label.text || "";
+    if (g.measureText(text).width > maxText) {
+      while (text.length > 1 && g.measureText(text + "…").width > maxText) text = text.slice(0, -1);
+      text += "…";
+    }
+    const w = Math.min(260, Math.ceil(g.measureText(text).width) + 22);
+    g.restore();
+    return { text, w, h: 27 };
+  }
+
+  function drawChip(g, at, label, opacity, ghost, text) {
+    const dark = darkQuery.matches;
+    g.save();
+    g.globalAlpha = opacity;
+    if (!ghost) {
+      g.shadowColor = "rgba(0,0,0,0.26)";
+      g.shadowBlur = 10; g.shadowOffsetY = 4;
+    }
+    roundRect(g, at.x, at.y, at.w || chipSize(g, label).w, 27, 13.5);
+    g.fillStyle = dark ? "rgba(18,21,30,0.94)" : "rgba(255,255,255,0.97)";
+    g.fill();
+    g.shadowColor = "transparent"; g.shadowBlur = 0; g.shadowOffsetY = 0;
+    g.strokeStyle = dark ? "rgba(255,255,255,0.35)" : "rgba(255,255,255,0.95)";
+    if (ghost) { g.setLineDash([4, 3]); g.strokeStyle = dark ? "rgba(255,255,255,0.55)" : "rgba(13,13,13,0.4)"; }
+    g.lineWidth = 1;
+    g.stroke();
+    g.setLineDash([]);
+    g.fillStyle = dark ? "#fff" : "#0d0d0d";
+    g.font = FONT;
+    g.textBaseline = "middle";
+    const rtl = label.dir === "rtl";
+    g.direction = rtl ? "rtl" : "ltr";
+    g.textAlign = rtl ? "right" : "left";
+    g.fillText(text || label.text, rtl ? at.x + at.w - 11 : at.x + 11, at.y + 14, Math.max(10, at.w - 22));
+    g.restore();
+  }
 
   function frame(now) {
     raf = 0;
+    const dpr = Math.min(devicePixelRatio || 1, 2);
+    const vw = innerWidth, vh = innerHeight;
+    const pw = Math.round(vw * dpr), ph = Math.round(vh * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) { canvas.width = pw; canvas.height = ph; }
+    // clear the whole transparent surface every frame, then draw in CSS px
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, pw, ph);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
     const s = cursor.tick(now);
     const near = s.pos && C.visibleIn(s.pos, display);
     const show = near && s.opacity > 0.003;
-
-    orb.hidden = !show;
-    chip.hidden = !(show && s.label && s.label.text);
-    fx.replaceChildren();
-
     if (show) {
       const p = C.toLocal(s.pos, display);
-      const w = orb.offsetWidth || C.DESIGN.orb;
-      orb.style.transform = `translate3d(${p.x - w / 2}px, ${p.y - C.DESIGN.orb / 2}px, 0)`;
-      orb.style.opacity = s.opacity;
-      orb.className = [
-        s.state === "typing" ? "typing" : "",
-        s.state === "dragging" ? "dragging" : "",
-        s.kind === "scroll" && s.state === "acting" ? "scrolling" : "",
-        s.ghost ? "ghost" : "",
-      ].join(" ").trim();
+      const dark = darkQuery.matches;
+      const accent = dark ? "#6cb2ff" : "#0a6cff";
 
-      if (!chip.hidden) {
-        if (chip.textContent !== s.label.text) chip.textContent = s.label.text;
-        chip.dir = s.label.dir;
-        chip.classList.toggle("ghost", s.ghost);
-        const at = C.labelPlacement(p, display.w, display.h, chip.offsetWidth, chip.offsetHeight, s.label.dir === "rtl");
-        chip.style.transform = `translate3d(${at.x}px, ${at.y}px, 0)`;
-        chip.style.opacity = s.opacity;
-      }
-
-      // guide: Freefall-style point ring / circle / highlight, glassy
+      // target highlight / circle guide
       if (s.guide) {
         const r = s.guide.rect;
         const gx = r.x - display.x, gy = r.y - display.y;
@@ -78,30 +192,62 @@
         const w2 = Math.max(56, r.w + pad * 2), h2 = Math.max(56, r.h + pad * 2);
         const cx = gx + r.w / 2, cy = gy + r.h / 2;
         const pulse = reduced ? 0 : Math.sin(now / 280) * 2.5;
+        ctx.save();
+        ctx.globalAlpha = s.opacity;
+        ctx.fillStyle = "rgba(108,178,255,0.10)";
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = 2.5;
         if (s.guide.shape === "circle") {
-          el("ellipse", { cx, cy, rx: w2 / 2 + pulse, ry: h2 / 2 + pulse, fill: "rgba(108,178,255,0.10)", stroke: C.DESIGN.accent, "stroke-width": 2.5 });
+          ctx.beginPath();
+          ctx.ellipse(cx, cy, w2 / 2 + pulse, h2 / 2 + pulse, 0, 0, Math.PI * 2);
+          ctx.fill(); ctx.stroke();
         } else {
-          el("rect", { x: cx - w2 / 2 - pulse / 2, y: cy - h2 / 2 - pulse / 2, width: w2 + pulse, height: h2 + pulse, rx: Math.min(22, h2 / 2), fill: "rgba(108,178,255,0.10)", stroke: C.DESIGN.accent, "stroke-width": 2.5 });
+          roundRect(ctx, cx - w2 / 2 - pulse / 2, cy - h2 / 2 - pulse / 2, w2 + pulse, h2 + pulse, Math.min(22, h2 / 2));
+          ctx.fill(); ctx.stroke();
         }
+        ctx.restore();
       }
 
-      // drag trail: tapering glass beads
+      // drag trail beads (behind everything)
       s.trail.forEach((t, i) => {
         const lp = C.toLocal(t, display);
         const k = (i + 1) / Math.max(1, s.trail.length);
-        el("circle", { cx: lp.x, cy: lp.y, r: 3 + 9 * k, fill: `rgba(108,178,255,${0.20 * t.alpha * k})`, stroke: `rgba(255,255,255,${0.35 * t.alpha * k})`, "stroke-width": 1 });
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(lp.x, lp.y, 3 + 9 * k, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(108,178,255,${0.20 * t.alpha * k})`;
+        ctx.fill();
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = `rgba(255,255,255,${0.35 * t.alpha * k})`;
+        ctx.stroke();
+        ctx.restore();
       });
 
-      // click ripples
+      // one subtle click ring at the exact acting point
       for (const r of s.ripples) {
         if (r.x == null) continue;
         const lp = C.toLocal(r, display);
-        el("circle", { cx: lp.x, cy: lp.y, r: r.radius, fill: "none", stroke: `rgba(108,178,255,${r.alpha})`, "stroke-width": 2.5 });
-        el("circle", { cx: lp.x, cy: lp.y, r: r.radius * 0.72, fill: "none", stroke: `rgba(255,255,255,${r.alpha * 0.7})`, "stroke-width": 1.5 });
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(lp.x, lp.y, r.radius, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(108,178,255,${r.alpha})`;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      drawGlyph(ctx, p.x, p.y, s.opacity, s.state, s.ghost);
+      if (s.state === "typing") drawDots(ctx, p.x, p.y, s.opacity, now);
+      if (s.kind === "scroll" && s.state === "acting") drawChevron(ctx, p.x, p.y, s.opacity, now);
+
+      if (s.label && s.label.text) {
+        const dims = chipSize(ctx, s.label);
+        const at = C.labelPlacement(p, display.w, display.h, dims.w, dims.h, s.label.dir === "rtl");
+        drawChip(ctx, { ...at, w: dims.w, h: dims.h }, s.label, s.opacity, s.ghost, dims.text);
       }
     }
 
-    if (s.awake) wake(); // else: loop stops, zero idle CPU
+    if (s.awake) wake();
   }
 
   function onEvent(e) {
@@ -115,7 +261,6 @@
     T.event.listen("cursor", (e) => onEvent(e.payload));
     T.core.invoke("ready");
   } else if (!q.has("quiet")) {
-    // Demo sequence (also the headless harness driver): guide -> swoop -> click -> type -> drag -> hide.
     const W = display.w, H = display.h, ox = display.x, oy = display.y;
     const script = [
       [300, { kind: "highlight", rect: { x: ox + W * 0.62, y: oy + H * 0.30, w: 150, h: 44 }, name: "Save", lang: "en" }],
@@ -131,7 +276,6 @@
     for (const [at, e] of script) setTimeout(() => onEvent({ ...e, seq: ++seq }), at);
   }
 
-  // Harness hook: parent page can drive this window with global-coord events.
   addEventListener("message", (m) => {
     if (m.data && m.data.cursorEvent) onEvent(m.data.cursorEvent);
     if (m.data && m.data.cursorDisplay) { display = m.data.cursorDisplay; wake(); }

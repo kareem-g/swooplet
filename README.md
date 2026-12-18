@@ -27,7 +27,7 @@ The demo was filmed in one take and at real speed on a Mac mini M1 with 8 GB. Th
 |---|---|---|---|
 | **The app** | in testing | in testing | not yet: it can't see or control anything there |
 | **The model by itself** | yes | yes | yes |
-| Download | [**Swooplet-Mac.dmg**](https://github.com/kareem-g/swooplet/releases/latest/download/Swooplet-Mac.dmg) (1.4 GB) | [**two .deb files**](https://github.com/kareem-g/swooplet/releases/latest) (1.5 GB) | [the model](https://huggingface.co/kareemgameel/Swooplet-Omni-2B#how-to-use-it) |
+| Download | [**Swooplet-Mac.dmg**](https://github.com/kareem-g/swooplet/releases/latest/download/Swooplet-Mac.dmg) (39 MB app; model downloads on first start) | [**Swooplet_0.2.0_amd64.deb**](https://github.com/kareem-g/swooplet/releases/latest/download/Swooplet_0.2.0_amd64.deb) (62 MB app; model downloads on first start) | [the model](https://huggingface.co/kareemgameel/Swooplet-Omni-2B#how-to-use-it) |
 | How to install | [on a Mac](#install-on-a-mac) | [on Linux](#install-on-linux) | |
 | Tested on | M1 with 8 GB | Ubuntu 22.04, X11 | Windows Server 2025 (the model) |
 | Open the popup | Option+Space | Ctrl+Alt+Space | |

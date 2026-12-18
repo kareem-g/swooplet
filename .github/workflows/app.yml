@@ -19,7 +19,7 @@ jobs:
       - name: Libraries
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev libdbus-1-dev libssl-dev patchelf
+          sudo apt-get install -yq --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev libdbus-1-dev libssl-dev patchelf libpipewire-0.3-dev libspa-0.2-dev
       - uses: actions/cache/restore@v4
         with:
           path: |

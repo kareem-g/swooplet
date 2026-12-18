@@ -71,7 +71,7 @@ $("text").addEventListener("paste", (e) => {
 });
 $("text").addEventListener("input", () => { hint(); if (state === "listen") { state = "idle"; $("pill").dataset.state = "idle"; call("talk", { on: false }); } button(); });
 $("text").addEventListener("keydown", (e) => {
-  if ((e.ctrlKey || e.metaKey) && (e.key === "v" || e.key === "V")) {
+  if (/Linux/.test(navigator.platform || navigator.userAgent) && (e.ctrlKey || e.metaKey) && (e.key === "v" || e.key === "V")) {
     if (!T) return;
     e.preventDefault();
     call("paste_clipboard").then((r) => {

@@ -141,8 +141,10 @@ fn synthesize(app: &AppHandle, text: &str) -> Result<PathBuf, String> {
 
 /// Speak a reply in the background. Failures are logged and never block the UI.
 pub fn say(app: &AppHandle, raw: &str) {
-    let set = app.state::<crate::App>().set();
-    if !set.speak {
+    let s = app.state::<crate::App>();
+    let set = s.set();
+    let to_phone = s.phones.any();
+    if !set.speak && !to_phone {
         return;
     }
     let text = clean(raw);
@@ -153,8 +155,15 @@ pub fn say(app: &AppHandle, raw: &str) {
     let app = app.clone();
     std::thread::spawn(move || match synthesize(&app, &text) {
         Ok(wav) => {
-            if let Err(e) = play(&app, &wav) {
-                log_line(&app, &format!("[speak] play failed: {e}"));
+            if to_phone {
+                if let Ok(bytes) = std::fs::read(&wav) {
+                    app.state::<crate::App>().phones.tell_audio(bytes);
+                }
+            }
+            if set.speak {
+                if let Err(e) = play(&app, &wav) {
+                    log_line(&app, &format!("[speak] play failed: {e}"));
+                }
             }
         }
         Err(e) => log_line(&app, &format!("[speak] {e}")),

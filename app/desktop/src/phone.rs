@@ -234,6 +234,27 @@ impl Phones {
             ok
         });
     }
+    /// Sends locally synthesized speech (WAV PCM16 24 kHz mono) to connected
+    /// phones. First byte 2 marks audio, like 1 marks a picture and 0 marks
+    /// sound coming from the phone. Phones play it with the computer's Kokoro
+    /// af_heart voice when their Speak answers switch is on.
+    pub fn tell_audio(&self, wav: Vec<u8>) {
+        if wav.len() < 44 || wav.len() > 7_000_000 {
+            return;
+        }
+        let mut list = self.list.lock().unwrap();
+        if list.is_empty() {
+            return;
+        }
+        let m = [&[2u8][..], &wav].concat();
+        list.retain(|p| {
+            let ok = p.out.try_send(m.clone()).is_ok();
+            if !ok {
+                let _ = p.line.shutdown(Shutdown::Both);
+            }
+            ok
+        });
+    }
 }
 
 /// Waits for phones for as long as the app runs. `look` takes a picture of the screen, `port` 0 is for tests.

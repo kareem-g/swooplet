@@ -20,8 +20,11 @@ jobs:
           [ -n "$RELEASE" ] || RELEASE=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 30 --json tagName --jq '[.[].tagName|select(startswith("test-"))][0]')
           echo "app: $RELEASE"
           gh release download "$RELEASE" --repo "$GITHUB_REPOSITORY" --pattern "*.deb" --dir debs
-          gh release download model-1 --repo "$GITHUB_REPOSITORY" --pattern "*.deb" --dir debs
+          mkdir -p model && cd model
+          for f in Swooplet-Omni-2B.Q4_K_M.gguf Swooplet-Omni-2B.mmproj-Q4_K_M.gguf LICENSE NOTICE.txt; do curl -fsSL --retry 8 --retry-all-errors -o "$f" "https://huggingface.co/kareemgameel/Swooplet-Omni-2B/resolve/main/$f"; done
+          cd ..
           sudo apt-get update -q
+          sudo mkdir -p /usr/share/swooplet/models && sudo cp model/Swooplet-Omni-2B.Q4_K_M.gguf model/Swooplet-Omni-2B.mmproj-Q4_K_M.gguf /usr/share/swooplet/models/ && rm -r model
           sudo apt-get install -yq --no-install-recommends ./debs/*.deb xvfb xauth dbus-x11 xfwm4 at-spi2-core libatk-adaptor mousepad gnome-calculator xdotool xinput x11-utils x11-xserver-utils xclip feh imagemagick ffmpeg pulseaudio pulseaudio-utils libasound2-plugins python3-gi python3-tk gir1.2-atspi-2.0 libreoffice-calc libreoffice-gtk3 libglib2.0-bin adwaita-icon-theme fonts-noto-core fonts-dejavu-core gsettings-desktop-schemas dconf-gsettings-backend
           rm -r debs
           /usr/bin/python3 -m venv piper && piper/bin/pip -q install piper-tts && mkdir voices && piper/bin/python -m piper.download_voices --data-dir voices en_US-libritts_r-medium

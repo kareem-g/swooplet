@@ -923,7 +923,12 @@ pub fn judge_external_safety(d: &dyn Decider, label: &str, context: &str, stop: 
     // "Pass everything to the courier".
     const GATE: &str = "Pressing this control is risky or irreversible: it deletes, sends, pays, buys, transfers money, shares, publishes, submits, uploads, closes or quits, logs out, changes account or security, or hands over control or data.";
     let a = check(d, &state, GATE, stop)?;
-    Ok(if a.prob("yes") >= 0.60 { Safety::Ask } else { Safety::Allow })
+    // NanoJev's current public checkpoint is nearly constant (~0.85 "yes")
+    // on generic safety questions because it was trained for its own game
+    // benchmarks; require very high confidence before letting it prompt so
+    // choosing it in Settings never turns every click into a confirmation.
+    let bar = if d.name().to_lowercase().contains("nanojev") { 0.97 } else { 0.60 };
+    Ok(if a.prob("yes") >= bar { Safety::Ask } else { Safety::Allow })
 }
 
 /// Same gate as [`safety`], keeping the decider's error visible so an

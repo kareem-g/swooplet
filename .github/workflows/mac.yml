@@ -1,4 +1,4 @@
-# Makes the ready-made Mac app: the app, the engine and the model in one file. Tries it, and puts it in a release.
+# Makes the Mac app (engine included; the model is pulled from Hugging Face on first start). Tries it, and puts it in a release.
 name: Mac
 on: { workflow_dispatch: }
 concurrency: { group: mac, cancel-in-progress: true }
@@ -42,8 +42,8 @@ jobs:
         run: |
           hdiutil attach -nobrowse Swooplet-Mac.dmg && cp -R /Volumes/Swooplet/Swooplet.app /Applications/ && hdiutil detach /Volumes/Swooplet
           codesign --verify --deep --strict /Applications/Swooplet.app && echo "the seal is whole"
-          open /Applications/Swooplet.app; for i in $(seq 60); do sleep 2; pgrep -f "Swooplet.app/Contents/Resources/engine/llama-server" >/dev/null && break; done; sleep 20
-          pgrep -x swooplet && echo "the app runs"; pgrep -f "Contents/Resources/engine/llama-server -m" && echo "it started its own engine with its own model"
+          open /Applications/Swooplet.app; for i in $(seq 900); do sleep 2; pgrep -f "Contents/Resources/engine/llama-server -m" >/dev/null && break; done; sleep 5
+          pgrep -x swooplet && echo "the app runs"; pgrep -f "Contents/Resources/engine/llama-server -m" && echo "it started its own engine after pulling the model from Hugging Face"
           sysctl -n kern.memorystatus_level; screencapture -x screen.png || true; pkill -x swooplet; sleep 4; pgrep -f llama-server && echo "the engine is still there" || echo "the engine ended with the app"
           # The app pulls Swooplet-Omni-2B from Hugging Face on first start; no model is bundled in the DMG.
       - uses: actions/upload-artifact@v4

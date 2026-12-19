@@ -4121,6 +4121,7 @@ version = "0.2.3"
 dependencies = [
  "image",
  "matrixmultiply",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "ureq",

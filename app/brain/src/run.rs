@@ -15,6 +15,7 @@ use crate::memory::{BoundaryDecision, Kind as MemoryKind, Memory, DEFAULT_BOUNDA
 use crate::mind::{clean_model_text, looks_like_action_text, Ask, Mind};
 use crate::flow::{Line, Next};
 use crate::planner::{Planner, Request as PlannerRequest};
+use crate::progress::ProgressLedger;
 use crate::net::{Hint, Stopper};
 use crate::web::{Page, Web};
 use crate::words::*;
@@ -286,6 +287,8 @@ pub struct Brain<H: Host, T: Tell> {
     /// the whole request of this run, kept across automatic continuations
     /// and resumed blockers so checks always see the real goal
     goal: String,
+    /// bounded evidence-based progress ledger for the current task
+    pub ledger: ProgressLedger,
     /// normalized task fragments already begun in this run (loop guard)
     seen_tasks: Vec<String>,
     /// automatic continuation turns used in this run (bounded)
@@ -342,7 +345,7 @@ const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl<H: Host, T: Tell> Brain<H, T> {
     pub fn new(host: H, tell: T, mind: Option<Mind>) -> Self {
-        Brain { host, tell, mind, coordinator: Coordinator::new(""), planner: None, planner_job: None, planner_hint: None, options: Options::default(), classifier: None, web: None, memory: None, last_failure: String::new(), context: Context::default(), context_tried: false, flushed: 0, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), last_analysis: String::new(), did: vec![], last_did: vec![], learned: None, drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0, pending: None, selected_all: false, blocked: None, goal: String::new(), seen_tasks: Vec::new(), continuations: 0, last_shot: None, pasted: None }
+        Brain { host, tell, mind, coordinator: Coordinator::new(""), planner: None, planner_job: None, planner_hint: None, options: Options::default(), classifier: None, web: None, memory: None, last_failure: String::new(), context: Context::default(), context_tried: false, flushed: 0, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), last_analysis: String::new(), did: vec![], last_did: vec![], learned: None, drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0, pending: None, selected_all: false, blocked: None, goal: String::new(), ledger: ProgressLedger::new(), seen_tasks: Vec::new(), continuations: 0, last_shot: None, pasted: None }
     }
     /// Current control generation (epoch) of the 3-lane coordinator.
     pub fn generation(&self) -> u64 { self.coordinator.control_gen() }
@@ -399,6 +402,26 @@ impl<H: Host, T: Tell> Brain<H, T> {
         match result {
             Ok(d) => {
                 self.planner_job = None;
+                if d.mode == ControlMode::DoneQuiet {
+                    let supported = self.ledger.completion_supported();
+                    self.ledger.record_claim("planner_complete", supported);
+                    self.tell.trace("evidence", json!({
+                        "kind": "model_claim",
+                        "claim": "planner_complete",
+                        "accepted": supported,
+                        "last_changed": self.ledger.last_attempt().map(|a| a.changed),
+                        "attempts": self.ledger.total_attempts(),
+                    }));
+                    self.trace_progress("claim");
+                    if !supported {
+                        self.tell.trace("evidence_gate", json!({
+                            "claim": "planner_complete",
+                            "accepted": false,
+                            "reason": "no_observable_change",
+                        }));
+                        return false;
+                    }
+                }
                 match self.coordinator.apply_directive(d.clone()) {
                     Ok(g) => {
                         self.tell.trace("planner_directive", json!({"mode": d.mode.as_str(), "hint": d.hint, "until": d.until, "complete": d.complete, "generation": g, "obs_seq": d.obs_seq}));
@@ -588,6 +611,34 @@ impl<H: Host, T: Tell> Brain<H, T> {
         self.host.set_lang("");
         self.context.begin_task(goal);
         self.coordinator.begin_goal(goal);
+        self.ledger.start_task(goal);
+        self.trace_progress("task_start");
+    }
+    /// Concise structured progress event built from the bounded ledger.
+    fn trace_progress(&self, phase: &str) {
+        let s = self.ledger.summarize();
+        self.tell.trace("progress", json!({
+            "phase": phase,
+            "goal": s.goal,
+            "attempts": s.total_attempts,
+            "verified": s.verified,
+            "attempted": s.attempted,
+            "evidence": s.evidence,
+            "last_changed": s.last_changed,
+            "completion_supported": s.completion_supported,
+            "step": s.step,
+            "total_steps": s.total_steps,
+            "continuations": s.continuations,
+            "checkpoint": s.checkpoint.is_some(),
+        }));
+    }
+    fn cached_screen_key(&self) -> Option<String> {
+        let s = &self.screen;
+        if s.app.is_empty() && s.title.is_empty() && s.items.is_empty() && s.sheet.is_none() {
+            None
+        } else {
+            Some(screen_key(s))
+        }
     }
     fn whole(&mut self, alone: bool, goal: &str, work: impl FnOnce(&mut Self, u64) -> Go) -> Outcome {
         self.attach_context();
@@ -652,6 +703,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
             }
         };
         self.tell.trace("goal_end", json!({"outcome": outcome, "generation": self.coordinator.control_gen(), "mode": self.coordinator.mode().as_str(), "seconds": t.elapsed().as_secs_f64(), "did": self.did}));
+        self.trace_progress("goal_end");
         let _ = self.context.save();
         let episodes = self.context.take_new_episodes();
         if self.learned.is_none() {
@@ -993,7 +1045,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// Ask the model whether any part of the request remains after the action
     /// just completed, using the original goal, recent actions and screen
     /// description. Returns one short next instruction, bounded.
-    fn remaining_task(&self, goal: &str, done: &str, analysis: &str, job: u64) -> Result<Option<String>, Stop> {
+    fn remaining_task(&mut self, goal: &str, done: &str, analysis: &str, job: u64) -> Result<Option<String>, Stop> {
         let schema = json!({
             "type": "object",
             "properties": {
@@ -1021,7 +1073,31 @@ impl<H: Host, T: Tell> Brain<H, T> {
         };
         let complete = v["complete"].as_bool().unwrap_or(false);
         let rem = v["remaining"].as_str().unwrap_or("").trim().to_string();
-        if complete || rem.is_empty() { Ok(None) } else { Ok(Some(rem)) }
+        if complete || rem.is_empty() {
+            let supported = self.ledger.completion_supported();
+            self.ledger.record_claim("complete", supported);
+            self.tell.trace("evidence", json!({
+                "kind": "model_claim",
+                "claim": "complete",
+                "accepted": supported,
+                "last_changed": self.ledger.last_attempt().map(|a| a.changed),
+                "attempts": self.ledger.total_attempts(),
+            }));
+            self.trace_progress("claim");
+            if !supported {
+                self.tell.trace("evidence_gate", json!({
+                    "claim": "complete",
+                    "accepted": false,
+                    "reason": "no_observable_change",
+                }));
+                if !rem.is_empty() {
+                    return Ok(Some(rem));
+                }
+                return Err(Stop("I could not confirm the last action changed the screen, so I did not count that as done.".into()));
+            }
+            return Ok(None);
+        }
+        Ok(Some(rem))
     }
     /// After a successful action: settle, observe fresh, analyse, check for an
     /// interruption, then ask whether a further part remains and continue it.
@@ -1077,6 +1153,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
             return Ok(true);
         }
         self.continuations += 1;
+        self.ledger.record_continuation(rem);
         self.tell.trace("continuation", json!({
             "goal": self.goal,
             "completed": current.words(),
@@ -1084,6 +1161,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
             "deep": deep + 1,
             "generation": self.coordinator.control_gen(),
         }));
+        self.trace_progress("continuation");
         if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
         self.tell.status(Kind::Think, rem);
         let next = Said::Text(rem.to_string());
@@ -1306,18 +1384,35 @@ impl<H: Host, T: Tell> Brain<H, T> {
         let a = self.host.shot(None, 480, 270).map_err(Stop)?;
         self.sleep_alive(650, job)?;
         let b = self.host.shot(None, 480, 270).map_err(Stop)?;
-        let (Some(da), Some(db)) = (unbase64(&a), unbase64(&b)) else { return Ok((false, 0.0)); };
-        let (Ok(ia), Ok(ib)) = (image::load_from_memory(&da), image::load_from_memory(&db)) else { return Ok((false, 0.0)); };
-        let (ia, ib) = (ia.to_rgb8(), ib.to_rgb8());
-        if ia.dimensions() != ib.dimensions() { return Ok((true, 1.0)); }
-        let total = ia.pixels().count().max(1);
-        let mut changed = 0usize;
-        for (pa, pb) in ia.pixels().zip(ib.pixels()) {
-            let d = pa[0].abs_diff(pb[0]) as u32 + pa[1].abs_diff(pb[1]) as u32 + pa[2].abs_diff(pb[2]) as u32;
-            if d > 36 { changed += 1; }
-        }
-        let frac = changed as f64 / total as f64;
-        Ok((frac > 0.015, frac))
+        let measured = match (unbase64(&a), unbase64(&b)) {
+            (Some(da), Some(db)) => match (image::load_from_memory(&da), image::load_from_memory(&db)) {
+                (Ok(ia), Ok(ib)) => {
+                    let (ia, ib) = (ia.to_rgb8(), ib.to_rgb8());
+                    if ia.dimensions() != ib.dimensions() {
+                        (true, 1.0)
+                    } else {
+                        let total = ia.pixels().count().max(1);
+                        let mut changed = 0usize;
+                        for (pa, pb) in ia.pixels().zip(ib.pixels()) {
+                            let d = pa[0].abs_diff(pb[0]) as u32 + pa[1].abs_diff(pb[1]) as u32 + pa[2].abs_diff(pb[2]) as u32;
+                            if d > 36 { changed += 1; }
+                        }
+                        let frac = changed as f64 / total as f64;
+                        (frac > 0.015, frac)
+                    }
+                }
+                _ => (false, 0.0),
+            },
+            _ => (false, 0.0),
+        };
+        self.ledger.record_motion(measured.0, measured.1);
+        self.tell.trace("evidence", json!({
+            "kind": "motion",
+            "changed": measured.0,
+            "fraction": measured.1,
+        }));
+        self.trace_progress("motion");
+        Ok(measured)
     }
     /// Open the Nth video result from the page feed by reading the page's
     /// accessibility card structure (an item followed by a different link),
@@ -1447,12 +1542,67 @@ impl<H: Host, T: Tell> Brain<H, T> {
             }
         }
     }
-    /// Execute one visual instruction on a fresh grid-annotated screenshot:
-    /// the visual action model returns native click/type/key/scroll lines which
-    /// the generic executor carries out. Returns true when the screen changed.
+    /// Execute one visual instruction on a fresh grid-annotated screenshot.
+    /// If the first grid action produces no observable change, record the
+    /// failed attempt and try at most one bounded generic alternate retry
+    /// (asking the visual model to look again at the current screen and pick
+    /// a different visible control or path). Fails clearly after that.
     fn execute_visual_instruction(&mut self, instruction: &str, job: u64) -> Result<bool, Stop> {
+        let first = self.execute_visual_instruction_once(instruction, job)?;
+        if first {
+            return Ok(true);
+        }
+        let first_action = format!("Visual: {}", instruction.trim());
+        self.ledger.record_failed_attempt(&first_action, "visual action produced no observable screen change");
+        self.tell.trace("evidence", json!({
+            "kind": "screen_identity",
+            "action": first_action,
+            "changed": false,
+            "visual": true,
+        }));
+        self.trace_progress("visual_attempt");
+        let alternate = format!(
+            "{}\n\nThe previous visual action did not visibly change the screen. Look at the current screen again and choose a different visible control or path.",
+            instruction.trim()
+        );
+        self.tell.trace("self_heal", json!({
+            "kind": "visual_retry",
+            "attempt": 1,
+            "instruction": instruction.trim(),
+        }));
+        let second = self.execute_visual_instruction_once(&alternate, job)?;
+        if second {
+            self.tell.trace("self_heal", json!({
+                "kind": "visual_retry",
+                "attempt": 1,
+                "recovered": true,
+            }));
+            self.trace_progress("self_heal");
+            return Ok(true);
+        }
+        let retry_action = format!("Visual retry: {}", instruction.trim());
+        self.ledger.record_failed_attempt(&retry_action, "alternate visual action produced no observable screen change");
+        self.tell.trace("evidence", json!({
+            "kind": "screen_identity",
+            "action": retry_action,
+            "changed": false,
+            "visual": true,
+            "retry": true,
+        }));
+        self.tell.trace("self_heal", json!({
+            "kind": "visual_retry",
+            "attempt": 1,
+            "recovered": false,
+        }));
+        self.trace_progress("self_heal_failed");
+        Err(Stop("I tried that visible action and one alternate, but the screen did not change".into()))
+    }
+    /// One bounded visual/grid attempt. Returns true when the screen identity
+    /// or frame key changed after carrying out at least one action.
+    fn execute_visual_instruction_once(&mut self, instruction: &str, job: u64) -> Result<bool, Stop> {
         self.see_screen();
         let before = screen_key(&self.screen);
+        let frame_before = self.host.frame_key();
         let ((sw, sh), k) = (self.screen.size, self.screen.scale.max(1.0));
         let (w, h) = fit(sw * k, sh * k, LOOK, 1.0);
         let picture = self.host.shot_grid(None, w, h).map_err(Stop)?;
@@ -1511,9 +1661,12 @@ impl<H: Host, T: Tell> Brain<H, T> {
             self.sleep_alive(350, job)?;
             self.see_screen();
         }
-        let changed = acted && screen_key(&self.screen) != before;
+        let screen_changed = acted && screen_key(&self.screen) != before;
+        let frame_changed = acted && frame_before.zip(self.host.frame_key()).is_some_and(|(a, b)| a != b);
+        let changed = screen_changed || frame_changed;
         self.tell.trace("visual_action_done", json!({
-            "instruction": instruction, "acted": acted, "screen_changed": changed,
+            "instruction": instruction, "acted": acted, "screen_changed": screen_changed,
+            "frame_changed": frame_changed, "changed": changed,
         }));
         Ok(changed)
     }
@@ -1866,22 +2019,47 @@ impl<H: Host, T: Tell> Brain<H, T> {
         // action is in flight; planner directives that arrive meanwhile are
         // fenced rather than racing the action.
         let lease = self.coordinator.acquire_lease();
+        let screen_before = self.cached_screen_key().or_else(|| self.host.screen().map(|s| screen_key(&s)));
         let before = self.host.frame_key();
         let t = Instant::now();
         let r = self.host.act(&a);
         let ms = t.elapsed().as_millis() as u64;
         let after = self.host.frame_key();
         let _ = self.coordinator.release_lease(false);
+        let frame_changed = before.is_some() && after.is_some() && before != after;
+        let screen_after = if frame_changed {
+            None
+        } else {
+            self.host.screen().map(|s| screen_key(&s))
+        };
         self.tell.trace("act", json!({
-            "action": label, "ok": r.is_ok(), "error": r.as_ref().err(), "ms": ms,
-            "frame_before": before, "frame_after": after, "frame_changed": before.is_some() && after.is_some() && before != after,
+            "action": label.clone(), "ok": r.is_ok(), "error": r.as_ref().err(), "ms": ms,
+            "frame_before": before, "frame_after": after, "frame_changed": frame_changed,
             "generation": self.coordinator.control_gen(), "lease_generation": lease.generation, "obs_seq": lease.obs_seq,
         }));
         if let Err(e) = r {
+            self.ledger.record_failed_attempt(&label, &e);
+            self.tell.trace("evidence", json!({
+                "kind": "screen_identity", "action": label, "changed": false, "error": e,
+            }));
+            self.trace_progress("act_failed");
             self.host.release_held();
             self.did.pop();
             return Err(e);
         }
+        let changed = self.ledger.record_action(&label, screen_before.as_deref(), screen_after.as_deref(), before, after);
+        let screen_changed = screen_before.is_some()
+            && screen_after.is_some()
+            && screen_before != screen_after;
+        self.tell.trace("evidence", json!({
+            "kind": if changed { "screen_changed" } else { "screen_identity" },
+            "action": label,
+            "changed": changed,
+            "screen_changed": screen_changed,
+            "frame_changed": frame_changed,
+            "verified": changed,
+        }));
+        self.trace_progress("act");
         Ok(())
     }
     /// Asks the person. While they are still talking, the question waits: the rest of the sentence would be taken for the answer.
@@ -2386,7 +2564,10 @@ impl<H: Host, T: Tell> Brain<H, T> {
             let recent: Vec<String> = self.did.iter().rev().take(12).rev().cloned().collect();
             self.spawn_planner(&goal, recent);
         }
+        self.ledger.set_total_steps(all.len());
+        self.trace_progress("resume_plan");
         for (i, p) in all.iter().enumerate().skip(start) {
+            self.ledger.set_step(i);
             if self.poll_planner() {
                 return Ok(self.coordinator.mode() == ControlMode::DoneQuiet);
             }
@@ -2420,8 +2601,10 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 let goal = self.context.task().goal.clone();
                 self.context.plan_task_at(crate::context::now_secs(), &goal, &all);
                 let _ = self.context.save();
+                self.ledger.set_total_steps(all.len());
                 line.show();
             }
+            self.ledger.set_step(i);
             self.tell.more(&line.all());
             if self.poll_planner() && self.coordinator.mode() == ControlMode::DoneQuiet {
                 return Ok(true);
@@ -2452,6 +2635,8 @@ impl<H: Host, T: Tell> Brain<H, T> {
         let before = self.did.len();
         self.stopper.beat();
         if top {
+            self.ledger.set_total_steps(self.context.task().steps.len());
+            self.ledger.set_step(i);
             self.tell.step(i, Progress::Now, "");
         }
         let ok = if self.stopper.alive(job) { self.one(&Said::Text(p.into()), deep + 1, job) } else { Ok(false) };
@@ -2507,6 +2692,8 @@ impl<H: Host, T: Tell> Brain<H, T> {
         if top {
             let _ = self.context.advance_step_at(now, i);
             let _ = self.context.save();
+            self.ledger.set_step(i + 1);
+            self.trace_progress("step");
         }
         Ok(ok && self.did.last().is_none_or(|d| d != LEFT))
     }
@@ -2515,6 +2702,8 @@ impl<H: Host, T: Tell> Brain<H, T> {
         let listed = labels.iter().enumerate().map(|(i, l)| format!("{}. {l}", i + 1)).collect::<Vec<_>>().join("  ");
         let _ = self.context.save();
         let (app, title, surface) = (self.screen.app.clone(), self.screen.title.clone(), surface_key(&self.screen));
+        self.ledger.checkpoint_interruption(&why, &labels, remaining.as_deref());
+        self.trace_progress("blocked");
         self.tell.trace("blocked_pending", json!({
             "why": why,
             "options": labels,
@@ -2693,6 +2882,8 @@ impl<H: Host, T: Tell> Brain<H, T> {
         self.learn_boundary(&pending, &choice);
         let goal = if pending.goal.trim().is_empty() { pending.said.clone() } else { pending.goal.clone() };
         self.goal = goal.clone();
+        self.ledger.resume_checkpoint(&goal);
+        self.trace_progress("resumed");
         self.note_task(&goal);
         self.note_task(&pending.said);
         self.coordinator.begin_goal(&goal);
@@ -2913,6 +3104,7 @@ mod tests {
         after_act: RefCell<Vec<(Act, Vec<Item>)>>,
         events: RefCell<Vec<(String, Value)>>,
         frame: std::cell::Cell<u64>,
+        frozen: bool,
         human: std::cell::Cell<bool>,
         released: std::cell::Cell<bool>,
     }
@@ -2955,7 +3147,9 @@ mod tests {
             if let Some((_, items)) = self.after_act.borrow().iter().find(|(act, _)| act == a).cloned() {
                 *self.override_items.borrow_mut() = Some(items);
             }
-            self.frame.set(self.frame.get() + 1);
+            if !self.frozen {
+                self.frame.set(self.frame.get() + 1);
+            }
             Ok(())
         }
         fn media(&self, action: &str) -> Result<(), String> {
@@ -3631,5 +3825,143 @@ mod tests {
         assert_eq!(surface_key(&s2), "slack");
         let empty = Screen::default();
         assert_eq!(surface_key(&empty), "");
+    }
+    #[test]
+    fn ledger_resets_for_a_new_task_and_emits_evidence_and_progress_events() {
+        let p = std::rc::Rc::new(Pretend::default());
+        let answers = script(
+            &[SEEN, "click 006", SEEN, SEEN, "click 002", SEEN],
+            &[NOT_BLOCKED, NOT_BLOCKED, DONE_TASK, NOT_BLOCKED, NOT_BLOCKED, DONE_TASK],
+        );
+        let (m, _) = pretend(answers);
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        assert_eq!(b.run(&Said::Text("open notes".into())), Outcome::Done);
+        assert_eq!(b.ledger.goal(), "open notes");
+        assert_eq!(b.ledger.total_attempts(), 1);
+        assert!(b.ledger.attempts().iter().all(|a| a.status == crate::progress::AttemptStatus::Verified));
+        assert!(b.ledger.evidence().iter().any(|e| e.kind == crate::progress::EvidenceKind::ScreenChanged));
+        {
+            let events = p.events.borrow();
+            assert!(events.iter().any(|(e, d)| e == "evidence" && d["action"] == "Opened Notes" && d["changed"] == true));
+            assert!(events.iter().any(|(e, d)| e == "progress" && d["phase"] == "act"));
+            assert!(events.iter().any(|(e, d)| e == "progress" && d["phase"] == "goal_end"));
+        }
+        assert_eq!(b.run(&Said::Text("save it".into())), Outcome::Done);
+        assert_eq!(b.ledger.goal(), "save it");
+        assert_eq!(b.ledger.total_attempts(), 1, "the new task starts a fresh ledger");
+        assert_eq!(b.ledger.attempts().len(), 1);
+        assert!(b.ledger.attempts()[0].action.contains("Save"));
+        assert!(p.events.borrow().iter().any(|(e, d)| e == "progress" && d["phase"] == "task_start" && d["goal"] == "save it"));
+    }
+    #[test]
+    fn unverified_complete_claim_is_rejected_when_the_last_action_changed_nothing() {
+        let p = std::rc::Rc::new(Pretend { frozen: true, ..Default::default() });
+        let answers = script(&[SEEN, "click 002", SEEN], &[NOT_BLOCKED, NOT_BLOCKED, DONE_TASK]);
+        let (m, _) = pretend(answers);
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        assert_eq!(b.run(&Said::Text("save it".into())), Outcome::Failed);
+        let last = b.ledger.last_attempt().expect("attempt recorded");
+        assert_eq!(last.status, crate::progress::AttemptStatus::Attempted);
+        assert!(!last.changed);
+        assert!(!b.ledger.completion_supported());
+        let events = p.events.borrow();
+        assert!(events.iter().any(|(e, d)| e == "evidence_gate" && d["accepted"] == false), "{:?}", *events);
+        assert!(events.iter().any(|(e, d)| e == "evidence" && d["kind"] == "model_claim" && d["accepted"] == false));
+        assert!(p.told.borrow().contains("could not confirm"), "{:?}", p.told.borrow());
+    }
+    #[test]
+    fn visual_action_self_heals_once_when_the_first_grid_action_changed_nothing() {
+        let save = Row { id: 1, role: "button", name: "Save".into(), value: String::new(), same: 0 };
+        let p = std::rc::Rc::new(Pretend {
+            frozen: true,
+            yes: true,
+            after_act: RefCell::new(vec![(Act::Click(How::Click, Spot::Row(save)), page_screen())]),
+            ..Default::default()
+        });
+        let answers = script(
+            &[SEEN, "look", "click 500 500", "click 002", SEEN2],
+            &[NOT_BLOCKED, NOT_BLOCKED, DONE_TASK],
+        );
+        let (m, seen) = pretend(answers);
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        assert_eq!(b.run(&Said::Text("click the blue bird".into())), Outcome::Done);
+        let did = p.did.borrow().clone();
+        assert_eq!(did.len(), 2, "{did:?}");
+        assert!(matches!(&did[0], Act::Click(How::Click, Spot::At(_, _))), "{did:?}");
+        assert!(matches!(&did[1], Act::Click(How::Click, Spot::Row(r)) if r.name == "Save"), "{did:?}");
+        let events = p.events.borrow();
+        assert!(events.iter().any(|(e, d)| e == "self_heal" && d["kind"] == "visual_retry" && d["recovered"] == true), "{:?}", *events);
+        assert!(events.iter().any(|(e, d)| e == "evidence" && d["visual"] == true && d["changed"] == false));
+        drop(events);
+        assert!(b.ledger.evidence().iter().any(|e| e.kind == crate::progress::EvidenceKind::ScreenIdentity && !e.changed));
+        assert!(b.ledger.evidence().iter().any(|e| e.kind == crate::progress::EvidenceKind::ScreenChanged && e.changed));
+        assert_eq!(b.ledger.last_attempt().unwrap().status, crate::progress::AttemptStatus::Verified);
+        // The alternate retry asked the visual model again with the original instruction plus generic guidance.
+        let prompts: Vec<String> = seen.lock().unwrap().iter().filter_map(|v| {
+            v["prompt"].as_str().map(str::to_string)
+                .or_else(|| v["prompt"]["prompt_string"].as_str().map(str::to_string))
+        }).collect();
+        assert!(prompts.iter().any(|p| p.contains("previous visual action did not visibly change the screen")), "{prompts:?}");
+    }
+    #[test]
+    fn visual_action_fails_clearly_after_one_bounded_generic_retry() {
+        let p = std::rc::Rc::new(Pretend { frozen: true, yes: true, ..Default::default() });
+        let answers = script(
+            &[SEEN, "look", "click 500 500", "click 500 500"],
+            &[NOT_BLOCKED],
+        );
+        let (m, _) = pretend(answers);
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        assert_eq!(b.run(&Said::Text("click the blue bird".into())), Outcome::Failed);
+        assert_eq!(p.did.borrow().len(), 2, "only the first attempt and one bounded retry");
+        let events = p.events.borrow();
+        assert!(events.iter().any(|(e, d)| e == "self_heal" && d["recovered"] == false), "{:?}", *events);
+        drop(events);
+        let last = b.ledger.last_attempt().expect("failed attempt recorded");
+        assert_eq!(last.status, crate::progress::AttemptStatus::Attempted);
+        assert!(last.action.starts_with("Visual retry"));
+        assert!(p.told.borrow().contains("one alternate"), "{:?}", p.told.borrow());
+    }
+    #[test]
+    fn blocker_resume_preserves_ledger_history_and_checkpoint() {
+        let p = std::rc::Rc::new(Pretend::default());
+        let answers = script(
+            &["The saved plan is continuing on the normal app.", "scroll down 1"],
+            &[r#"JSON:{"resume":true,"option":1}"#, NOT_BLOCKED],
+        );
+        let (m, _) = pretend(answers);
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        let goal = "do two things";
+        b.ledger.start_task(goal);
+        b.ledger.set_total_steps(2);
+        b.ledger.set_step(1);
+        b.ledger.record_continuation("second");
+        b.ledger.record_action("Earlier", Some("a"), Some("b"), None, None);
+        b.ledger.checkpoint_interruption("A prompt asks something.", &["Save".into(), "Delete".into()], Some("second"));
+        b.context.begin_task(goal);
+        b.context.plan_task_at(crate::context::now_secs(), goal, &["first".into(), "second".into()]);
+        b.context.advance_step_at(crate::context::now_secs(), 0);
+        b.context.finish_task(TaskStatus::Failed, "blocked on first step");
+        b.goal = goal.into();
+        b.blocked = Some(Pending {
+            said: "first".into(),
+            goal: goal.into(),
+            remaining: Some("second".into()),
+            why: "A prompt asks something.".into(),
+            options: vec!["Save".into(), "Delete".into()],
+            app: "Slack".into(),
+            title: String::new(),
+            surface: "slack".into(),
+        });
+        let o = b.run(&Said::Text("Save".into()));
+        assert_eq!(o, Outcome::Done);
+        assert_eq!(b.ledger.goal(), goal);
+        assert!(b.ledger.checkpoint().expect("checkpoint kept").resumed);
+        assert_eq!(b.ledger.continuations(), 1);
+        let actions: Vec<&str> = b.ledger.attempts().iter().map(|a| a.action.as_str()).collect();
+        assert!(actions.contains(&"Earlier"), "{actions:?}");
+        assert!(actions.iter().any(|a| a.contains("Scrolled")), "{actions:?}");
+        assert!(p.events.borrow().iter().any(|(e, d)| e == "progress" && d["phase"] == "resumed"));
+        assert!(p.events.borrow().iter().any(|(e, d)| e == "evidence" && d["action"] == "Scrolled down"));
     }
 }

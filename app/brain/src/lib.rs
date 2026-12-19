@@ -16,6 +16,7 @@ pub mod mind;
 pub mod net;
 pub mod planner;
 pub mod policy;
+pub mod progress;
 pub mod run;
 pub mod sums;
 pub mod update;

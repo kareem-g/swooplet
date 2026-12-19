@@ -1381,9 +1381,34 @@ impl<H: Host, T: Tell> Brain<H, T> {
             _ => Ok(String::new()),
         }
     }
+    /// Optional open decision model (Laya/NanoJev/self-hosted) as an
+    /// escalation-only video-task classifier. It can route a request into
+    /// the video flow when it says yes; a no falls through to the main model.
+    fn classifier_video_task(&self, said: &Said) -> Option<bool> {
+        let d = self.classifier.as_deref()?;
+        let state = format!("Request: {}", said.words());
+        let instruction = "Does this request ask to play or start a video on a web page?";
+        match crate::decide::check(d, &state, instruction, &self.stopper) {
+            Ok(a) => {
+                let p_yes = a.prob("yes");
+                let yes = p_yes >= 0.65;
+                self.tell.trace("classifier_video_task", json!({
+                    "model": d.name(), "yes": yes, "p_yes": p_yes,
+                }));
+                Some(yes)
+            }
+            Err(e) => {
+                self.tell.trace("classifier_video_task_error", json!({"model": d.name(), "error": e}));
+                None
+            }
+        }
+    }
     /// Model-selected classification: does this request ask to run/play/open
     /// a video on a web page? Small focused schema, no keyword routing.
     fn video_task_classifier(&self, said: &Said, job: u64) -> Result<Option<bool>, Stop> {
+        if let Some(true) = self.classifier_video_task(said) {
+            return Ok(Some(true));
+        }
         let schema = json!({
             "type": "object",
             "properties": {"video": {"type": "boolean"}},
@@ -1802,11 +1827,10 @@ impl<H: Host, T: Tell> Brain<H, T> {
         Ok(None)
     }
     /// Generic browser-navigation tool chosen by the model: uses the
-    /// existing Chrome window/profile and enters the model-chosen address.
+    /// platform's existing browser window and enters the model-chosen address.
     fn navigate_browser(&mut self, url: &str, job: u64) -> Result<(), Stop> {
-        // Focus the existing Chrome window; Act::Open only activates an
-        // existing Chrome window before ever launching the real profile.
-        let _ = self.act(Act::Open("Google Chrome".into()));
+        // Focus the platform browser window; Act::Open activates it.
+        let _ = self.act(Act::Open(browser_app(self.host.platform()).into()));
         self.sleep_alive(280, job)?;
         self.see_screen();
         let platform = self.host.platform();
@@ -1854,7 +1878,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
     }
     fn page_search(&mut self, query: &str, job: u64) -> Result<(), Stop> {
         self.tell.status(Kind::Look, query);
-        let _ = self.act(Act::Open("Google Chrome".into()));
+        let _ = self.act(Act::Open(browser_app(self.host.platform()).into()));
         self.sleep_alive(220, job)?;
         self.see_screen();
         let instruction = format!("click the search box on the page, type {query}, and press enter");
@@ -2911,7 +2935,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// it: let the visual action model ground the visible label on a fresh
     /// screenshot and click that place.
     fn click_option_visually(&mut self, label: &str, said: &Said, job: u64) -> Result<bool, Stop> {
-        let _ = self.act(Act::Open("Google Chrome".into()));
+        let _ = self.act(Act::Open(browser_app(self.host.platform()).into()));
         self.sleep_alive(200, job)?;
         self.see_screen();
         let ((sw, sh), k) = (self.screen.size, self.screen.scale.max(1.0));
@@ -3146,6 +3170,14 @@ fn surface_key(screen: &Screen) -> String {
         (false, true) => app,
         (true, false) => title,
         (false, false) => format!("{app}/{title}"),
+    }
+}
+
+/// The browser app used by the web-flow tools on this platform.
+fn browser_app(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Mac => "Safari",
+        _ => "Google Chrome",
     }
 }
 

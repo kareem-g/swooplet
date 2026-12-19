@@ -390,7 +390,6 @@ impl<H: Host, T: Tell> Brain<H, T> {
     fn sync_permissions_to_context(&mut self) {
         self.context.set_permission_snapshot(self.permissions.to_persistent_json());
     }
-    }
     /// Current control generation (epoch) of the 3-lane coordinator.
     pub fn generation(&self) -> u64 { self.coordinator.control_gen() }
     /// Slow-planner observation hook: returns the observation sequence a directive must carry.

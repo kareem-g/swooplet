@@ -167,6 +167,7 @@ pub fn run(tx: Sender<Order>, orders: Receiver<Order>, news: impl Fn(News)) {
             Order::On if mic.is_none() => {
                 ears.reset();
                 sound.clear();
+                sent = None;
                 let opened = if pretend() { Ok((None, 16000, false)) } else { open(&tx).map(|(s, rate, aec)| (Some(s), rate, aec)) };
                 match opened {
                     Ok((s, rate, aec)) => mic = Some((s, Slower::new(rate), aec)),
@@ -178,16 +179,19 @@ pub fn run(tx: Sender<Order>, orders: Receiver<Order>, news: impl Fn(News)) {
                 // sentence without reopening the microphone.
                 ears.reset();
                 sound.clear();
+                sent = None;
             }
             Order::Away => {
                 ears.reset();
                 sound.clear();
+                sent = None;
                 mic = Some((None, Slower::new(16000), false));
             }
             Order::Off => {
                 mic = None;
                 ears.reset();
                 sound.clear();
+                sent = None;
             }
             Order::Finish => {
                 // Keep a real microphone stream open between turns so full
@@ -204,7 +208,11 @@ pub fn run(tx: Sender<Order>, orders: Receiver<Order>, news: impl Fn(News)) {
                 }
             }
             Order::Used(turn, to) => ears.used(turn, to),
-            Order::Forget => ears.reset(),
+            Order::Forget => {
+                ears.reset();
+                sound.clear();
+                sent = None;
+            }
             Order::Long => ears.long = true,
             Order::Deaf(t) => deaf = deaf.max(Instant::now() + t),
             Order::Echo(t) => echo = echo.max(Instant::now() + t),
@@ -228,15 +236,17 @@ pub fn run(tx: Sender<Order>, orders: Receiver<Order>, news: impl Fn(News)) {
                     }
                     let heard = ears.feed(&piece);
                     news(News::Level(ears.level));
+                    // Speech start/pause reaches the UI before partial words
+                    // so the speaking flag and barge-in state are current.
+                    if let Some(h) = heard {
+                        news(News::Heard(h));
+                    }
                     let place = ears.place();
                     if let Some((turn, from)) = place {
                         let whole = place != sent;
                         news(News::Live(Part { turn, from, whole, sound: if whole { ears.said() } else { piece } }));
                     }
                     sent = place;
-                    if let Some(h) = heard {
-                        news(News::Heard(h));
-                    }
                 }
             }
         }

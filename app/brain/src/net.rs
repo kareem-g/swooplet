@@ -128,14 +128,18 @@ impl Stopper {
         }
     }
     /// The person talks while something is being done: nothing new begins until it is clear what they want. It goes on by itself
-    /// after a few seconds, so a noise can't block anything.
+    /// after a few seconds, so a noise can't block anything. Covers both thinking and acting jobs; an idle app has nothing to hold.
     pub fn hold(&self) {
-        if self.busy() {
+        if self.active() {
             self.0.held.store(now() + 5000, SeqCst);
         }
     }
     pub fn go_on(&self) {
         self.0.held.store(0, SeqCst);
+    }
+    /// A task is thinking or acting right now (not merely speaking its answer).
+    pub fn active(&self) -> bool {
+        self.0.phase.load(SeqCst) != IDLE
     }
     /// Something is being carried out right now.
     pub fn busy(&self) -> bool {
@@ -194,6 +198,7 @@ impl Stopper {
     }
     pub(crate) fn end(&self) {
         self.beat();
+        self.go_on();
         self.0.phase.store(IDLE, SeqCst);
     }
     pub(crate) fn job(&self) -> u64 {
@@ -849,6 +854,28 @@ pub(crate) mod tests {
         assert!(g2 > g1);
         let g3 = s.bump_generation();
         assert!(g3 > g2 && g3 == s.generation());
+    }
+    #[test]
+    fn hold_covers_thinking_and_acting_but_not_idle() {
+        let s = Stopper::default();
+        s.hold();
+        assert_eq!(s.0.held.load(SeqCst), 0, "idle has nothing to hold");
+        let job = s.begin();
+        assert!(s.active() && !s.busy(), "begin enters thinking");
+        s.hold();
+        let held = s.0.held.load(SeqCst);
+        assert!(held > 0, "thinking job is held while the person speaks");
+        s.go_on();
+        assert_eq!(s.0.held.load(SeqCst), 0);
+        s.hold();
+        assert!(s.0.held.load(SeqCst) > 0);
+        assert!(s.acting(job));
+        assert!(s.busy() && s.active());
+        s.go_on();
+        s.end();
+        assert!(!s.active() && !s.busy());
+        s.hold();
+        assert_eq!(s.0.held.load(SeqCst), 0, "an ended task is not held again");
     }
 
 }

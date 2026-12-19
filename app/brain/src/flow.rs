@@ -50,12 +50,15 @@ impl Line {
         let t = Instant::now();
         let mut s = self.0.0.lock().unwrap();
         loop {
+            if s.left || !alive() {
+                return None;
+            }
             if let Some(p) = s.all.get(s.next).cloned() {
                 let i = s.next;
                 s.next += 1;
                 return Some(Next::Step(i, p));
             }
-            if s.over || s.left || !alive() || t.elapsed() > Duration::from_secs(90) {
+            if s.over || t.elapsed() > Duration::from_secs(90) {
                 return None;
             }
             s = self.0.1.wait_timeout(s, Duration::from_millis(20)).unwrap().0;
@@ -78,7 +81,7 @@ impl Line {
     }
     pub fn only(&self) -> Option<String> {
         let s = self.0.0.lock().unwrap();
-        (s.over && s.all.len() == 1 && s.next == 0).then(|| s.all[0].clone())
+        (s.over && !s.left && s.all.len() == 1 && s.next == 0).then(|| s.all[0].clone())
     }
     pub fn until_over(&self, alive: impl Fn() -> bool) {
         self.wait(alive, |s| (s.over || s.left).then_some(()));
@@ -106,12 +109,17 @@ pub enum Do {
 pub fn stops(_said: &str) -> bool {
     false
 }
+fn has_words(text: &str) -> bool {
+    text.chars().any(|c| c.is_alphanumeric())
+}
 #[derive(Default)]
 pub struct Talk {
     key: (u64, usize),
     asked: bool,
     spent: bool,
     line: Option<Line>,
+    /// this sentence already took over from a task that was running before it
+    took_over: bool,
 }
 impl Talk {
     fn turn_to(&mut self, key: (u64, usize)) {
@@ -126,8 +134,10 @@ impl Talk {
         }
         self.spent = true;
     }
+    /// Does this sentence itself own what is running (asked for or already
+    /// interrupted the old task)?
     pub fn own(&self, turn: u64) -> bool {
-        turn == self.key.0 && self.asked
+        turn == self.key.0 && (self.asked || self.took_over)
     }
     pub fn stopping(&self) -> bool {
         false
@@ -137,21 +147,33 @@ impl Talk {
             self.asked = false;
         }
     }
-    /// Partial words while speaking: no early action and no word rules; the
-    /// final sentence is handed to the model whole.
-    pub fn words(&mut self, key: (u64, usize), _text: &str, _other: bool) -> Vec<Do> {
+    /// Partial words while the person speaks. They are shown live by the
+    /// caller and never start an action before the sentence is over. As soon
+    /// as real words arrive over a running task, stop that task once so stale
+    /// work is fenced while the person finishes; more words of the same
+    /// sentence do not swap it again.
+    pub fn words(&mut self, key: (u64, usize), text: &str, other: bool) -> Vec<Do> {
         self.turn_to(key);
+        if self.spent || !has_words(text) {
+            return vec![];
+        }
+        if other && !self.took_over && !self.asked {
+            self.took_over = true;
+            return vec![Do::Swap];
+        }
         vec![]
     }
     /// A pause. Only a final pause starts the request. If another task is
-    /// running, swap it out first so the model's new decision takes over.
+    /// running, swap it out first so the model's new decision takes over;
+    /// when partial words already swapped it, only the request is handed over.
     pub fn pause(&mut self, key: (u64, usize), text: &str, last: bool, other: bool) -> Vec<Do> {
         self.turn_to(key);
-        if self.spent || !last || text.trim().is_empty() {
+        if self.spent || !last || !has_words(text) {
             return vec![];
         }
         let mut out = Vec::new();
-        if other {
+        if other && !self.took_over && !self.asked {
+            self.took_over = true;
             out.push(Do::Swap);
         }
         self.asked = true;
@@ -176,6 +198,21 @@ mod tests {
         assert_eq!(l.all(), ["open notes", "save it"]);
     }
     #[test]
+    fn leaving_a_line_wakes_a_waiting_step_and_drops_pending_ones() {
+        // Even a queued step is fenced once the line is abandoned.
+        let stale = Line::default();
+        stale.push("stale step".into());
+        stale.leave();
+        assert_eq!(stale.next(|| true), None);
+        let l = Line::default();
+        let waiting = l.clone();
+        let t = std::thread::spawn(move || waiting.next(|| true));
+        std::thread::sleep(Duration::from_millis(30));
+        l.leave();
+        assert_eq!(t.join().unwrap(), None);
+        assert_eq!(l.next(|| true), None);
+    }
+    #[test]
     fn whole_sentence_is_handed_to_the_model_at_the_end() {
         let mut t = Talk::default();
         let k = (1, 0);
@@ -190,5 +227,52 @@ mod tests {
     fn interruption_swaps_the_running_task_first() {
         let mut t = Talk::default();
         assert_eq!(t.pause((2, 0), "something else", true, true), [Do::Swap, Do::Ask]);
+    }
+    #[test]
+    fn partial_words_swap_a_running_task_once_and_wait_to_ask() {
+        let mut t = Talk::default();
+        let k = (2, 0);
+        // Partial words over a running task stop it at once, never act on the fragment.
+        assert_eq!(t.words(k, "open", true), [Do::Swap]);
+        assert!(t.own(2));
+        assert!(t.words(k, "open notes", true).is_empty());
+        // A breath in the middle does not ask or swap again.
+        assert!(t.pause(k, "open", false, true).is_empty());
+        assert!(t.pause(k, "open notes", false, true).is_empty());
+        // The final pause hands the whole sentence over without swapping twice.
+        assert_eq!(t.pause(k, "open notes", true, true), [Do::Ask]);
+    }
+    #[test]
+    fn partial_words_without_a_running_task_do_not_act() {
+        let mut t = Talk::default();
+        let k = (4, 0);
+        assert!(t.words(k, "open", false).is_empty());
+        assert!(!t.own(4));
+        assert!(t.pause(k, "open", false, false).is_empty());
+        assert!(!t.own(4));
+        assert_eq!(t.pause(k, "open notes", true, false), [Do::Ask]);
+        assert!(t.own(4));
+    }
+    #[test]
+    fn empty_or_punctuation_fragments_never_interrupt() {
+        let mut t = Talk::default();
+        for text in ["", "   ", "...", "---", "!!!"] {
+            assert!(t.words((5, 0), text, true).is_empty(), "{text:?}");
+            assert!(t.pause((5, 0), text, true, true).is_empty(), "{text:?}");
+        }
+        assert_eq!(t.pause((5, 0), "real words", true, true), [Do::Swap, Do::Ask]);
+    }
+    #[test]
+    fn a_new_sentence_resets_the_old_one() {
+        let mut t = Talk::default();
+        assert_eq!(t.pause((1, 0), "first request", true, false), [Do::Ask]);
+        assert!(t.pause((1, 0), "again", true, false).is_empty(), "one request per sentence");
+        assert_eq!(t.pause((2, 0), "second request", true, false), [Do::Ask]);
+        // Leaving a sentence midway discards its remaining words.
+        assert!(t.words((2, 0), "more", false).is_empty());
+        t.finish();
+        assert!(t.words((2, 0), "ignored", false).is_empty());
+        assert!(t.pause((2, 0), "ignored", true, false).is_empty());
+        assert_eq!(t.pause((3, 0), "fresh", true, false), [Do::Ask]);
     }
 }

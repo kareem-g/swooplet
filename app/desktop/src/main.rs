@@ -58,6 +58,8 @@ enum Job {
     Hear(Speech, host::Seen, u64),
     /// steps of a sentence that is still being said
     Follow(Line, host::Seen, u64),
+    /// explicit stop or override: drop stale blockers and fence running work
+    Interrupt,
     /// the model, or the reason why there is none
     Mind(Result<Mind, String>),
     Clear,
@@ -144,6 +146,9 @@ struct App {
     talk: Sender<Talking>,
     /// goes up whenever everything is stopped: jobs from before do not count any more
     round: AtomicU64,
+    /// the round of the job the brain is working on right now; a stale job's
+    /// status/answer/speech is dropped once `round` moves past it
+    job_round: AtomicU64,
     /// when the person stopped everything
     halted: Mutex<Option<Instant>>,
     /// when this sentence began, for the speech-to-first-action latency log
@@ -213,6 +218,10 @@ impl App {
     }
     fn round(&self) -> u64 {
         self.round.load(SeqCst)
+    }
+    /// Is the job currently in the brain still the current request?
+    fn job_current(&self) -> bool {
+        self.job_round.load(SeqCst) == self.round()
     }
     /// Plays a sound that the microphone does not listen to.
     fn cue(&self, c: Cue) {
@@ -613,6 +622,11 @@ fn submit(app: AppHandle, s: State<App>, text: String) {
     }
     say(&app, "think", &text);
     s.stopper.make_way();
+    // An option tap answers a waiting blocker; any other request is a fresh
+    // goal and must drop stale pending work before the brain sees it.
+    if !s.blocker.active() {
+        let _ = s.jobs.send(Job::Interrupt);
+    }
     let _ = s.jobs.send(Job::Type(text, seen, s.round()));
 }
 #[tauri::command]
@@ -624,7 +638,9 @@ fn talk(app: AppHandle, on: bool) {
 fn stop(app: AppHandle, s: State<App>) {
     let t = Instant::now();
     hush_voice(&app);
+    s.speaking.store(false, SeqCst);
     s.stop_all();
+    let _ = s.jobs.send(Job::Interrupt);
     let ms = t.elapsed().as_millis() as u64;
     log(format_args!("latency: stop->halt {ms} ms"));
     trace::emit("stop_ui", json!({"latency_ms": ms}));
@@ -638,6 +654,7 @@ fn halt(app: &AppHandle) {
     s.speaking.store(false, SeqCst);
     let t = Instant::now();
     s.stop_all();
+    let _ = s.jobs.send(Job::Interrupt);
     let ms = t.elapsed().as_millis() as u64;
     log(format_args!("latency: stop->halt {ms} ms"));
     trace::emit("halt", json!({"latency_ms": ms}));
@@ -1526,6 +1543,10 @@ fn approval_payload(verdict: &swooplet_brain::guard::Verdict) -> Value {
 
 struct Popup(AppHandle);
 impl Popup {
+    /// A stale job from before a stop/barge-in must not draw or speak over the new one.
+    fn live(&self) -> bool {
+        self.0.state::<App>().job_current()
+    }
     /// The panel stays for questions and long tasks; after anything else the old one goes away.
     fn panel_ends(&self) {
         let s = self.0.state::<App>();
@@ -1547,6 +1568,9 @@ impl Tell for Popup {
         trace::emit(event, data);
     }
     fn status(&self, kind: Kind, text: &str) {
+        if !self.live() {
+            return;
+        }
         let s = self.0.state::<App>();
         if kind == Kind::Sorry {
             s.speaking.store(false, SeqCst);
@@ -1590,6 +1614,9 @@ impl Tell for Popup {
         Some(self.confirm_inner(&verdict.text, Some(verdict)))
     }
     fn answer(&self, text: &str, finished: bool) {
+        if !self.live() {
+            return;
+        }
         self.0.state::<App>().blocker.clear();
         if finished {
             log(format_args!("answer: {text}"));
@@ -1598,6 +1625,9 @@ impl Tell for Popup {
         show_all(&self.0, "card", "answer", json!({"text": text, "finished": finished}));
     }
     fn plan(&self, ask: &str, steps: &[String]) {
+        if !self.live() {
+            return;
+        }
         let s = self.0.state::<App>();
         let was_blocked = s.blocker.active();
         s.blocker.clear();
@@ -1613,9 +1643,15 @@ impl Tell for Popup {
         }
     }
     fn more(&self, steps: &[String]) {
+        if !self.live() {
+            return;
+        }
         show_all(&self.0, "card", "more", json!({"ask": steps.join(", then "), "steps": steps}));
     }
     fn step(&self, at: usize, how: Progress, text: &str) {
+        if !self.live() {
+            return;
+        }
         if how == Progress::Now {
             if let Some(t) = self.0.state::<App>().speech_at.lock().unwrap().take() {
                 log(format_args!("latency: speech-start->first-action {} ms", t.elapsed().as_millis()));
@@ -1626,18 +1662,30 @@ impl Tell for Popup {
         show_all(&self.0, "card", "step", json!({"at": at, "state": how, "text": text}));
     }
     fn seen(&self, picture: &str) {
+        if !self.live() {
+            return;
+        }
         let _ = self.0.emit_to("card", "seen", format!("data:image/jpeg;base64,{picture}"));
     }
     fn sources(&self, pages: &[Page]) {
+        if !self.live() {
+            return;
+        }
         *self.0.state::<App>().sources.lock().unwrap() = pages.iter().map(|p| p.url.clone()).collect();
         show_all(&self.0, "card", "sources", pages.iter().map(|p| json!({"title": p.title, "url": p.url})).collect());
     }
     fn remembered(&self, id: u64, text: &str) {
+        if !self.live() {
+            return;
+        }
         // the pill and the phone show an Undo chip for a few seconds
         show_all(&self.0, "pill", "remembered", json!({"id": id, "text": text}));
         let _ = self.0.emit_to("settings", "changed", ());
     }
     fn blocked(&self, why: &str, options: &[String]) {
+        if !self.live() {
+            return;
+        }
         let s = self.0.state::<App>();
         let view = s.blocker.wait(why, options);
         s.panel.store(true, SeqCst);
@@ -1656,6 +1704,9 @@ impl Tell for Popup {
         show_all(&self.0, "card", "blocked", view);
     }
     fn unblocked(&self) {
+        if !self.live() {
+            return;
+        }
         let s = self.0.state::<App>();
         if !s.blocker.active() {
             return;
@@ -1666,6 +1717,9 @@ impl Tell for Popup {
         hide_card(&self.0);
     }
     fn done(&self, did: &[String], seconds: f64) {
+        if !self.live() {
+            return;
+        }
         self.0.state::<App>().blocker.clear();
         self.panel_ends();
         let text = did.iter().filter(|d| d.as_str() != "Answered").cloned().collect::<Vec<_>>().join(", ");
@@ -1683,6 +1737,9 @@ impl Popup {
     /// A problem with the latest input that does not answer or replace a
     /// waiting blocker: show it on the pill and keep the blocker card up.
     fn notice(&self, text: &str) {
+        if !self.live() {
+            return;
+        }
         let s = self.0.state::<App>();
         s.speaking.store(false, SeqCst);
         say(&self.0, "sorry", text);
@@ -1691,6 +1748,9 @@ impl Popup {
         chime(&self.0, Cue::Sorry);
     }
     fn confirm_inner(&self, what: &str, verdict: Option<&swooplet_brain::guard::Verdict>) -> (bool, ApprovalScope) {
+        if !self.live() {
+            return (false, ApprovalScope::Once);
+        }
         let s = self.0.state::<App>();
         let (tx, rx) = channel();
         *s.asked.lock().unwrap() = Some(tx);
@@ -1744,13 +1804,18 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
         brain.web = s.web.lock().unwrap().clone();
         match job {
             Ok(Job::Type(_, _, round) | Job::Hear(_, _, round) | Job::Follow(_, _, round)) if round != s.round() => {} // stopped before it began
-            Ok(Job::Type(t, seen, _)) => {
+            Ok(Job::Type(t, seen, round)) => {
+                s.job_round.store(round, SeqCst);
                 if update_choice(&app, &t) {
                     continue;
                 }
                 brain.host.seen.set(Some(seen));
                 brain.set_pasted(s.pasted.lock().unwrap().take());
-                match brain.run(&Said::Text(t)) {
+                let o = brain.run(&Said::Text(t));
+                if round != s.round() {
+                    continue; // barged in while working: a stale job must not draw or speak
+                }
+                match o {
                     Outcome::Wait => {
                         clear_stale_blocker(&app);
                         Popup(app.clone()).status(Kind::Sorry, "I don't know what to do with that");
@@ -1762,9 +1827,14 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                     Outcome::Done | Outcome::Failed => {}
                 }
             }
-            Ok(Job::Follow(line, seen, _)) => {
+            Ok(Job::Follow(line, seen, round)) => {
+                s.job_round.store(round, SeqCst);
                 brain.host.seen.set(Some(seen));
-                match brain.follow(&line) {
+                let o = brain.follow(&line);
+                if round != s.round() {
+                    continue;
+                }
+                match o {
                     Outcome::Stopped => {
                         clear_stale_blocker(&app);
                         stopped(&app);
@@ -1776,7 +1846,8 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                     Outcome::Done | Outcome::Failed => {}
                 }
             }
-            Ok(Job::Hear(h, seen, _)) => {
+            Ok(Job::Hear(h, seen, round)) => {
+                s.job_round.store(round, SeqCst);
                 let key = (h.turn, h.from);
                 let Some(h) = h.after(done.0, done.1) else { continue };
                 let words = s.live.words(&h);
@@ -1803,6 +1874,9 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                 brain.host.seen.set(Some(seen));
                 brain.set_pasted(s.pasted.lock().unwrap().take());
                 let o = brain.run(&said);
+                if round != s.round() {
+                    continue; // superseded by a barge-in/new request
+                }
                 if matches!(o, Outcome::Done | Outcome::Failed) {
                     done = (h.turn, h.to());
                     let _ = s.mic.send(mic::Order::Used(done.0, done.1));
@@ -1811,6 +1885,11 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                     clear_stale_blocker(&app);
                     if o == Outcome::Stopped { stopped(&app) } else { rest(app.clone()) }
                 }
+            }
+            Ok(Job::Interrupt) => {
+                s.job_round.store(s.round(), SeqCst);
+                brain.barge_in("");
+                clear_stale_blocker(&app);
             }
             Ok(Job::Mind(m)) => {
                 brain.missing = m.as_ref().err().cloned().unwrap_or_default();
@@ -1924,7 +2003,7 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
     let mut t = Talk::default();
     let mut hold_at: Option<Instant> = None; // when a stop was first heard, for the stop->halt latency log
     for n in news {
-        let other = |t: &Talk, turn| s.stopper.busy() && !t.own(turn);
+        let other = |t: &Talk, turn| s.stopper.active() && !t.own(turn);
         let (what, speech) = match n {
             Talking::Start(turn) => {
                 if other(&t, turn) {
@@ -1986,6 +2065,7 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
                     log(format_args!("swap"));
                     hush_voice(&app);
                     s.stop_all();
+                    let _ = s.jobs.send(Job::Interrupt);
                 }
                 Do::Start(line) => {
                     log(format_args!("begin: {}", line.all().join(" | ")));
@@ -2030,6 +2110,61 @@ fn speech_words(text: &str) -> Vec<String> {
 fn has_words(text: &str) -> bool {
     text.chars().any(|c| c.is_alphanumeric())
 }
+/// Is this live partial real speech that may interrupt? Own-voice echo and
+/// wordless coughs/noise are ignored dynamically; no phrase list is used.
+fn live_partial_is_candidate(heard: &str, spoken: &str, own_voice: bool) -> bool {
+    has_words(heard) && !(own_voice && looks_like_own_voice(heard, spoken))
+}
+/// Is Swooplet's own voice playing? Known duration has a small tail margin;
+/// when the WAV header gave no duration, non-empty spoken text still marks it.
+fn own_voice_window(ends: Option<Instant>, spoken: &str) -> bool {
+    if spoken.is_empty() {
+        return false;
+    }
+    ends.map_or(true, |end| Instant::now() < end)
+}
+/// Confirms a live partial as a real utterance before it may stop Swooplet.
+/// A single transient fragment (a cough or stray noise) is not enough; a
+/// multi-word partial or a leading word that stayed stable across live
+/// updates is. Language-neutral and word-list free.
+#[derive(Default)]
+struct PartialGate {
+    key: (u64, usize),
+    last: Vec<String>,
+    confirmed: bool,
+    took_over: bool,
+}
+impl PartialGate {
+    fn hear(&mut self, key: (u64, usize), text: &str) -> bool {
+        if self.key != key {
+            *self = PartialGate { key, ..Default::default() };
+        }
+        let words = speech_words(text);
+        if words.is_empty() {
+            self.last.clear();
+            self.confirmed = false;
+            return false;
+        }
+        let stable = self.last.first().is_some_and(|first| words.first() == Some(first));
+        if words.len() >= 2 || stable {
+            self.confirmed = true;
+        }
+        self.last = words;
+        self.confirmed
+    }
+    /// True once for this sentence, so its first confirmed words stop old work once.
+    fn takeover(&mut self) -> bool {
+        if self.took_over {
+            return false;
+        }
+        self.took_over = true;
+        true
+    }
+    fn reset(&mut self) {
+        self.last.clear();
+        self.confirmed = false;
+    }
+}
 /// The live words look like Swooplet hearing its own answer through the
 /// microphone: compare them dynamically against the TTS text being spoken
 /// right now (any language), never against a fixed phrase list.
@@ -2071,6 +2206,8 @@ fn hear(app: &AppHandle, news: mic::News) {
         mic::News::Live(p) => s.live.feed(p),
         mic::News::Trouble(e) => {
             s.talking.store(false, SeqCst);
+            s.speaking.store(false, SeqCst);
+            s.stopper.go_on();
             // a computer without a microphone says so once, and again only when the person wants to talk
             if std::mem::replace(&mut *s.trouble.lock().unwrap(), e.clone()) == e {
                 return say(app, "idle", "");
@@ -2079,12 +2216,11 @@ fn hear(app: &AppHandle, news: mic::News) {
             s.cue(Cue::Sorry);
         }
         mic::News::Heard(Heard::Start(turn)) => {
-            // The person began a sound. Do not hush on loudness alone: own
-            // voice or a cough must not cut Swooplet off. Real barge-in is
-            // decided from recognized words while its voice is playing.
+            // The person began a sound. Do not cancel on loudness alone: hold
+            // a running task until recognized words are confirmed, so own
+            // voice, a cough or a filler can release it without harm.
             s.speech_at.lock().unwrap().get_or_insert_with(Instant::now);
             s.speaking.store(true, SeqCst);
-            s.stopper.more_is_coming();
             if s.asked.lock().unwrap().is_none() {
                 let _ = s.talk.send(Talking::Start(turn));
             }
@@ -2092,19 +2228,30 @@ fn hear(app: &AppHandle, news: mic::News) {
         mic::News::Heard(Heard::Pause(h)) => {
             s.speaking.store(false, SeqCst);
             *s.still.lock().unwrap() = Some(Instant::now());
-            let own_voice = s.speech_ends.lock().unwrap().is_some_and(|ends| Instant::now() < ends);
-            if own_voice && s.asked.lock().unwrap().is_none() {
-                let heard = s.live.words(&h).unwrap_or_default();
+            let asked_open = s.asked.lock().unwrap().is_some();
+            if !asked_open {
+                let heard = s.live.words(&h);
                 let spoken = s.spoken.lock().unwrap().clone();
-                if !has_words(&heard) || looks_like_own_voice(&heard, &spoken) {
-                    // Swooplet's own voice, a cough or a filler reached the
-                    // microphone: not a request, let the running task go on.
+                let ends = *s.speech_ends.lock().unwrap();
+                let own_voice = own_voice_window(ends, &spoken);
+                if own_voice {
+                    let real = heard.as_deref().is_some_and(|w| live_partial_is_candidate(w, &spoken, true));
+                    if !real {
+                        // Swooplet's own voice or a wordless cough reached the
+                        // microphone: not a request, let the running task go on.
+                        // Discard this ear segment too so trailing echo cannot
+                        // finish later as a fresh request once playback ends.
+                        let _ = s.talk.send(Talking::Resume);
+                        let _ = s.mic.send(mic::Order::Used(h.turn, h.to()));
+                        return;
+                    }
+                    hush_voice(app);
+                } else if heard.as_deref().is_some_and(|w| !has_words(w)) {
+                    // A wordless noise cleared the pause threshold: release
+                    // any hold and do not start a request.
                     let _ = s.talk.send(Talking::Resume);
                     return;
                 }
-                hush_voice(app);
-            }
-            if s.asked.lock().unwrap().is_none() {
                 let _ = s.talk.send(Talking::Pause(h, host::seen()));
                 return;
             }
@@ -2339,9 +2486,14 @@ fn from_phone(app: &AppHandle, id: u64, g: phone::Got) {
             s.stop_all();
             hush_voice(app);
             s.phones.far.store(true, SeqCst);
+            s.talking.store(false, SeqCst);
             s.speaking.store(false, SeqCst);
+            let _ = s.talk.send(Talking::Off);
             say(app, "think", &t);
             s.stopper.make_way();
+            if !s.blocker.active() {
+                let _ = s.jobs.send(Job::Interrupt);
+            }
             let _ = s.jobs.send(Job::Type(t, host::seen(), s.round()));
         }
         Got::Talk(true, _) => {
@@ -2407,6 +2559,7 @@ fn from_phone(app: &AppHandle, id: u64, g: phone::Got) {
             hush_voice(app);
             s.speaking.store(false, SeqCst);
             s.stop_all();
+            let _ = s.jobs.send(Job::Interrupt);
             rest(app.clone());
         }
         Got::Reply(yes) => drop(s.answer(yes)),
@@ -2680,30 +2833,51 @@ fn main() {
             let (folder, beside) = folders(app.handle());
             let pill = app.handle().clone();
             let (talk, talk_rx) = channel();
+            let live_gate = Mutex::new(PartialGate::default());
             let live = live::Live::start(vec![folder.join("voice"), beside.join("voice")], move |key, w, new| {
                 let s = pill.state::<App>();
                 if s.asked.lock().unwrap().is_some() {
                     return;
                 }
-                let own_voice = s.speech_ends.lock().unwrap().is_some_and(|ends| Instant::now() < ends);
+                let spoken = s.spoken.lock().unwrap().clone();
+                let ends = *s.speech_ends.lock().unwrap();
+                let own_voice = own_voice_window(ends, &spoken);
+                if !live_partial_is_candidate(&w.text, &spoken, own_voice) {
+                    live_gate.lock().unwrap().reset();
+                    return; // own voice or a wordless cough/noise is not a request
+                }
+                let (confirmed, takeover) = {
+                    let mut gate = live_gate.lock().unwrap();
+                    let confirmed = gate.hear(key, &w.text);
+                    (confirmed, confirmed && gate.takeover())
+                };
+                // Partial words are visible while the person is still speaking,
+                // before the sentence is finished or acted on.
+                if new && s.speaking.load(SeqCst) {
+                    show_all(&pill, "pill", "pill", json!({"state": "hear", "text": w.text, "guess": w.guess}));
+                }
+                if !confirmed {
+                    return;
+                }
                 if own_voice {
-                    let spoken = s.spoken.lock().unwrap().clone();
-                    if looks_like_own_voice(&w.text, &spoken) || !has_words(&w.text) {
-                        return; // never take our own voice, a cough or a filler for a command
-                    }
                     if new {
                         log(format_args!("barge-in: the person talked over the answer: {}", w.text));
                         trace::emit("voice_barge_in", json!({"text": w.text, "spoken": spoken}));
                     }
                     hush_voice(&pill);
+                } else if speak::active() || s.speech_ends.lock().unwrap().is_some() || !spoken.is_empty() {
+                    // A queued answer may still be synthesizing before its
+                    // playback window began: a real utterance cancels it too.
+                    hush_voice(&pill);
+                }
+                // Fence a running job at the same moment, so a stale answer
+                // can never race the new utterance.
+                if takeover && s.stopper.active() {
+                    s.stop_all();
                 }
                 let _ = s.talk.send(Talking::Words(key, w.text.clone()));
-                // only while the person is in the middle of it: afterwards the popup shows what is being done
-                if new && s.speaking.load(SeqCst) {
-                    show_all(&pill, "pill", "pill", json!({"state": "hear", "text": w.text, "guess": w.guess}));
-                }
             });
-            app.manage(App { live, talk, round: AtomicU64::new(0), halted: Mutex::default(), speech_at: Mutex::default(), speech_ends: Mutex::default(), spoken: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), memory, panel: AtomicBool::new(false), blocker: Blocker::default(), card_height: Mutex::new(120.0), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), approval_waiting: AtomicBool::new(false), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, pasted: Mutex::default(), updates: Mutex::new(updates), update_file, updating: AtomicBool::new(false), mind: Mutex::new(Err("The model is starting".into())) });
+            app.manage(App { live, talk, round: AtomicU64::new(0), job_round: AtomicU64::new(0), halted: Mutex::default(), speech_at: Mutex::default(), speech_ends: Mutex::default(), spoken: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), memory, panel: AtomicBool::new(false), blocker: Blocker::default(), card_height: Mutex::new(120.0), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), approval_waiting: AtomicBool::new(false), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, pasted: Mutex::default(), updates: Mutex::new(updates), update_file, updating: AtomicBool::new(false), mind: Mutex::new(Err("The model is starting".into())) });
             let h = app.handle().clone();
             // Default display is the MAIN one everywhere (agent vision,
             // phone stream, Settings, iOS). One-time migration: an old
@@ -2910,6 +3084,80 @@ mod tests {
         assert!(pause_actions(&mut t, &h(false, 2, 0), None, true).is_empty());
         assert_eq!(pause_actions(&mut t, &h(true, 2, 0), None, true), vec![Do::Swap, Do::Ask]);
         assert!(t.own(2));
+    }
+    #[test]
+    fn partial_sentence_swaps_running_task_once_without_acting_early() {
+        let h = |last, turn, from| Speech { sound: Vec::new(), turn, from, last };
+        let mut t = Talk::default();
+        let key = (7, 0);
+        // Real partial words over a running task stop it as soon as recognized...
+        assert_eq!(t.words(key, "open", true), vec![Do::Swap]);
+        assert!(t.own(7));
+        // ...but never start the request before the sentence is over.
+        assert!(t.words(key, "open the notes", true).is_empty());
+        assert!(t.words(key, "open the notes, please", true).is_empty());
+        assert!(pause_actions(&mut t, &h(false, 7, 0), Some("open the notes".into()), true).is_empty());
+        // The final pause hands the complete sentence to the model once.
+        assert_eq!(pause_actions(&mut t, &h(true, 7, 0), Some("open the notes, please".into()), true), vec![Do::Ask]);
+        assert!(pause_actions(&mut t, &h(true, 7, 0), Some("again".into()), true).is_empty());
+    }
+    #[test]
+    fn noise_and_punctuation_never_swap_or_ask() {
+        let h = |last, turn, from| Speech { sound: Vec::new(), turn, from, last };
+        let mut t = Talk::default();
+        for text in ["", " ", "...", "---", "!!!"] {
+            assert!(t.words((8, 0), text, true).is_empty(), "{text:?}");
+            assert!(pause_actions(&mut t, &h(true, 8, 0), Some(text.into()), true).is_empty(), "{text:?}");
+        }
+        // A wordless noise pause releases a hold instead of asking.
+        assert!(!has_words("..."));
+    }
+    #[test]
+    fn partial_gate_waits_for_a_real_utterance_and_resets_per_sentence() {
+        let mut g = PartialGate::default();
+        assert!(!g.hear((1, 0), "..."));
+        // One transient fragment is not enough to interrupt.
+        assert!(!g.hear((1, 0), "ah"));
+        // A different transient fragment is still not confirmed.
+        assert!(!g.hear((1, 0), "oh"));
+        // Seeing the same leading word across live updates confirms it.
+        assert!(g.hear((1, 0), "oh"));
+        // Multi-word speech confirms at once, in any script.
+        let mut g = PartialGate::default();
+        assert!(g.hear((2, 0), "open notes"));
+        assert!(g.takeover(), "first confirmed partial takes over once");
+        assert!(!g.takeover());
+        let mut g = PartialGate::default();
+        assert!(g.hear((3, 0), "طيب افتح"));
+        // A new sentence starts unconfirmed again.
+        let mut g = PartialGate::default();
+        assert!(!g.hear((4, 0), "one"));
+        assert!(g.hear((4, 0), "one two"));
+        assert!(!g.hear((5, 0), "three"));
+        g.reset();
+        assert!(!g.hear((5, 0), "three"));
+    }
+    #[test]
+    fn own_voice_cough_and_punctuation_are_not_barge_in_candidates() {
+        let spoken = "Your meeting starts at three.";
+        assert!(!live_partial_is_candidate("", spoken, true));
+        assert!(!live_partial_is_candidate("...", spoken, true));
+        assert!(!live_partial_is_candidate("your meeting starts", spoken, true));
+        // Real speech over the answer, including a single short word, reaches the model.
+        assert!(live_partial_is_candidate("open notes", spoken, true));
+        assert!(live_partial_is_candidate("stop", spoken, true));
+        // Outside TTS playback any word (not punctuation) is a candidate.
+        assert!(live_partial_is_candidate("open notes", "", false));
+        assert!(!live_partial_is_candidate("...", "", false));
+    }
+    #[test]
+    fn own_voice_window_requires_spoken_text_and_live_playback() {
+        let now = Instant::now();
+        assert!(!own_voice_window(Some(now + Duration::from_secs(1)), ""));
+        assert!(!own_voice_window(None, ""));
+        assert!(own_voice_window(Some(now + Duration::from_secs(1)), "an answer"));
+        assert!(own_voice_window(None, "an answer"), "unknown wav length stays windowed");
+        assert!(!own_voice_window(Some(now - Duration::from_secs(1)), "an answer"));
     }
     #[test]
     fn update_choice_uses_protocol_actions_not_command_words() {

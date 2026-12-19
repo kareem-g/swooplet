@@ -15,6 +15,10 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 /// Bumped by every hush so a reply synthesized for an interrupted answer
 /// cannot start playing after the person stopped or barged in.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Token of the reply currently being synthesized (0 when none). `hush`
+/// clears it so stale work is never mistaken for live speech.
+static ACTIVE: AtomicU64 = AtomicU64::new(0);
+static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Worker {
     child: Child,
     stdin: ChildStdin,
@@ -33,9 +37,22 @@ fn epoch() -> u64 {
 fn current(epoch: u64) -> bool {
     EPOCH.load(SeqCst) == epoch
 }
+fn begin_active() -> u64 {
+    let token = NEXT.fetch_add(1, SeqCst) + 1;
+    let _ = ACTIVE.compare_exchange(0, token, SeqCst, SeqCst);
+    token
+}
+fn end_active(token: u64) {
+    let _ = ACTIVE.compare_exchange(token, 0, SeqCst, SeqCst);
+}
+/// A reply is still being synthesized for the speaker or the phone.
+pub fn active() -> bool {
+    ACTIVE.load(SeqCst) != 0
+}
 /// Stop whatever is being spoken right now and cancel replies still being synthesized.
 pub fn hush() {
     EPOCH.fetch_add(1, SeqCst);
+    ACTIVE.store(0, SeqCst);
     let taken = child().lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(mut c) = taken {
         let _ = c.kill();
@@ -319,29 +336,40 @@ fn speak_inner(app: &AppHandle, raw: &str, local: bool) {
     if text.trim().is_empty() {
         return;
     }
-    crate::hush_voice(app);
+    // A local reply is a new answer: hush whatever was playing or queued.
+    // A phone-only completion must not cut off the reply spoken locally.
+    if local {
+        crate::hush_voice(app);
+    } else if !to_phone {
+        return;
+    }
     let wanted = epoch();
+    let token = begin_active();
     let app = app.clone();
     let spoken = text.clone();
-    std::thread::spawn(move || match synthesize(&app, &text) {
-        Ok(wav) => {
-            if !current(wanted) {
-                return; // stopped or barged in while synthesizing
-            }
-            if to_phone {
-                if let Ok(bytes) = std::fs::read(&wav) {
-                    if current(wanted) {
-                        app.state::<crate::App>().phones.tell_audio(bytes);
+    std::thread::spawn(move || {
+        match synthesize(&app, &text) {
+            Ok(wav) => {
+                if !current(wanted) {
+                    end_active(token);
+                    return; // stopped or barged in while synthesizing
+                }
+                if to_phone {
+                    if let Ok(bytes) = std::fs::read(&wav) {
+                        if current(wanted) {
+                            app.state::<crate::App>().phones.tell_audio(bytes);
+                        }
+                    }
+                }
+                if play_local {
+                    if let Err(e) = play(&app, &wav, &spoken, wanted) {
+                        log_line(&app, &format!("[speak] play failed: {e}"));
                     }
                 }
             }
-            if play_local {
-                if let Err(e) = play(&app, &wav, &spoken, wanted) {
-                    log_line(&app, &format!("[speak] play failed: {e}"));
-                }
-            }
+            Err(e) => log_line(&app, &format!("[speak] {e}")),
         }
-        Err(e) => log_line(&app, &format!("[speak] {e}")),
+        end_active(token);
     });
 }
 
@@ -363,6 +391,19 @@ mod tests {
         let fresh = epoch();
         assert!(current(fresh));
         assert!(!current(pending));
+    }
+    #[test]
+    fn hush_clears_pending_activity_and_stale_workers_cannot_clear_newer_speech() {
+        let old = begin_active();
+        assert!(active());
+        hush();
+        assert!(!active(), "a hush clears pending synthesis at once");
+        let fresh = begin_active();
+        assert!(active());
+        end_active(old);
+        assert!(active(), "an older worker finishing must not clear newer speech");
+        end_active(fresh);
+        assert!(!active());
     }
     #[test]
     fn wav_seconds_reads_header() {

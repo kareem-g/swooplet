@@ -75,13 +75,21 @@ One model-free owner of control state:
   microphone to 16% gain for the TTS duration instead of muting it, and
   `Hush` clears ducking immediately when `speak::hush()` kills the player. The
   real microphone stream stays open between turns.
-- **Own-voice filtering**: while TTS is audible, live words are checked by
-  `is_real_speech` (drops fillers/acknowledgements) and `looks_like_own_voice`
-  (compares transcript words against the current spoken text, preserving short
-  stop-like words). Real speech over an answer hushes playback and emits
-  `voice_barge_in`; a submitted request while a task is running stops the old
-  job and round and starts a fresh goal. The UI stop button/Escape and `--stop`
-  run the stop path; the live-request flow has no fixed stop-word router.
+- **Own-voice filtering and mid-sentence takeover**: `has_words` and
+  `live_partial_is_candidate` ignore wordless coughs and dynamically match
+  echo against the current spoken text in any language; `PartialGate` confirms
+  a live partial (multi-word or a stable leading word across updates) before
+  it may interrupt, so a transient fragment does not falsely cancel. Real
+  speech over an answer hushes playback immediately and emits `voice_barge_in`.
+  Partial words are shown live but never acted on while unfinished
+  (`Talk::words`/`pause` and `Said::Sound { last: false }` wait); confirmed
+  partial speech fences the running job once, and the final pause hands the
+  whole sentence to the model once. A submitted or spoken override stops the
+  old job and round, drops stale pending blockers (`Brain::barge_in` /
+  `Job::Interrupt`), and a stale job round can no longer draw or speak over
+  the new request (`Popup::live`, `speak::hush` epoch/active token). The UI
+  stop button/Escape and `--stop` run the stop path; the live-request flow has
+  no fixed stop-word router.
 
 ## Optional slow planner — `app/brain/src/planner.rs`
 

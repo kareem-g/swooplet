@@ -402,6 +402,10 @@ impl<H: Host, T: Tell> Brain<H, T> {
     pub fn begin_goal(&mut self, objective: &str) -> u64 { self.coordinator.begin_goal(objective) }
     /// Halt (Esc / stop / barge-in): QUIET_HOLD at a fresh generation, stopping the job too.
     pub fn halt(&mut self) -> u64 {
+        self.drop_blocked();
+        if let Some(l) = self.line.take() {
+            l.leave();
+        }
         let generation = self.coordinator.apply_intent(ControlIntent::Stop);
         self.stopper.stop();
         if self.planner_job.take().is_some() {
@@ -577,10 +581,21 @@ impl<H: Host, T: Tell> Brain<H, T> {
     pub fn barge_in(&mut self, said: &str) {
         self.attach_context();
         self.tell.trace("barge_in", json!({"said": said, "generation": self.coordinator.control_gen()}));
+        self.drop_blocked();
+        if let Some(l) = self.line.take() {
+            l.leave();
+        }
         self.context.barge_in(said);
         self.sync_permissions_to_context();
         let _ = self.context.save();
         let _ = self.halt();
+    }
+    /// A stopped or interrupted task's pending blocker is stale: clear the
+    /// card/pill and make sure a later request can never resume it.
+    fn drop_blocked(&mut self) {
+        if self.blocked.take().is_some() {
+            self.tell.unblocked();
+        }
     }
     /// A streamed frame arrived: keep its metadata as a screen observation,
     /// change-gated like the accessibility text.
@@ -663,6 +678,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// control generation. Never called for a reply to a paused blocker until
     /// the model decides the reply is a different request.
     fn start_task(&mut self, goal: &str) {
+        self.drop_blocked();
         self.goal = goal.to_string();
         self.seen_tasks.clear();
         self.continuations = 0;
@@ -736,6 +752,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 if self.coordinator.mode() != ControlMode::QuietHold {
                     let _ = self.coordinator.apply_intent(ControlIntent::Stop);
                 }
+                self.drop_blocked();
                 self.context.barge_in("");
             }
             Ok(false) if self.did.is_empty() => {
@@ -775,14 +792,20 @@ impl<H: Host, T: Tell> Brain<H, T> {
             }
             Ok(false) if self.did.is_empty() => Outcome::Wait,
             Ok(_) => {
-                let mut seen: Vec<String> = Vec::new();
-                self.did.retain(|d| {
-                    let key = d.to_lowercase();
-                    !key.starts_with("remembered:") || !seen.contains(&key) && { seen.push(key); true }
-                });
-                self.tell_learned();
-                self.tell.done(&self.did, t.elapsed().as_secs_f64());
-                Outcome::Done
+                if self.stopper.job() != job {
+                    // A barge-in/stop raced the final reply: it is stale.
+                    self.tell_learned();
+                    Outcome::Stopped
+                } else {
+                    let mut seen: Vec<String> = Vec::new();
+                    self.did.retain(|d| {
+                        let key = d.to_lowercase();
+                        !key.starts_with("remembered:") || !seen.contains(&key) && { seen.push(key); true }
+                    });
+                    self.tell_learned();
+                    self.tell.done(&self.did, t.elapsed().as_secs_f64());
+                    Outcome::Done
+                }
             }
             Err(Stop(why)) => {
                 self.tell_learned();
@@ -1980,6 +2003,11 @@ impl<H: Host, T: Tell> Brain<H, T> {
         self.note_task(said.words());
         let unfinished = matches!(said, Said::Sound { last: false, .. });
         self.tell.status(Kind::Think, said.words());
+        if unfinished {
+            // Partial speech never starts an action or a question: the whole
+            // finished sentence is handed to the model once at the end.
+            return Ok(false);
+        }
         // Analyze + decide: any interruption stops before an action is chosen.
         let inspected = self.inspect(job)?;
         if !self.stopper.alive(job) { return Ok(false); }
@@ -2560,15 +2588,19 @@ impl<H: Host, T: Tell> Brain<H, T> {
             wrong.is_none()
         };
         self.mind()?.write(&said.ask(), stopper, |t| put(blanks.piece(t)))?;
-        put(blanks.rest());
+        let rest = blanks.rest();
+        let flushed = put(rest);
         if let Some(w) = wrong {
             return Err(Stop(w));
+        }
+        if !flushed || !stopper.alive(job) {
+            return Ok(false);
         }
         self.did.push("Written".into());
         Ok(true)
     }
     /// Answer a question about an image the person pasted.
-    fn answer_image(&mut self, image: String, said: &Said, _job: u64) -> Go {
+    fn answer_image(&mut self, image: String, said: &Said, job: u64) -> Go {
         self.tell.status(Kind::Think, said.words());
         let mind = self.mind()?.clone();
         let q = said.words().trim();
@@ -2585,17 +2617,21 @@ impl<H: Host, T: Tell> Brain<H, T> {
             Some(Err(e)) => return Err(Stop(e)),
             None => return Ok(false),
         };
+        if !self.stopper.alive(job) { return Ok(false); }
         let mut text = clean_model_text(msg["content"].as_str().unwrap_or(""));
         if text.is_empty() || looks_like_action_text(&text) {
+            if !self.stopper.alive(job) { return Ok(false); }
             let retry = vec![json!({"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": image}},
                 {"type": "text", "text": format!("Look at this image and answer naturally in one or two short sentences: {question}. Reply in plain sentences, not commands or action syntax.")}
             ]})];
             if let Some(Ok(m)) = mind.chat_json(&retry, None, &self.stopper) {
+                if !self.stopper.alive(job) { return Ok(false); }
                 let retried = clean_model_text(m["content"].as_str().unwrap_or(""));
                 if !retried.is_empty() && !looks_like_action_text(&retried) { text = retried; }
             }
         }
+        if !self.stopper.alive(job) { return Ok(false); }
         if text.is_empty() || looks_like_action_text(&text) { return Err(Stop("I could not analyze that image".into())); }
         self.tell.plan(if said.words().trim().is_empty() { "Image" } else { said.words().trim() }, &[]);
         if let Some((_, b64)) = image.split_once("base64,") { self.tell.seen(b64); }
@@ -2628,12 +2664,15 @@ impl<H: Host, T: Tell> Brain<H, T> {
             })?;
             clean_model_text(&all)
         };
+        if !self.stopper.alive(job) { return Ok(false); }
         if text.is_empty() || looks_like_action_text(&text) {
             if !self.stopper.alive(job) { return Ok(false); }
             if let Ok(t) = ask(&messages) {
+                if !self.stopper.alive(job) { return Ok(false); }
                 if !t.is_empty() && !looks_like_action_text(&t) { text = t; }
             }
         }
+        if !self.stopper.alive(job) { return Ok(false); }
         if text.is_empty() || looks_like_action_text(&text) { return Ok(false); }
         self.tell.answer(&text, true);
         self.before = Some((said.words().into(), text, Instant::now()));
@@ -2662,10 +2701,12 @@ impl<H: Host, T: Tell> Brain<H, T> {
             all += t;
             self.stopper.alive(job)
         })?;
+        if !self.stopper.alive(job) { return Ok(false); }
         let mut text = clean_model_text(&all);
         let q = if said.words().trim().is_empty() { "Describe what is on the screen in one or two short sentences." } else { said.words().trim() };
         let echoes = text.trim_end_matches(['?', '.', ' ']).eq_ignore_ascii_case(q.trim_end_matches(['?', '.', ' ']));
         if text.is_empty() || looks_like_action_text(&text) || echoes {
+            if !self.stopper.alive(job) { return Ok(false); }
             let retry = vec![
                 json!({"role": "system", "content": "You are a helpful assistant looking at a screenshot. Answer the question in one short sentence in plain words."}),
                 json!({"role": "user", "content": [
@@ -2674,10 +2715,12 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 ]}),
             ];
             if let Some(Ok(m)) = mind.chat_json(&retry, None, &self.stopper) {
+                if !self.stopper.alive(job) { return Ok(false); }
                 let retried = clean_model_text(m["content"].as_str().unwrap_or(""));
                 if !retried.is_empty() && !looks_like_action_text(&retried) { text = retried; }
             }
         }
+        if !self.stopper.alive(job) { return Ok(false); }
         if text.is_empty() || looks_like_action_text(&text) {
             return Err(Stop("I could not describe the screen".into()));
         }
@@ -3005,14 +3048,26 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// resume answer; None: a new task, the pending one is dropped by caller.
     fn resume(&mut self, said: &Said, job: u64) -> Result<Option<bool>, Stop> {
         let pending = self.blocked.take().unwrap();
+        if !self.stopper.alive(job) {
+            self.tell.unblocked();
+            return Ok(Some(false));
+        }
         let decided = self.resume_choice(said, &pending, job);
         let (wants_resume, picked) = match decided {
             Ok(v) => v,
             Err(e) => {
-                self.blocked = Some(pending);
+                if self.stopper.alive(job) {
+                    self.blocked = Some(pending);
+                } else {
+                    self.tell.unblocked();
+                }
                 return Err(e);
             }
         };
+        if !self.stopper.alive(job) {
+            self.tell.unblocked();
+            return Ok(Some(false));
+        }
         if !wants_resume {
             return Ok(None);
         }
@@ -3401,6 +3456,8 @@ mod tests {
         frozen: bool,
         human: std::cell::Cell<bool>,
         released: std::cell::Cell<bool>,
+        /// stop the current job when its next status arrives, to model a barge-in racing a reply
+        stop_on_status: RefCell<Option<Stopper>>,
     }
     fn item(id: u64, role: &'static str, name: &str) -> Item {
         Item { id, role, name: name.into(), value: String::new() }
@@ -3502,7 +3559,12 @@ mod tests {
         fn mouse(&self) -> (f64, f64) { (5.0, 6.0) }
     }
     impl Tell for std::rc::Rc<Pretend> {
-        fn status(&self, _: Kind, t: &str) { *self.told.borrow_mut() = t.into(); }
+        fn status(&self, _: Kind, t: &str) {
+            *self.told.borrow_mut() = t.into();
+            if let Some(stop) = self.stop_on_status.borrow_mut().take() {
+                stop.stop();
+            }
+        }
         fn answer(&self, t: &str, _: bool) { *self.told.borrow_mut() = t.into(); }
         fn confirm(&self, what: &str) -> bool {
             self.asked.borrow_mut().push(what.into());
@@ -3608,6 +3670,40 @@ mod tests {
         let said = Said::Sound { wav: "UklG".into(), words: "open the".into(), last: false };
         assert_eq!(Brain::new(p.clone(), p.clone(), Some(Mind::Local(m))).run(&said), Outcome::Wait);
         assert!(p.did.borrow().is_empty());
+    }
+    #[test]
+    fn an_unfinished_sentence_never_takes_an_action_even_if_the_model_guesses_one() {
+        let (m, _) = pretend(vec![SEEN, "click 001", SEEN]);
+        let p = std::rc::Rc::new(Pretend::default());
+        let said = Said::Sound { wav: "UklG".into(), words: "open the".into(), last: false };
+        assert_eq!(Brain::new(p.clone(), p.clone(), Some(Mind::Local(m))).run(&said), Outcome::Wait);
+        assert!(p.did.borrow().is_empty(), "no premature action: {:?}", p.did.borrow());
+        assert!(p.asked.borrow().is_empty());
+    }
+    #[test]
+    fn an_unfinished_line_is_left_when_a_new_request_barges_in() {
+        let (m, _) = pretend(vec![]);
+        let p = std::rc::Rc::new(Pretend::default());
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        let line = Line::default();
+        line.push("pending step".into());
+        b.line = Some(line.clone());
+        b.barge_in("something else");
+        assert_eq!(line.next(|| true), None, "stale line steps are fenced");
+        assert!(b.line.is_none());
+    }
+    #[test]
+    fn follow_runs_a_completed_single_line_as_a_whole_request() {
+        let answers = script(&[SEEN, "click 002", SEEN], &[NOT_BLOCKED, NOT_BLOCKED, DONE_TASK]);
+        let (m, _) = pretend(answers);
+        let p = std::rc::Rc::new(Pretend::default());
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        let line = Line::default();
+        line.push("save it".into());
+        line.end();
+        assert_eq!(b.follow(&line), Outcome::Done);
+        assert!(matches!(&p.did.borrow()[0], Act::Click(How::Click, Spot::Row(r)) if r.name == "Save"));
+        assert_eq!(line.next(|| true), None, "a completed line is left behind");
     }
     #[test]
     fn a_screen_question_uses_vision_answer() {
@@ -4109,6 +4205,50 @@ mod tests {
         assert_eq!(b.context.task().goal, "save it");
         assert!(b.context.task().steps.is_empty(), "old plan cleared for the new task");
         assert!(matches!(&p.did.borrow()[0], Act::Click(How::Click, Spot::Row(r)) if r.name == "Save"));
+    }
+    #[test]
+    fn barge_in_drops_a_pending_blocker_so_a_new_request_never_resumes_it() {
+        let p = std::rc::Rc::new(Pretend::default());
+        let answers = script(&[SEEN, "click 001", SEEN], &[NOT_BLOCKED, NOT_BLOCKED, DONE_TASK]);
+        let (m, _) = pretend(answers);
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        b.context.begin_task("old task");
+        b.context.plan_task_at(crate::context::now_secs(), "old task", &["old step".into()]);
+        b.goal = "old task".into();
+        b.blocked = Some(Pending {
+            said: "old task".into(),
+            goal: "old task".into(),
+            remaining: Some("old step".into()),
+            why: "A prompt asks something.".into(),
+            options: vec!["Save".into()],
+            app: "Slack".into(),
+            title: String::new(),
+            surface: "slack".into(),
+        });
+        let before = b.generation();
+        b.barge_in("a different request");
+        assert!(b.blocked.is_none(), "an interrupted blocker is stale");
+        assert!(b.generation() > before);
+        assert_eq!(b.coordinator.mode(), crate::coordinator::Mode::QuietHold);
+        assert!(p.events.borrow().iter().any(|(e, _)| e == "barge_in"));
+        let o = b.run(&Said::Text("open notes".into()));
+        assert_eq!(o, Outcome::Done);
+        assert_eq!(b.goal, "open notes");
+        assert_eq!(b.context.task().goal, "open notes");
+        assert!(b.context.task().steps.is_empty(), "the stale plan was not resumed");
+        assert!(!p.events.borrow().iter().any(|(e, _)| e == "resume_decision"));
+    }
+    #[test]
+    fn a_barged_in_job_never_delivers_its_late_answer() {
+        let p = std::rc::Rc::new(Pretend::default());
+        let (m, _) = pretend(vec!["The image shows a cat."]);
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        *p.stop_on_status.borrow_mut() = Some(b.stopper.clone());
+        b.set_pasted(Some("data:image/png;base64,UklG".into()));
+        let o = b.run(&Said::Text("describe the image".into()));
+        assert_eq!(o, Outcome::Stopped);
+        assert_ne!(p.told.borrow().as_str(), "The image shows a cat.", "a stale reply must not reach the person");
+        assert!(p.did.borrow().is_empty(), "no action or answer is counted after the stop: {:?}", p.did.borrow());
     }
     #[test]
     fn stalled_model_call_ends_the_phase_with_a_report() {

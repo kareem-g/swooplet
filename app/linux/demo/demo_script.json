@@ -1,0 +1,38 @@
+{
+  "clips": [
+    {
+      "id": "long-horizon-task",
+      "role": "human",
+      "voice": "af_heart",
+      "text": "Okay, open the browser and go to Wikipedia, search for the Eiffel Tower, scroll down a little, and open the first article. Then open YouTube, search for a short piano lesson, and play the first video."
+    },
+    {
+      "id": "mid-sentence-stop",
+      "role": "human",
+      "voice": "af_heart",
+      "segments": [
+        {
+          "text": "Open the browser and go to Wikipedia, search for the Eiffel Tower and...",
+          "pause_after": 0.15
+        },
+        {
+          "text": "Wait, stop. Cancel that."
+        }
+      ]
+    },
+    {
+      "id": "mid-sentence-change",
+      "role": "human",
+      "voice": "af_heart",
+      "segments": [
+        {
+          "text": "Open the browser and go to Wikipedia, search for the Eiffel Tower and...",
+          "pause_after": 0.12
+        },
+        {
+          "text": "Actually, no. Open YouTube instead, search for a short piano lesson, and play the first video."
+        }
+      ]
+    }
+  ]
+}

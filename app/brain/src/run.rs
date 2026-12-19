@@ -10,7 +10,6 @@ use crate::context::{Context, TaskStatus, Thumb};
 use crate::coordinator::{Coordinator, Directive, FenceReason, Intent as ControlIntent, Mode as ControlMode};
 use crate::guard::{self, Action as GateAction, Context as GateContext, Intent, Risk, Verdict};
 use crate::ink::Shape;
-use crate::ears::unbase64;
 use crate::memory::{BoundaryDecision, Kind as MemoryKind, Memory, DEFAULT_BOUNDARY_CHARS};
 use crate::mind::{clean_model_text, looks_like_action_text, Ask, Mind};
 use crate::flow::{Line, Next};
@@ -1384,32 +1383,20 @@ impl<H: Host, T: Tell> Brain<H, T> {
         let a = self.host.shot(None, 480, 270).map_err(Stop)?;
         self.sleep_alive(650, job)?;
         let b = self.host.shot(None, 480, 270).map_err(Stop)?;
-        let measured = match (unbase64(&a), unbase64(&b)) {
-            (Some(da), Some(db)) => match (image::load_from_memory(&da), image::load_from_memory(&db)) {
-                (Ok(ia), Ok(ib)) => {
-                    let (ia, ib) = (ia.to_rgb8(), ib.to_rgb8());
-                    if ia.dimensions() != ib.dimensions() {
-                        (true, 1.0)
-                    } else {
-                        let total = ia.pixels().count().max(1);
-                        let mut changed = 0usize;
-                        for (pa, pb) in ia.pixels().zip(ib.pixels()) {
-                            let d = pa[0].abs_diff(pb[0]) as u32 + pa[1].abs_diff(pb[1]) as u32 + pa[2].abs_diff(pb[2]) as u32;
-                            if d > 36 { changed += 1; }
-                        }
-                        let frac = changed as f64 / total as f64;
-                        (frac > 0.015, frac)
-                    }
-                }
-                _ => (false, 0.0),
-            },
-            _ => (false, 0.0),
+        let (measured, region) = match crate::perception::diff_base64(&a, &b, crate::perception::DiffOptions::default()) {
+            Ok(diff) if !diff.dimensions_match => ((true, 1.0), None),
+            Ok(diff) => (
+                (diff.changed_at_least(0.015), diff.changed_fraction),
+                diff.changed_region.map(|r| json!({"x": r.x, "y": r.y, "w": r.width, "h": r.height})),
+            ),
+            Err(_) => ((false, 0.0), None),
         };
         self.ledger.record_motion(measured.0, measured.1);
         self.tell.trace("evidence", json!({
             "kind": "motion",
             "changed": measured.0,
             "fraction": measured.1,
+            "region": region,
         }));
         self.trace_progress("motion");
         Ok(measured)

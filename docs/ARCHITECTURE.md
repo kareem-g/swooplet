@@ -189,6 +189,42 @@ decide → act → verify loop:
    calls run under hard time limits (`run_bounded`) with prompt cancellation
    and trace records.
 
+### Evidence ledger, self-healing, perception and audit — `progress.rs`, `perception.rs`, `policy.rs`
+
+- **ProgressLedger** (`progress.rs`) tracks the current request through bounded
+  attempt/evidence histories: every `act` records pre/post screen and frame
+  evidence, visual failures are marked unverified, motion verification records
+  its fraction, and interruption checkpoints preserve the ledger across pause
+  and resume. Brain emits `evidence` and `progress` trace events and rejects an
+  unverified model completion claim when the last action produced no observable
+  evidence.
+- **Bounded self-healing** — a grid/visual action whose accessibility screen
+  identity did not change records the failed attempt, then tries one generic
+  alternate visual attempt with a retry hint before failing clearly. Visual
+  success is based on screen identity, not a host frame counter that can tick
+  for any input event.
+- **Perception helpers** (`perception.rs`) decode base64 JPEG/PNG frames,
+  compute changed-pixel fraction, tight changed-region bounds, tile/quadrant
+  changes and a stable frame fingerprint, and propose adaptive crop/zoom
+  regions from changed tiles with a center fallback. They also expose
+  structural screen summaries/signatures and before/after consistency checks.
+  Video frame-motion verification uses this shared diff path and traces the
+  changed region.
+- **Scoped approvals and structural redaction** (`policy.rs`) provide
+  `ApprovalScope` (`Once`, `Session`, `Surface`, `Always`) and a bounded
+  `PermissionStore` keyed by normalized app+title surface, structural action
+  category and target, with strict surface isolation, expiry/session rules and
+  JSON round-tripping. Structural redaction scrubs sensitive fields/auth
+  values/opaque tokens/PEM blocks and is wired into structured context capture
+  and desktop trace events.
+- **Transport speed** — local model HTTP connections are reused from a bounded
+  keep-alive pool with stale-connection retry and chunked-trailer handling;
+  call metrics (`CallMetrics`) record counts, failures and timing, while
+  prompt caching and schema request bodies stay stable.
+- **Benchmark/replay** — `examples/bench.rs` and `tests/bench_harness.rs` run
+  deterministic offline scenarios against the real controller with a fake
+  model server and mock host; see `docs/BENCHMARKS.md`.
+
 ### Model-only coordinate grid — `app/brain/src/grid.rs`
 
 For visual action grounding, `Host::shot_grid` takes the platform screenshot

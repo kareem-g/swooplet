@@ -361,6 +361,36 @@ pub fn assess(action: Action, ctx: &Context) -> Option<Verdict> {
     Some(Verdict { intent, evidence, text })
 }
 
+/// Optional structural permission key for this guard action at the live
+/// surface. It never changes [`assess`]; callers that opt into reusable
+/// grants can pair it with `crate::policy::PermissionStore`.
+pub fn permission_key(ctx: &Context, action: Action) -> crate::policy::PermissionKey {
+    crate::policy::PermissionKey::from_action(ctx.app, ctx.title, &action)
+}
+
+/// Optional lookup: does a previously stored grant cover this action?
+/// [`assess`] remains the safety gate; this only reports reusable approval
+/// state for a caller that chooses to consult it.
+pub fn has_permission(
+    store: &crate::policy::PermissionStore,
+    ctx: &Context,
+    action: Action,
+    now: u64,
+) -> bool {
+    store.allows(&permission_key(ctx, action), now)
+}
+
+/// Optional: record an approval for this action at this surface.
+pub fn remember_permission(
+    store: &mut crate::policy::PermissionStore,
+    ctx: &Context,
+    action: Action,
+    scope: crate::policy::ApprovalScope,
+    now: u64,
+) -> bool {
+    store.grant_at(permission_key(ctx, action), scope, now)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,6 +535,21 @@ mod tests {
         read_back(&ctx("Shop", "", &rows, ""), &mut pay);
         assert_eq!(pay.amount.as_deref(), Some("49,99"));
         assert!(!text_of(&pay, "en").contains("hunter2"));
+    }
+
+    #[test]
+    fn permission_helpers_are_optional_and_surface_bound() {
+        use crate::policy::{ApprovalScope, PermissionStore};
+        let rows = [row("button", "Action", ""), row("password field", "Secret", "")];
+        let a = ctx("App", "Window One", &rows, "");
+        let b = ctx("App", "Window Two", &rows, "");
+        let mut store = PermissionStore::new();
+        assert!(!has_permission(&store, &a, Action::Click(&rows[0]), 10));
+        assert!(remember_permission(&mut store, &a, Action::Click(&rows[0]), ApprovalScope::Session, 10));
+        assert!(has_permission(&store, &a, Action::Click(&rows[0]), 11));
+        assert!(!has_permission(&store, &b, Action::Click(&rows[0]), 11), "surfaces never share grants");
+        // The default safety gate still fires regardless of any stored grant.
+        assert_eq!(assess(Action::Click(&rows[0]), &a).unwrap().intent.risk, Risk::Password);
     }
 
     #[test]

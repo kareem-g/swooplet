@@ -32,10 +32,14 @@ pub fn enabled() -> bool {
 }
 
 /// Append one event. No-op when tracing is off; never panics the app.
+/// Secret-shaped strings and sensitive JSON fields are structurally
+/// redacted before the record is written.
 pub fn emit(event: &str, data: Value) {
     let Ok(mut guard) = file().lock() else { return };
     let Some(f) = guard.as_mut() else { return };
     let t = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let event = swooplet_brain::policy::redact_text(event);
+    let data = swooplet_brain::policy::redact_json(&data);
     let rec = json!({"t": t, "event": event, "data": data});
     let _ = writeln!(f, "{rec}");
     let _ = f.flush();

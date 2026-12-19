@@ -19,6 +19,7 @@ use crate::memory::{
     BoundaryDecision, boundary_guidance_block, decode_boundary_text, encode_boundary,
     looks_secret, prepare_boundary,
 };
+use crate::policy::{redact_fields, redact_text};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -107,9 +108,10 @@ fn cut(s: &str, most: usize) -> String {
     }
 }
 
-/// Text safe to keep: tidied, bounded, and never a secret.
+/// Text safe to keep: structurally redacted, tidied, bounded, and never a
+/// secret that survived redaction.
 fn clean(s: &str, most: usize) -> String {
-    let s = cut(&tidy(s), most);
+    let s = cut(&tidy(&redact_text(s)), most);
     if looks_secret(&s) {
         "[not kept: it looked like a secret]".to_string()
     } else {
@@ -707,7 +709,20 @@ impl Context {
         self.record_action_at(now(), text);
     }
     pub fn record_action_at(&mut self, at: u64, text: &str) {
-        let text = clean(text, MAX_ACTION_CHARS);
+        self.record_action_inner(at, text, &[]);
+    }
+
+    /// Record an action while supplying structured field metadata; values
+    /// whose role is structurally sensitive (a password/secret/token role)
+    /// are redacted before the action is kept.
+    pub fn record_action_with_fields(&mut self, text: &str, fields: &[(&str, &str)]) {
+        self.record_action_with_fields_at(now(), text, fields);
+    }
+    pub fn record_action_with_fields_at(&mut self, at: u64, text: &str, fields: &[(&str, &str)]) {
+        self.record_action_inner(at, text, fields);
+    }
+    fn record_action_inner(&mut self, at: u64, text: &str, fields: &[(&str, &str)]) {
+        let text = clean(&redact_fields(text, fields), MAX_ACTION_CHARS);
         if text.is_empty() {
             return;
         }
@@ -787,11 +802,50 @@ impl Context {
     }
 
     pub fn observe_at(&mut self, at: u64, app: &str, title: &str, ax_text: &str, thumb: Option<Thumb>) -> bool {
+        self.observe_inner(at, app, title, ax_text, &[], thumb)
+    }
+
+    /// Like [`Context::observe`], with structured field metadata so values
+    /// belonging to password/secret/token roles are redacted before being
+    /// considered for storage.
+    pub fn observe_with_fields(
+        &mut self,
+        app: &str,
+        title: &str,
+        ax_text: &str,
+        fields: &[(&str, &str)],
+        thumb: Option<Thumb>,
+    ) -> bool {
+        self.observe_with_fields_at(now(), app, title, ax_text, fields, thumb)
+    }
+
+    pub fn observe_with_fields_at(
+        &mut self,
+        at: u64,
+        app: &str,
+        title: &str,
+        ax_text: &str,
+        fields: &[(&str, &str)],
+        thumb: Option<Thumb>,
+    ) -> bool {
+        self.observe_inner(at, app, title, ax_text, fields, thumb)
+    }
+
+    fn observe_inner(
+        &mut self,
+        at: u64,
+        app: &str,
+        title: &str,
+        ax_text: &str,
+        fields: &[(&str, &str)],
+        thumb: Option<Thumb>,
+    ) -> bool {
         self.observations_seen += 1;
-        let app = clean(app, 60);
-        let title = clean(title, 120);
+        let app = clean(&redact_fields(app, fields), 60);
+        let title = clean(&redact_fields(title, fields), 120);
+        let ax_text = redact_fields(&redact_text(ax_text), fields);
         let thumb_hash = thumb.map(|t| t.hash.to_string()).unwrap_or_default();
-        let hash = hash_of(&[&app, &title, ax_text, &thumb_hash]);
+        let hash = hash_of(&[&app, &title, &ax_text, &thumb_hash]);
         if hash == self.last_hash {
             return false;
         }
@@ -1620,6 +1674,42 @@ mod tests {
         // forget_all clears boundary events too.
         c.forget_all().unwrap();
         assert_eq!(c.recall_boundaries("Quuxpad", "Flimflam Gate", "zorbly.one/consent", "", 600), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observations_and_actions_redact_structural_and_field_secrets() {
+        let dir = folder("redaction");
+        let mut c = Context::open(&dir).unwrap();
+        assert!(c.observe_at(
+            100,
+            "Browser",
+            "Callback",
+            "Authorization: Bearer TOKEN_abcdef1234567890\nhttps://example.test/cb?api_key=SECRET42&q=ok\nbutton Continue",
+            None,
+        ));
+        let observation = c.events().iter().find(|e| e.kind == EventKind::Observation).unwrap().text.clone();
+        assert!(!observation.contains("TOKEN_abcdef1234567890"), "{observation}");
+        assert!(!observation.contains("SECRET42"), "{observation}");
+        assert!(observation.contains("[redacted]") && observation.contains("api_key=[redacted]"), "{observation}");
+        assert!(observation.contains("q=ok") && observation.contains("button Continue"), "{observation}");
+
+        c.record_action_with_fields_at(
+            110,
+            "Typed hunter2 into password field and clicked Continue",
+            &[("password field", "hunter2"), ("text", "Continue")],
+        );
+        c.record_action_at(120, "Opened https://example.test/?token=SHORT_TOKEN&view=home");
+        c.record_command_at(130, "go to https://example.test/?api_key=TOP_SECRET_123456&q=docs");
+        let all = c.events().iter().map(|e| e.text.as_str()).collect::<Vec<_>>().join("\n");
+        for secret in ["hunter2", "SHORT_TOKEN", "TOP_SECRET_123456"] {
+            assert!(!all.contains(secret), "leaked {secret} in:\n{all}");
+        }
+        assert!(all.contains("button Continue") || all.contains("password field"), "{all}");
+        assert!(all.contains("q=docs"), "{all}");
+        c.save().unwrap();
+        let saved = std::fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        assert!(!saved.contains("hunter2") && !saved.contains("SHORT_TOKEN") && !saved.contains("TOP_SECRET_123456"), "{saved}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

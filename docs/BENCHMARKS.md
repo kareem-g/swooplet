@@ -166,3 +166,147 @@ implementations:
 4. **Safety**: real desktop runs should keep `Options::careful` enabled and
    avoid destructive actions unless a scenario explicitly tests the confirmation
    gate with a mock or isolated target.
+
+## Real-desktop benchmark runner (Linux, opt-in)
+
+The offline harness above stays deterministic and display-free. Alongside it,
+`app/linux/examples/real_bench.rs` runs a generic real-desktop capability
+benchmark through the real Linux host (`swooplet_linux::Linux`, the same host
+used by the desktop app) with an optional local model endpoint. The pure CLI,
+metric and rendering logic lives in `app/brain/src/real_bench.rs` so it is
+tested without a desktop or model.
+
+### Commands
+
+Run from the `app/` workspace directory:
+
+```sh
+# safe default: print the plan and environment session gate; no GUI or model
+CARGO_TARGET_DIR=/path/to/target \
+  cargo run -p swooplet-linux --example real_bench -- --dry-run --json
+
+# deterministic in-memory mock metrics; no display, network or model
+CARGO_TARGET_DIR=/path/to/target \
+  cargo run -p swooplet-linux --example real_bench -- --mock --json
+
+# optional mock model-shape check (synthetic call counters, still no network)
+CARGO_TARGET_DIR=/path/to/target \
+  cargo run -p swooplet-linux --example real_bench -- --mock --model-port 8080 --json
+
+# opt-in real desktop run (requires an X11 or Wayland desktop session)
+CARGO_TARGET_DIR=/path/to/target \
+  cargo run -p swooplet-linux --example real_bench -- --real --json
+
+# real desktop run plus one read-only local model action request
+CARGO_TARGET_DIR=/path/to/target \
+  cargo run -p swooplet-linux --example real_bench -- --real --model-port 8080 --model-key "" --markdown
+
+# select scenarios or list names
+cargo run -p swooplet-linux --example real_bench -- --list
+cargo run -p swooplet-linux --example real_bench -- --mock snapshot_timing local_model_probe
+```
+
+Environment fallbacks: `SWOOPLET_BENCH_MODEL_PORT`,
+`SWOOPLET_BENCH_MODEL_KEY`, and `SWOOPLET_BENCH_SCRATCH_EDITOR` (or
+`--scratch-editor PROGRAM` to pick a safe text editor for the scratch
+document). `--json` and `--markdown` are mutually exclusive; `--dry-run`,
+`--mock`, and `--real` are mutually exclusive; the safe default is
+`--dry-run --markdown`.
+
+### Safety notes
+
+- **Opt-in GUI execution**: only `--real` touches the desktop. It first checks
+  the environment for a Linux desktop session (`XDG_SESSION_TYPE`,
+  `WAYLAND_DISPLAY`, `DISPLAY`). If no session is available it reports every
+  scenario as `skipped` with the gate reason and exits successfully; it never
+  fails tests for a missing display. `--dry-run` and `--mock` never call the
+  Linux host or a model.
+- **No model required**: without `--model-port` /
+  `SWOOPLET_BENCH_MODEL_PORT`, `local_model_probe` is simply skipped. The
+  model is only contacted in `--real` mode when configured.
+- **Scratch-only editing**: `scratch_window_roundtrip` creates an isolated
+  temporary directory and a generated temporary text file, launches a safe
+  text editor found on `PATH` with that file, and refuses to type unless the
+  front window title contains the unique temporary file stem. It types one
+  generic marker, undoes it, scrolls, verifies screen-change evidence, and
+  cleans up the temporary child/directory. It never saves over user files.
+- **No destructive actions**: the runner never sends messages, purchases,
+  deletes user data, enters passwords, or visits any website. It has no
+  website or app workflow tables; scenario inputs are structural only.
+- **Model probe is read-only**: when configured, `local_model_probe` asks the
+  local endpoint for one action over the current numerical screen list and
+  parses the answer, but never executes the returned action.
+- **Wayland portals**: on Wayland the desktop may ask the person once for
+  screenshot/input permission during an explicit `--real` run; X11 does not.
+  Use `--dry-run` or `--mock` in CI/headless environments.
+- **Permission/interruption dry-run**: `permission_interruption_dry_run` uses
+  the structural guard, scoped grant store and progress ledger directly, with
+  zero host actions, to verify confirmation gating and checkpoint resume.
+
+### Scenarios
+
+| Scenario | What it measures | Offline / no-model behavior |
+| --- | --- | --- |
+| `snapshot_timing` | AT-SPI `screen()` latency, screenshot latency, decodable frame and structural screen counts. | Mock host produces a valid PNG frame; real mode reports missing AT-SPI/screenshot clearly as a failure. |
+| `scratch_window_roundtrip` | Safe scratch editor open, focus, type, undo and scroll; three before/after screen-change evidence checks; action and snapshot counts. | Mock host simulates state transitions; real mode skips if no safe text editor is found, otherwise fails clearly if the window, field, or screen change is missing. |
+| `permission_interruption_dry_run` | Structural permission gate verdict, scoped grant isolation, and interruption checkpoint preserve/resume. | Passes without any host or desktop session; always zero actions and zero snapshots. |
+| `local_model_probe` | Optional local model readiness plus one action request, call/failure/avg timing stats and action-parse validity. | Skipped when no endpoint is configured; `--mock --model-port` reports synthetic mock counters (no network). |
+
+### Metric definitions
+
+Each scenario emits JSON fields and the Markdown table columns:
+
+- `wall_ms`: elapsed wall-clock time for that scenario in milliseconds
+  (includes snapshots, actions, settles and cleanup). Report `wall_ms` is the
+  overall runner wall time. No wall-time threshold is enforced.
+- `action_count`: number of actions attempted through `BenchHost::act`
+  (`Host::act` on Linux). Mock runs use the same counter.
+- `screen_snapshot_count` / `shot_count`: number of AT-SPI screen reads and
+  screenshot captures. `screen_latency_ms` and `shot_latency_ms` are the
+  accumulated timings across those calls; `snapshot_latency_ms` is their sum
+  (total snapshot latency for the scenario). In `snapshot_timing` a single
+  screen+shot pair is taken, so its total is also the single-snapshot latency.
+- `model_used`, `model_calls`, `model_failures`, `model_total_ms`,
+  `model_avg_ms`: local model call statistics from `Model::metrics()` deltas
+  for the probe (readiness call plus action request); all zero unless a model
+  endpoint was configured/used. `local_model_probe` also records
+  `valid_actions` as a note and fails when no known action parses.
+- `screen_change_evidence`: list of before/after checks with `label`
+  (`type`, `undo`, `scroll`), `checked`, `screen_changed` (pixel or structural
+  change), `pixel_changed`, `structural_changed`, `changed_pixels`,
+  `changed_fraction`, and SHA-256 `before_fingerprint` / `after_fingerprint`
+  from `app/brain/src/perception.rs`. `changed_fraction` is changed pixels
+  divided by total image pixels; `changed_pixels` uses the default structural
+  diff threshold and is nonzero for small visible edits.
+- `failures`: non-empty list of human-readable reasons when a non-skipped
+  scenario fails; the runner exits non-zero if any scenario has failures.
+- `skipped` / `skip_reason`: explicit non-failure capability gate (dry-run,
+  headless session, no scratch editor, or no model endpoint).
+- Top-level `session`: environment gate result (`available`, `kind`, `reason`);
+  `schema` is `swooplet-real-bench-v1`.
+
+### Baseline capability
+
+`--mock --model-port 8080` reference counts (wall/snapshot timings are
+environment-dependent and not fixed):
+
+| Scenario | Status | Actions | Screens | Shots | Model calls | Evidence |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `snapshot_timing` | PASS | 0 | 1 | 1 | 0 | - |
+| `scratch_window_roundtrip` | PASS | 4 | 5 | 5 | 0 | `type`, `undo`, `scroll` changed |
+| `permission_interruption_dry_run` | PASS | 0 | 0 | 0 | 0 | - |
+| `local_model_probe` | PASS | 0 | 1 | 0 | 2 (synthetic) | - |
+
+Without a model endpoint, the mock report is 3 passed, 1 skipped
+(`local_model_probe`). `--dry-run` reports 4 skipped, 0 actions, 0 snapshot
+calls and 0 model calls regardless of session availability. On a real desktop,
+`snapshot_timing` requires a working AT-SPI screen and screenshot path; the
+scratch scenario passes when a safe text editor is available and exposes a
+writable field, otherwise it skips clearly; the permission/interruption dry-run
+passes without desktop access; and the model probe is skipped unless configured.
+Run the real command locally to record host-specific wall/snapshot latency
+baselines.
+
+CI compile/dry-run is safe: `.github/workflows/app.yml` builds the Linux
+examples and runs `real_bench --mock --json` and `real_bench --dry-run
+--markdown` without a display or model.

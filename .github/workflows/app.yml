@@ -48,6 +48,11 @@ jobs:
           rustup toolchain install stable --profile minimal && rustup default stable
           cargo test --release -p swooplet-brain -p swooplet-linux
           cargo build --release -p swooplet-linux --examples
+      - name: Real-desktop benchmark dry-run (no display or model)
+        working-directory: app
+        run: |
+          ./target/release/examples/real_bench --mock --json
+          ./target/release/examples/real_bench --dry-run --markdown
       - uses: actions/cache/save@v4
         if: always()
         with:

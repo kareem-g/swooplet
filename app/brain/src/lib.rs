@@ -18,6 +18,7 @@ pub mod perception;
 pub mod planner;
 pub mod policy;
 pub mod progress;
+pub mod real_bench;
 pub mod run;
 pub mod sums;
 pub mod update;

@@ -12,6 +12,7 @@ use crate::guard::{self, Action as GateAction, Context as GateContext, Intent, R
 use crate::ink::Shape;
 use crate::memory::{BoundaryDecision, Kind as MemoryKind, Memory, DEFAULT_BOUNDARY_CHARS};
 use crate::mind::{clean_model_text, looks_like_action_text, Ask, Mind};
+use crate::perception::{Bounds, CropOptions, DiffOptions, FrameDiff};
 use crate::flow::{Line, Next};
 use crate::planner::{Planner, Request as PlannerRequest};
 use crate::policy::{ApprovalScope, PermissionKey, PermissionStore};
@@ -225,6 +226,25 @@ impl Default for Options {
     }
 }
 
+/// Optional policy for adaptive visual-grounding retries. On a no-change
+/// visual attempt the alternate retry can use a cropped/zoomed gridded
+/// screenshot of the previously changed region (or a centered fallback).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RetryPolicy {
+    /// Use a perceptual ROI crop for the alternate visual retry.
+    pub adaptive_crop: bool,
+    /// Crop/zoom tuning forwarded to `perception::suggest_crop_with`.
+    pub crop: CropOptions,
+    /// Optional explicit crop `[x, y, width, height]` in display points that
+    /// overrides the perception-suggested region when set.
+    pub crop_bounds: Option<[f64; 4]>,
+}
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self { adaptive_crop: true, crop: CropOptions::default(), crop_bounds: None }
+    }
+}
+
 pub struct Brain<H: Host, T: Tell> {
     pub host: H,
     pub tell: T,
@@ -241,6 +261,9 @@ pub struct Brain<H: Host, T: Tell> {
     /// the next action decision and cleared on a new goal/stop.
     planner_hint: Option<String>,
     pub options: Options,
+    /// Optional adaptive retry/crop settings for visual grounding. `None`
+    /// keeps full-screen visual retries like the primary attempt.
+    pub retry_policy: Option<RetryPolicy>,
     /// Optional open-source decision model chosen in Settings. Kept for
     /// desktop compatibility; the runtime itself does not route by keywords.
     pub classifier: Option<std::sync::Arc<dyn crate::decide::Decider + Send + Sync>>,
@@ -354,7 +377,7 @@ const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl<H: Host, T: Tell> Brain<H, T> {
     pub fn new(host: H, tell: T, mind: Option<Mind>) -> Self {
-        Brain { host, tell, mind, coordinator: Coordinator::new(""), planner: None, planner_job: None, planner_hint: None, options: Options::default(), classifier: None, web: None, memory: None, last_failure: String::new(), context: Context::default(), context_tried: false, flushed: 0, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), last_analysis: String::new(), did: vec![], last_did: vec![], learned: None, drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0, pending: None, selected_all: false, blocked: None, goal: String::new(), ledger: ProgressLedger::new(), permissions: PermissionStore::new(), seen_tasks: Vec::new(), continuations: 0, last_shot: None, pasted: None }
+        Brain { host, tell, mind, coordinator: Coordinator::new(""), planner: None, planner_job: None, planner_hint: None, options: Options::default(), retry_policy: Some(RetryPolicy::default()), classifier: None, web: None, memory: None, last_failure: String::new(), context: Context::default(), context_tried: false, flushed: 0, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), last_analysis: String::new(), did: vec![], last_did: vec![], learned: None, drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0, pending: None, selected_all: false, blocked: None, goal: String::new(), ledger: ProgressLedger::new(), permissions: PermissionStore::new(), seen_tasks: Vec::new(), continuations: 0, last_shot: None, pasted: None }
     }
     /// Start a fresh approval session: Session grants are dropped, while
     /// Surface/Always grants remain bound to their exact surface keys.
@@ -366,6 +389,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// snapshot so a restart restores them with the exact same surfaces.
     fn sync_permissions_to_context(&mut self) {
         self.context.set_permission_snapshot(self.permissions.to_persistent_json());
+    }
     }
     /// Current control generation (epoch) of the 3-lane coordinator.
     pub fn generation(&self) -> u64 { self.coordinator.control_gen() }
@@ -1568,68 +1592,83 @@ impl<H: Host, T: Tell> Brain<H, T> {
     }
     /// Execute one visual instruction on a fresh grid-annotated screenshot.
     /// If the first grid action produces no observable change, record the
-    /// failed attempt and try at most one bounded generic alternate retry
-    /// (asking the visual model to look again at the current screen and pick
-    /// a different visible control or path). Fails clearly after that.
+    /// failed attempt with perceptual diff evidence and try at most one
+    /// bounded generic alternate retry on a cropped/zoomed grid screenshot
+    /// around the previous changed region (or a centered ROI). Fails clearly
+    /// after that.
     fn execute_visual_instruction(&mut self, instruction: &str, job: u64) -> Result<bool, Stop> {
-        let first = self.execute_visual_instruction_once(instruction, job)?;
-        if first {
+        let first = self.execute_visual_instruction_once(instruction, job, None)?;
+        if first.changed {
             return Ok(true);
         }
         let first_action = format!("Visual: {}", instruction.trim());
         self.ledger.record_failed_attempt(&first_action, "visual action produced no observable screen change");
+        let (fraction, region) = diff_trace_fields(first.diff.as_ref());
         self.tell.trace("evidence", json!({
             "kind": "screen_identity",
             "action": first_action,
             "changed": false,
             "visual": true,
+            "fraction": fraction,
+            "region": region,
         }));
         self.trace_progress("visual_attempt");
         let alternate = format!(
             "{}\n\nThe previous visual action did not visibly change the screen. Look at the current screen again and choose a different visible control or path.",
             instruction.trim()
         );
+        let crop = select_retry_crop(self.screen.size.0, self.screen.size.1, self.retry_policy, first.diff.as_ref());
         self.tell.trace("self_heal", json!({
             "kind": "visual_retry",
             "attempt": 1,
             "instruction": instruction.trim(),
+            "crop": crop.map(crop_json),
         }));
-        let second = self.execute_visual_instruction_once(&alternate, job)?;
-        if second {
+        let second = self.execute_visual_instruction_once(&alternate, job, crop)?;
+        if second.changed {
+            let (fraction, region) = diff_trace_fields(second.diff.as_ref());
             self.tell.trace("self_heal", json!({
                 "kind": "visual_retry",
                 "attempt": 1,
                 "recovered": true,
+                "crop": crop.map(crop_json),
+                "fraction": fraction,
+                "region": region,
             }));
             self.trace_progress("self_heal");
             return Ok(true);
         }
         let retry_action = format!("Visual retry: {}", instruction.trim());
         self.ledger.record_failed_attempt(&retry_action, "alternate visual action produced no observable screen change");
+        let (fraction, region) = diff_trace_fields(second.diff.as_ref());
         self.tell.trace("evidence", json!({
             "kind": "screen_identity",
             "action": retry_action,
             "changed": false,
             "visual": true,
             "retry": true,
+            "fraction": fraction,
+            "region": region,
         }));
         self.tell.trace("self_heal", json!({
             "kind": "visual_retry",
             "attempt": 1,
             "recovered": false,
+            "crop": crop.map(crop_json),
         }));
         self.trace_progress("self_heal_failed");
         Err(Stop("I tried that visible action and one alternate, but the screen did not change".into()))
     }
-    /// One bounded visual/grid attempt. Returns true when the screen identity
-    /// or frame key changed after carrying out at least one action.
-    fn execute_visual_instruction_once(&mut self, instruction: &str, job: u64) -> Result<bool, Stop> {
+    /// One bounded visual/grid attempt. Returns the screen-identity success
+    /// result plus perceptual diff evidence.
+    fn execute_visual_instruction_once(&mut self, instruction: &str, job: u64, crop: Option<VisualCrop>) -> Result<VisualAttempt, Stop> {
         self.see_screen();
         let before = screen_key(&self.screen);
         let frame_before = self.host.frame_key();
         let ((sw, sh), k) = (self.screen.size, self.screen.scale.max(1.0));
-        let (w, h) = fit(sw * k, sh * k, LOOK, 1.0);
-        let picture = self.host.shot_grid(None, w, h).map_err(Stop)?;
+        let active_crop = crop.unwrap_or_else(|| VisualCrop::full(sw, sh));
+        let (w, h) = visual_shot_size(active_crop, k, LOOK);
+        let picture = self.host.shot_grid(crop.map(VisualCrop::part), w, h).map_err(Stop)?;
         let mind = self.mind()?.clone();
         let instruction_owned = instruction.to_string();
         let text = self.run_bounded("act on the visible screen", job, ACT_TIMEOUT, move |stop| {
@@ -1638,14 +1677,19 @@ impl<H: Host, T: Tell> Brain<H, T> {
         })?;
         self.tell.trace("visual_action_plan", json!({"instruction": instruction, "visual": text}));
         let said = Said::Text(instruction.to_string());
+        let steps = parse(&text);
+        let actionable = steps.iter().any(|s| matches!(s, Step::Click(..) | Step::Type(_) | Step::Key(..) | Step::Scroll(..)));
+        let diff_shot = visual_diff_shot_size(sw, sh);
+        let before_frame = if actionable { self.host.shot(None, diff_shot.0, diff_shot.1).ok() } else { None };
         let mut acted = false;
-        for s in parse(&text) {
+        for s in steps {
             if !self.stopper.alive(job) { return Err(Stop("Stopped".into())); }
             match s {
                 Step::Risk(intent) => { if intent.is_some() { self.pending = intent; } }
                 Step::Click(how, To::Point(x, y)) => {
+                    let (x, y) = active_crop.to_display(x, y);
                     if self.gate(GateAction::Point, &said).is_some() {
-                        self.act(Act::Click(how, Spot::At(x * sw, y * sh)))?;
+                        self.act(Act::Click(how, Spot::At(x, y)))?;
                         acted = true;
                         self.sleep_alive(220, job)?;
                     }
@@ -1687,15 +1731,26 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         let screen_changed = acted && screen_key(&self.screen) != before;
         let frame_changed = acted && frame_before.zip(self.host.frame_key()).is_some_and(|(a, b)| a != b);
+        let diff = if acted {
+            self.host.shot(None, diff_shot.0, diff_shot.1).ok().and_then(|after| {
+                before_frame.as_deref().and_then(|previous| crate::perception::diff_base64(previous, &after, DiffOptions::default()).ok())
+            })
+        } else {
+            None
+        };
         // Screen identity (app/window/accessibility rows) decides whether a
         // visual instruction actually changed the page; a host frame counter
-        // alone can tick for any input event and must not fake success.
+        // or pixel diff alone can tick for any input/animation and must not
+        // fake success.
         let changed = screen_changed;
+        let (fraction, region) = diff_trace_fields(diff.as_ref());
         self.tell.trace("visual_action_done", json!({
             "instruction": instruction, "acted": acted, "screen_changed": screen_changed,
             "frame_changed": frame_changed, "changed": changed,
+            "fraction": fraction, "region": region,
+            "crop": crop.map(crop_json),
         }));
-        Ok(changed)
+        Ok(VisualAttempt { changed, diff })
     }
     /// Native model said "look" (or picked a non-interactive text row): act
     /// directly on a grid-annotated screenshot with the person's own words
@@ -3147,10 +3202,142 @@ pub fn in_words(a: &Act) -> String {
     }
 }
 
+/// Aspect-matched low-resolution size for before/after visual diff captures,
+/// so hosts that stretch or aspect-fit produce an undistorted frame.
+fn visual_diff_shot_size(screen_w: f64, screen_h: f64) -> (u32, u32) {
+    let w = screen_w.max(1.0);
+    let h = screen_h.max(1.0);
+    let scale = 320.0 / w.max(h);
+    let sw = (w * scale).round().clamp(16.0, 640.0) as u32;
+    let sh = (h * scale).round().clamp(16.0, 640.0) as u32;
+    (sw.max(1), sh.max(1))
+}
+
+/// A crop of the display in points (top-left origin), used for an adaptive
+/// zoomed gridded screenshot on a visual retry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisualCrop {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl VisualCrop {
+    pub fn full(width: f64, height: f64) -> Self {
+        Self { x: 0.0, y: 0.0, w: width.max(0.0), h: height.max(0.0) }
+    }
+
+    /// Clip to the display rectangle; `None` when nothing is left.
+    pub fn clamped(self, screen_w: f64, screen_h: f64) -> Option<Self> {
+        if !self.x.is_finite() || !self.y.is_finite() || !self.w.is_finite() || !self.h.is_finite() {
+            return None;
+        }
+        if screen_w <= 0.0 || screen_h <= 0.0 || self.w <= 0.0 || self.h <= 0.0 {
+            return None;
+        }
+        let x0 = self.x.max(0.0).min(screen_w);
+        let y0 = self.y.max(0.0).min(screen_h);
+        let x1 = (self.x + self.w).max(0.0).min(screen_w);
+        let y1 = (self.y + self.h).max(0.0).min(screen_h);
+        let (w, h) = (x1 - x0, y1 - y0);
+        (w > 0.0 && h > 0.0).then_some(Self { x: x0, y: y0, w, h })
+    }
+
+    /// The `[x, y, width, height]` part passed to `Host::shot_grid`.
+    pub fn part(self) -> [f64; 4] {
+        [self.x, self.y, self.w, self.h]
+    }
+
+    /// Map a normalized (0..=1) point in a screenshot of this crop back to
+    /// full-display points. The host scales the cropped region to the
+    /// requested image size, so coordinates are relative to the crop itself
+    /// regardless of the image/crop aspect ratio.
+    pub fn to_display(self, u: f64, v: f64) -> (f64, f64) {
+        let u = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.5 };
+        let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.5 };
+        (self.x + u * self.w, self.y + v * self.h)
+    }
+
+    /// Map a rectangle in pixels of a decoded frame `(image_w, image_h)` to
+    /// display points. Captures are resized across the requested output
+    /// dimensions, so each axis scales independently to the display points.
+    pub fn from_frame_bounds(region: Bounds, image_w: u32, image_h: u32, screen_w: f64, screen_h: f64) -> Option<Self> {
+        if image_w == 0 || image_h == 0 || screen_w <= 0.0 || screen_h <= 0.0 {
+            return None;
+        }
+        let sx = screen_w / image_w as f64;
+        let sy = screen_h / image_h as f64;
+        Self { x: region.x as f64 * sx, y: region.y as f64 * sy, w: region.width as f64 * sx, h: region.height as f64 * sy }
+            .clamped(screen_w, screen_h)
+    }
+}
+
+/// Size of the gridded screenshot for `crop`, using the same `fit` block
+/// sizing as full-screen shots so the crop keeps its own aspect ratio.
+fn visual_shot_size(crop: VisualCrop, scale: f64, most: u32) -> (u32, u32) {
+    let k = scale.max(1.0);
+    fit(crop.w * k, crop.h * k, most, 1.0)
+}
+
+/// Select the crop for the alternate visual retry. Explicit policy bounds win;
+/// otherwise a diff-based changed region (or a perception center fallback when
+/// unchanged/unavailable) is mapped from frame pixels to display points.
+/// `None` means keep the full-screen shot (no zoom benefit or policy disabled).
+fn select_retry_crop(screen_w: f64, screen_h: f64, policy: Option<RetryPolicy>, diff: Option<&FrameDiff>) -> Option<VisualCrop> {
+    if screen_w <= 0.0 || screen_h <= 0.0 {
+        return None;
+    }
+    let policy = policy?;
+    if let Some([x, y, w, h]) = policy.crop_bounds {
+        return VisualCrop { x, y, w, h }.clamped(screen_w, screen_h);
+    }
+    if !policy.adaptive_crop {
+        return None;
+    }
+    let crop = match diff {
+        Some(d) if d.width > 0 && d.height > 0 => {
+            let suggestion = crate::perception::suggest_crop_with(d.width, d.height, d, policy.crop);
+            VisualCrop::from_frame_bounds(suggestion.region, d.width, d.height, screen_w, screen_h)?
+        }
+        _ => {
+            // No decoded diff: ask perception for a centered fallback crop on
+            // a basis matching the display's point dimensions so the center
+            // stays exact even when the diff shot is unavailable.
+            let basis_w = screen_w.round().max(1.0) as u32;
+            let basis_h = screen_h.round().max(1.0) as u32;
+            let region = crate::perception::center_crop(basis_w, basis_h, policy.crop.center_fraction);
+            VisualCrop::from_frame_bounds(region, basis_w, basis_h, screen_w, screen_h)?
+        }
+    };
+    let full = crop.w >= screen_w * 0.999 && crop.h >= screen_h * 0.999;
+    (!full).then_some(crop)
+}
+
+struct VisualAttempt {
+    changed: bool,
+    diff: Option<FrameDiff>,
+}
+
+fn crop_json(crop: VisualCrop) -> Value {
+    json!({"x": crop.x, "y": crop.y, "w": crop.w, "h": crop.h})
+}
+
+fn diff_trace_fields(diff: Option<&FrameDiff>) -> (Option<f64>, Option<Value>) {
+    match diff {
+        Some(d) => {
+            let region = d.changed_region.map(|r| json!({"x": r.x, "y": r.y, "w": r.width, "h": r.height}));
+            (Some(d.changed_fraction), region)
+        }
+        None => (None, None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::net::tests::pretend;
+    use crate::perception::Frame;
     use std::cell::RefCell;
     use std::time::{Duration, Instant};
 
@@ -3161,6 +3348,11 @@ mod tests {
         did: RefCell<Vec<Act>>,
         marks: RefCell<Vec<Mark>>,
         shots: RefCell<Vec<Option<[f64; 4]>>>,
+        /// Parts requested through `Host::shot_grid` (None = full display).
+        grid_parts: RefCell<Vec<Option<[f64; 4]>>>,
+        /// Optional before/after images returned by `shot` depending on whether
+        /// an action has incremented the mock frame counter.
+        changing_shots: Option<(String, String)>,
         yes: bool,
         /// scope returned for scoped risk approvals; None means Once
         scope: Option<ApprovalScope>,
@@ -3181,6 +3373,34 @@ mod tests {
     }
     fn item(id: u64, role: &'static str, name: &str) -> Item {
         Item { id, role, name: name.into(), value: String::new() }
+    }
+    fn frame_png(width: u32, height: u32, changed: Option<(u32, u32, u32, u32)>) -> String {
+        use image::{DynamicImage, Rgb, RgbImage};
+        let mut img = RgbImage::new(width, height);
+        for y in 0..height {
+            for x in 0..width {
+                let color = match changed {
+                    Some((x0, y0, x1, y1)) if (x0..x1).contains(&x) && (y0..y1).contains(&y) => [240, 240, 240],
+                    _ => [10, 10, 10],
+                };
+                img.put_pixel(x, y, Rgb(color));
+            }
+        }
+        let mut out = Vec::new();
+        DynamicImage::ImageRgb8(img).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+        crate::ears::base64(&out)
+    }
+    fn solid_frame(width: u32, height: u32, rect: Option<(u32, u32, u32, u32)>) -> Frame {
+        let mut rgb = vec![0u8; width as usize * height as usize * 3];
+        for y in 0..height {
+            for x in 0..width {
+                if rect.is_some_and(|(x0, y0, x1, y1)| (x0..x1).contains(&x) && (y0..y1).contains(&y)) {
+                    let i = (y as usize * width as usize + x as usize) * 3;
+                    rgb[i..i + 3].copy_from_slice(&[240, 240, 240]);
+                }
+            }
+        }
+        Frame::from_rgb(width, height, rgb).unwrap()
     }
     impl Host for std::rc::Rc<Pretend> {
         fn platform(&self) -> Platform { Platform::Mac }
@@ -3213,7 +3433,15 @@ mod tests {
         }
         fn shot(&self, part: Option<[f64; 4]>, _: u32, _: u32) -> Result<String, String> {
             self.shots.borrow_mut().push(part);
+            if let Some((before, after)) = &self.changing_shots {
+                return Ok(if self.frame.get() == 0 { before.clone() } else { after.clone() });
+            }
             Ok("cGlj".into())
+        }
+        fn shot_grid(&self, part: Option<[f64; 4]>, w: u32, h: u32) -> Result<String, String> {
+            self.grid_parts.borrow_mut().push(part);
+            let raw = self.shot(part, w, h)?;
+            Ok(crate::grid::with_grid(&raw).unwrap_or(raw))
         }
         fn act(&self, a: &Act) -> Result<(), String> {
             self.did.borrow_mut().push(a.clone());
@@ -4176,6 +4404,155 @@ mod tests {
         assert!(!b2.permissions.allows(&PermissionKey::new("App", "Other", "click", "button go"), now));
         assert_eq!(b2.permissions.session(), b2.context.session());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn visual_crop_maps_full_region_corners_offsets_and_aspect() {
+        let full = VisualCrop::full(1000.0, 800.0);
+        assert_eq!(full.part(), [0.0, 0.0, 1000.0, 800.0]);
+        assert_eq!(full.to_display(0.0, 0.0), (0.0, 0.0));
+        assert_eq!(full.to_display(0.5, 0.5), (500.0, 400.0));
+        assert_eq!(full.to_display(1.0, 1.0), (1000.0, 800.0));
+        assert_eq!(full.to_display(-1.0, 2.0), (0.0, 800.0));
+        assert_eq!(full.to_display(f64::NAN, f64::NAN), (500.0, 400.0));
+
+        let corner = VisualCrop { x: 100.0, y: 200.0, w: 300.0, h: 150.0 };
+        assert_eq!(corner.clamped(1000.0, 800.0), Some(corner));
+        assert_eq!(corner.to_display(0.0, 0.0), (100.0, 200.0));
+        assert_eq!(corner.to_display(0.25, 0.5), (175.0, 275.0));
+        assert_eq!(corner.to_display(1.0, 1.0), (400.0, 350.0));
+        assert_eq!(VisualCrop { x: 900.0, y: 700.0, w: 300.0, h: 200.0 }.clamped(1000.0, 800.0), Some(VisualCrop { x: 900.0, y: 700.0, w: 100.0, h: 100.0 }));
+        assert_eq!(VisualCrop { x: 1200.0, y: 0.0, w: 10.0, h: 10.0 }.clamped(1000.0, 800.0), None);
+
+        // Crops with a different aspect ratio than the display keep their own
+        // aspect when fit to the model screenshot block sizes.
+        let screen = (1000.0, 800.0);
+        let square = VisualCrop { x: 200.0, y: 100.0, w: 400.0, h: 400.0 };
+        let (cw, ch) = visual_shot_size(square, 2.0, LOOK);
+        let (fw, fh) = visual_shot_size(VisualCrop::full(screen.0, screen.1), 2.0, LOOK);
+        assert!((cw as f64 / ch as f64 - 1.0).abs() < 0.05, "{cw}x{ch}");
+        assert!((fw as f64 / fh as f64 - 1.25).abs() < 0.05, "{fw}x{fh}");
+        assert_eq!(visual_diff_shot_size(1000.0, 800.0), (320, 256));
+        assert_eq!(visual_diff_shot_size(1920.0, 1080.0), (320, 180));
+
+        // Decoded diff frames are resized to the requested output size, so
+        // each axis maps linearly back to display points (even when the image
+        // and display aspect ratios differ).
+        let bounds = Bounds::new(100, 60, 40, 30);
+        let mapped = VisualCrop::from_frame_bounds(bounds, 160, 120, screen.0, screen.1).unwrap();
+        assert!((mapped.x - 625.0).abs() < 1e-9);
+        assert!((mapped.y - 400.0).abs() < 1e-9);
+        assert!((mapped.w - 250.0).abs() < 1e-9);
+        assert!((mapped.h - 200.0).abs() < 1e-9);
+        let centered = VisualCrop::from_frame_bounds(Bounds::new(75, 52, 10, 16), 160, 120, 1000.0, 800.0).unwrap();
+        assert!(((centered.x + centered.w / 2.0) - 500.0).abs() < 1e-9);
+        assert!(((centered.y + centered.h / 2.0) - 400.0).abs() < 1e-9);
+        assert!(VisualCrop::from_frame_bounds(bounds, 0, 120, 1000.0, 800.0).is_none());
+    }
+    #[test]
+    fn retry_crop_selection_prefers_changed_region_then_center_fallback() {
+        let before = solid_frame(160, 120, None);
+        let after = solid_frame(160, 120, Some((100, 60, 140, 90)));
+        let diff = crate::perception::diff_frames(&before, &after, DiffOptions::default());
+        let policy = Some(RetryPolicy::default());
+        let crop = select_retry_crop(1000.0, 800.0, policy, Some(&diff)).expect("diff crop");
+        // Changed pixels map to display (625..875, 400..600); the crop covers
+        // them with padding and zooms in.
+        assert!(crop.x <= 625.0 && crop.y <= 400.0, "{crop:?}");
+        assert!(crop.x + crop.w >= 875.0 && crop.y + crop.h >= 600.0, "{crop:?}");
+        assert!(crop.w < 1000.0 && crop.h < 800.0, "{crop:?}");
+
+        // Unchanged diff and no diff both fall back to a centered 50% crop.
+        let same = crate::perception::diff_frames(&before, &before, DiffOptions::default());
+        let center = select_retry_crop(1000.0, 800.0, policy, Some(&same)).unwrap();
+        assert_eq!(center, VisualCrop { x: 250.0, y: 200.0, w: 500.0, h: 400.0 });
+        assert_eq!(select_retry_crop(1000.0, 800.0, policy, None), Some(center));
+
+        // Explicit crop bounds override the diff suggestion; disabling or
+        // omitting the policy keeps the full screen.
+        let explicit = RetryPolicy { crop_bounds: Some([100.0, 50.0, 300.0, 200.0]), ..RetryPolicy::default() };
+        assert_eq!(select_retry_crop(1000.0, 800.0, Some(explicit), Some(&diff)), Some(VisualCrop { x: 100.0, y: 50.0, w: 300.0, h: 200.0 }));
+        let off = RetryPolicy { adaptive_crop: false, ..RetryPolicy::default() };
+        assert_eq!(select_retry_crop(1000.0, 800.0, Some(off), Some(&diff)), None);
+        assert_eq!(select_retry_crop(1000.0, 800.0, None, Some(&diff)), None);
+
+        // A whole-screen change has no ROI to zoom into.
+        let all = solid_frame(160, 120, Some((0, 0, 160, 120)));
+        let all_diff = crate::perception::diff_frames(&before, &all, DiffOptions::default());
+        assert_eq!(select_retry_crop(1000.0, 800.0, policy, Some(&all_diff)), None);
+    }
+    #[test]
+    fn visual_retry_uses_perceived_changed_region_crop_and_maps_click_back() {
+        let before = frame_png(160, 120, None);
+        let after = frame_png(160, 120, Some((100, 60, 140, 90)));
+        let p = std::rc::Rc::new(Pretend {
+            yes: true,
+            changing_shots: Some((before, after)),
+            ..Default::default()
+        });
+        let answers = script(
+            &[SEEN, "look", "click 250 500", "click 250 500"],
+            &[NOT_BLOCKED],
+        );
+        let (m, _) = pretend(answers);
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        let o = b.run(&Said::Text("click the blue bird".into()));
+        assert_eq!(o, Outcome::Failed, "screen identity did not change, so frame ticks must not fake success");
+
+        let parts = p.grid_parts.borrow().clone();
+        assert_eq!(parts.first().copied().flatten(), None, "primary attempt stays full-screen: {parts:?}");
+        let crop = parts.get(1).copied().flatten().expect("retry uses a cropped gridded shot");
+        assert_eq!(crop, [412.5, 360.0, 587.5, 280.0], "retry crop comes from the perceived diff region");
+
+        let did = p.did.borrow().clone();
+        assert_eq!(did.len(), 2, "{did:?}");
+        let point = |act: &Act| match act {
+            Act::Click(_, Spot::At(x, y)) => (*x, *y),
+            other => panic!("expected point click, got {other:?}"),
+        };
+        let (first_x, first_y) = point(&did[0]);
+        assert!((first_x - 250.5).abs() < 0.01 && (first_y - 400.4).abs() < 0.01, "{did:?}");
+        let (retry_x, retry_y) = point(&did[1]);
+        let (want_x, want_y) = VisualCrop { x: 412.5, y: 360.0, w: 587.5, h: 280.0 }.to_display(0.2505, 0.5005);
+        assert!((retry_x - want_x).abs() < 0.01 && (retry_y - want_y).abs() < 0.01, "{retry_x},{retry_y} vs {want_x},{want_y}");
+
+        let events = p.events.borrow();
+        let done: Vec<_> = events.iter().filter(|(e, _)| e == "visual_action_done").map(|(_, d)| d.clone()).collect();
+        assert_eq!(done.len(), 2, "{done:?}");
+        assert_eq!(done[0]["screen_changed"], false);
+        assert_eq!(done[0]["changed"], false);
+        assert_eq!(done[0]["frame_changed"], true, "frame counter alone must not count as success");
+        assert!((done[0]["fraction"].as_f64().unwrap() - 0.0625).abs() < 1e-9, "{:?}", done[0]);
+        assert_eq!(done[0]["region"], json!({"x": 100, "y": 60, "w": 40, "h": 30}));
+        assert_eq!(done[1]["crop"], json!({"x": 412.5, "y": 360.0, "w": 587.5, "h": 280.0}));
+        assert!(
+            events.iter().any(|(e, d)| e == "evidence"
+                && d["visual"] == true
+                && d["changed"] == false
+                && d["fraction"].as_f64().is_some()
+                && d["region"].is_object()),
+            "{:?}",
+            *events
+        );
+    }
+    #[test]
+    fn visual_retry_uses_center_fallback_crop_when_diff_is_unavailable() {
+        let p = std::rc::Rc::new(Pretend { yes: true, frozen: true, ..Default::default() });
+        let answers = script(&[SEEN, "look", "click 500 500", "click 500 500"], &[NOT_BLOCKED]);
+        let (m, _) = pretend(answers);
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        assert_eq!(b.run(&Said::Text("click the blue bird".into())), Outcome::Failed);
+        let parts = p.grid_parts.borrow().clone();
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[0], None);
+        assert_eq!(parts[1], Some([250.0, 200.0, 500.0, 400.0]));
+
+        // Explicit policy bounds replace the perception fallback cleanly.
+        let p2 = std::rc::Rc::new(Pretend { yes: true, frozen: true, ..Default::default() });
+        let (m, _) = pretend(script(&[SEEN, "look", "click 500 500", "click 500 500"], &[NOT_BLOCKED]));
+        let mut b2 = Brain::new(p2.clone(), p2.clone(), Some(Mind::Local(m)));
+        b2.retry_policy = Some(RetryPolicy { crop_bounds: Some([100.0, 120.0, 300.0, 240.0]), ..RetryPolicy::default() });
+        assert_eq!(b2.run(&Said::Text("click the blue bird".into())), Outcome::Failed);
+        assert_eq!(p2.grid_parts.borrow().get(1).copied().flatten(), Some([100.0, 120.0, 300.0, 240.0]));
     }
     #[test]
     fn blocker_resume_preserves_ledger_history_and_checkpoint() {

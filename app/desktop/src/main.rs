@@ -29,6 +29,7 @@ use swooplet_brain::ears::{Heard, Speech, base64, wav};
 use swooplet_brain::flow::{Do, Line, Talk};
 use swooplet_brain::mind::{Ask, Mind, VENDORS};
 use swooplet_brain::net::Stopper;
+use swooplet_brain::policy::ApprovalScope;
 use swooplet_brain::web::{Page, Web};
 use swooplet_brain::run::{Act, Brain, Host, Kind, Options, Outcome, Progress, Rect, Said, Spot, Tell};
 use swooplet_brain::update;
@@ -158,8 +159,10 @@ struct App {
     mic: Sender<mic::Order>,
     engine: Sender<()>,
     stopper: Stopper,
-    /// waits for a yes or no
-    asked: Mutex<Option<Sender<bool>>>,
+    /// waits for a yes or no, with an approval scope for safety confirmations
+    asked: Mutex<Option<Sender<(bool, ApprovalScope)>>>,
+    /// a scoped risk approval selector is waiting on the card
+    approval_waiting: AtomicBool,
     talking: AtomicBool,
     /// somebody is in the middle of a sentence
     speaking: AtomicBool,
@@ -197,7 +200,10 @@ impl App {
         self.settings.lock().unwrap().clone()
     }
     fn answer(&self, yes: bool) -> bool {
-        self.asked.lock().unwrap().take().is_some_and(|a| a.send(yes).is_ok())
+        self.approve(yes, ApprovalScope::Once)
+    }
+    fn approve(&self, yes: bool, scope: ApprovalScope) -> bool {
+        self.asked.lock().unwrap().take().is_some_and(|a| a.send((yes, scope)).is_ok())
     }
     /// Stops what is being done and what is waiting.
     fn stop_all(&self) {
@@ -643,6 +649,15 @@ fn halt(app: &AppHandle) {
 fn reply(s: State<App>, yes: bool) {
     s.answer(yes);
 }
+/// A scoped safety approval choice from the card (or its keyboard default).
+/// Unknown or missing scopes fall back to Once, never to a reusable grant.
+#[tauri::command]
+fn approve(s: State<App>, yes: bool, scope: String) {
+    s.approve(yes, parse_scope(&scope));
+}
+fn parse_scope(raw: &str) -> ApprovalScope {
+    ApprovalScope::parse(raw).unwrap_or(ApprovalScope::Once)
+}
 #[tauri::command]
 fn hide(app: AppHandle) {
     // Explicit hide: pill and card both go.
@@ -753,7 +768,7 @@ fn place_card_sized(app: &AppHandle, height: f64, resize: bool) {
 fn card_size(app: AppHandle, height: f64) {
     let Some(c) = window(&app, "card") else { return };
     let s = app.state::<App>();
-    let waiting = s.blocker.active();
+    let waiting = s.blocker.active() || s.approval_waiting.load(SeqCst);
     // No content, no card: an empty glass rectangle must never float
     // above the pill. The pill itself stays. While a blocker is waiting,
     // never let a stray empty measurement hide its question.
@@ -1488,6 +1503,27 @@ fn rollback_app(app: &AppHandle, backup: &update::Backup) -> Result<(), String> 
 
 // ---------- what the brain tells ----------
 
+/// Scope choices shown on the card for a safety approval. Values are the
+/// protocol names understood by `swooplet_brain::policy::ApprovalScope`.
+fn approval_scopes() -> Value {
+    json!([
+        {"value": "once", "label": "Once", "hint": "Just this action"},
+        {"value": "session", "label": "This session", "hint": "Until Swooplet restarts"},
+        {"value": "surface", "label": "This site/page", "hint": "Only this exact window or page"},
+        {"value": "always", "label": "Always", "hint": "Keep on this exact window or page"},
+    ])
+}
+fn approval_payload(verdict: &swooplet_brain::guard::Verdict) -> Value {
+    json!({
+        "text": verdict.text,
+        "risk": verdict.intent.risk.name(),
+        "target": verdict.intent.target,
+        "to": verdict.intent.to,
+        "amount": verdict.intent.amount,
+        "scopes": approval_scopes(),
+    })
+}
+
 struct Popup(AppHandle);
 impl Popup {
     /// The panel stays for questions and long tasks; after anything else the old one goes away.
@@ -1539,14 +1575,19 @@ impl Tell for Popup {
     }
     /// The answer comes from the buttons, the keyboard or the voice. No answer means no.
     fn confirm(&self, what: &str) -> bool {
-        self.confirm_inner(what, None)
+        self.confirm_inner(what, None).0
     }
     /// The safety gate: same question, plus the typed risk and the live
     /// target/recipient/amount, so the pill and the phone can render the
     /// confirmation in the person's language. Extra fields are ignored by
     /// older UIs, which still show `text`.
     fn confirm_risk(&self, verdict: &swooplet_brain::guard::Verdict) -> bool {
-        self.confirm_inner(&verdict.text, Some(verdict))
+        self.confirm_inner(&verdict.text, Some(verdict)).0
+    }
+    /// Scoped safety approval: the card offers Once, This session,
+    /// This site/page and Always; the chosen lifetime travels back to Brain.
+    fn approve_risk(&self, verdict: &swooplet_brain::guard::Verdict) -> Option<(bool, ApprovalScope)> {
+        Some(self.confirm_inner(&verdict.text, Some(verdict)))
     }
     fn answer(&self, text: &str, finished: bool) {
         self.0.state::<App>().blocker.clear();
@@ -1649,7 +1690,7 @@ impl Popup {
         self.panel_ends();
         chime(&self.0, Cue::Sorry);
     }
-    fn confirm_inner(&self, what: &str, verdict: Option<&swooplet_brain::guard::Verdict>) -> bool {
+    fn confirm_inner(&self, what: &str, verdict: Option<&swooplet_brain::guard::Verdict>) -> (bool, ApprovalScope) {
         let s = self.0.state::<App>();
         let (tx, rx) = channel();
         *s.asked.lock().unwrap() = Some(tx);
@@ -1665,15 +1706,23 @@ impl Popup {
         s.cue(Cue::Ask);
         log(format_args!("ask: {what}"));
         match verdict {
-            Some(v) => show_all(&self.0, "pill", "pill", json!({"state": "ask", "text": what, "risk": v.intent.risk.name(), "target": v.intent.target, "to": v.intent.to, "amount": v.intent.amount})),
+            Some(v) => {
+                s.approval_waiting.store(true, SeqCst);
+                show_all(&self.0, "pill", "pill", json!({"state": "ask", "text": what, "risk": v.intent.risk.name(), "target": v.intent.target, "to": v.intent.to, "amount": v.intent.amount}));
+                let _ = self.0.emit_to("card", "approval", approval_payload(v));
+            }
             None => say(&self.0, "ask", what),
         }
-        let yes = rx.recv_timeout(Duration::from_secs(30)).unwrap_or(false);
+        let (yes, scope) = rx.recv_timeout(Duration::from_secs(30)).unwrap_or((false, ApprovalScope::Once));
         s.asked.lock().unwrap().take();
+        if verdict.is_some() {
+            s.approval_waiting.store(false, SeqCst);
+            let _ = self.0.emit_to("card", "approval_clear", json!(null));
+        }
         let full_duplex = !s.phones.far.load(SeqCst) && is_open(&self.0) && (s.set().speak || s.set().listen);
         let _ = s.mic.send(if full_duplex || s.talking.load(SeqCst) || s.phones.talking.load(SeqCst) != 0 { mic::Order::Forget } else { mic::Order::Off });
         s.cue(if yes { Cue::Yes } else { Cue::No });
-        yes
+        (yes, scope)
     }
 }
 
@@ -2600,7 +2649,7 @@ fn main() {
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _, e| key(app, e.state == ShortcutState::Pressed)).build())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![ready, paste_image, paste_clipboard, submit, talk, stop, reply, hide, rest, card_size, pen_done, drawn, settings_window, settings_hide, settings, set_settings, save_key, pick, permission, test, open_page, phone_code, local_model_download, local_model_status, local_model_use, download_model, speak_test, memory_list, memory_add, memory_edit, memory_forget, memory_clear, memory_pause, memory_export, update_check, update_act, update_rollback])
+        .invoke_handler(tauri::generate_handler![ready, paste_image, paste_clipboard, submit, talk, stop, reply, approve, hide, rest, card_size, pen_done, drawn, settings_window, settings_hide, settings, set_settings, save_key, pick, permission, test, open_page, phone_code, local_model_download, local_model_status, local_model_use, download_model, speak_test, memory_list, memory_add, memory_edit, memory_forget, memory_clear, memory_pause, memory_export, update_check, update_act, update_rollback])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -2654,7 +2703,7 @@ fn main() {
                     show_all(&pill, "pill", "pill", json!({"state": "hear", "text": w.text, "guess": w.guess}));
                 }
             });
-            app.manage(App { live, talk, round: AtomicU64::new(0), halted: Mutex::default(), speech_at: Mutex::default(), speech_ends: Mutex::default(), spoken: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), memory, panel: AtomicBool::new(false), blocker: Blocker::default(), card_height: Mutex::new(120.0), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, pasted: Mutex::default(), updates: Mutex::new(updates), update_file, updating: AtomicBool::new(false), mind: Mutex::new(Err("The model is starting".into())) });
+            app.manage(App { live, talk, round: AtomicU64::new(0), halted: Mutex::default(), speech_at: Mutex::default(), speech_ends: Mutex::default(), spoken: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), memory, panel: AtomicBool::new(false), blocker: Blocker::default(), card_height: Mutex::new(120.0), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), approval_waiting: AtomicBool::new(false), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, pasted: Mutex::default(), updates: Mutex::new(updates), update_file, updating: AtomicBool::new(false), mind: Mutex::new(Err("The model is starting".into())) });
             let h = app.handle().clone();
             // Default display is the MAIN one everywhere (agent vision,
             // phone stream, Settings, iOS). One-time migration: an old
@@ -2907,5 +2956,58 @@ mod tests {
         }
         // The same words from another answer are not mistaken for our voice.
         assert!(!looks_like_own_voice("toplantınız saat üçte başlıyor", "the weather is nice today"));
+    }
+    #[test]
+    fn approval_scopes_offer_all_lifetimes_in_safe_order() {
+        let scopes = approval_scopes();
+        let pairs: Vec<(&str, &str)> = scopes
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (s["value"].as_str().unwrap(), s["label"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("once", "Once"),
+                ("session", "This session"),
+                ("surface", "This site/page"),
+                ("always", "Always"),
+            ]
+        );
+        for item in scopes.as_array().unwrap() {
+            assert!(swooplet_brain::policy::ApprovalScope::parse(item["value"].as_str().unwrap()).is_some());
+        }
+    }
+    #[test]
+    fn approval_scope_parse_defaults_to_once() {
+        assert_eq!(parse_scope("once"), ApprovalScope::Once);
+        assert_eq!(parse_scope("session"), ApprovalScope::Session);
+        assert_eq!(parse_scope("surface"), ApprovalScope::Surface);
+        assert_eq!(parse_scope("always"), ApprovalScope::Always);
+        assert_eq!(parse_scope(""), ApprovalScope::Once);
+        assert_eq!(parse_scope("bogus"), ApprovalScope::Once);
+    }
+    #[test]
+    fn approval_payload_carries_risk_readback_and_scope_choices() {
+        use swooplet_brain::guard::{Intent, Risk, Source, Verdict};
+        let verdict = Verdict {
+            intent: Intent {
+                risk: Risk::Pay,
+                target: Some("Cart".into()),
+                to: Some("Bob".into()),
+                amount: Some("49,99".into()),
+                source: Source::Executor,
+            },
+            evidence: vec!["executor:enter-in-payment-form"],
+            text: "pay 49,99 — Cart → Bob".into(),
+        };
+        let payload = approval_payload(&verdict);
+        assert_eq!(payload["text"], "pay 49,99 — Cart → Bob");
+        assert_eq!(payload["risk"], "pay");
+        assert_eq!(payload["target"], "Cart");
+        assert_eq!(payload["to"], "Bob");
+        assert_eq!(payload["amount"], "49,99");
+        assert_eq!(payload["scopes"], approval_scopes());
     }
 }

@@ -429,6 +429,24 @@ impl PermissionStore {
         serde_json::to_string(&self.to_json()).unwrap_or_else(|_| "{}".to_string())
     }
 
+    /// JSON snapshot with only the grants that may survive a restart:
+    /// `Surface` and `Always`. `Session` and `Once` are never persisted.
+    pub fn to_persistent_json(&self) -> Value {
+        let mut value = self.to_json();
+        if let Some(grants) = value["grants"].as_array_mut() {
+            grants.retain(|g| matches!(g["scope"].as_str(), Some("surface" | "always")));
+        }
+        value
+    }
+
+    /// Drop grants that cannot outlive the current session (`Session` and
+    /// any non-reusable entries). Returns how many were removed.
+    pub fn retain_persistent(&mut self) -> usize {
+        let before = self.grants.len();
+        self.grants.retain(|g| matches!(g.scope, ApprovalScope::Surface | ApprovalScope::Always));
+        before - self.grants.len()
+    }
+
     /// Parse a snapshot tolerantly: malformed entries are skipped, `Once`
     /// entries are never loaded as reusable, and capacity is bounded.
     pub fn from_json(value: &Value) -> Self {

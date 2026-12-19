@@ -14,6 +14,7 @@ use crate::memory::{BoundaryDecision, Kind as MemoryKind, Memory, DEFAULT_BOUNDA
 use crate::mind::{clean_model_text, looks_like_action_text, Ask, Mind};
 use crate::flow::{Line, Next};
 use crate::planner::{Planner, Request as PlannerRequest};
+use crate::policy::{ApprovalScope, PermissionKey, PermissionStore};
 use crate::progress::ProgressLedger;
 use crate::net::{Hint, Stopper};
 use crate::web::{Page, Web};
@@ -137,6 +138,13 @@ pub trait Tell {
     /// person's language (Options::language) instead of the plain text.
     fn confirm_risk(&self, verdict: &Verdict) -> bool {
         self.confirm(&verdict.text)
+    }
+    /// Scoped safety approval: the UI may return both the decision and the
+    /// lifetime the person chose (once, session, surface, always). The
+    /// default keeps older Tell implementations unchanged: ask through
+    /// `confirm_risk` (which defaults to `confirm`) and approve only once.
+    fn approve_risk(&self, verdict: &Verdict) -> Option<(bool, ApprovalScope)> {
+        Some((self.confirm_risk(verdict), ApprovalScope::Once))
     }
     /// Asks with tappable options (pill / iOS glass) and waits; the index
     /// chosen, or None for no answer. Default: no native options UI, the
@@ -288,6 +296,8 @@ pub struct Brain<H: Host, T: Tell> {
     goal: String,
     /// bounded evidence-based progress ledger for the current task
     pub ledger: ProgressLedger,
+    /// reusable structural approval grants (once/session/surface/always)
+    pub permissions: PermissionStore,
     /// normalized task fragments already begun in this run (loop guard)
     seen_tasks: Vec<String>,
     /// automatic continuation turns used in this run (bounded)
@@ -344,7 +354,18 @@ const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl<H: Host, T: Tell> Brain<H, T> {
     pub fn new(host: H, tell: T, mind: Option<Mind>) -> Self {
-        Brain { host, tell, mind, coordinator: Coordinator::new(""), planner: None, planner_job: None, planner_hint: None, options: Options::default(), classifier: None, web: None, memory: None, last_failure: String::new(), context: Context::default(), context_tried: false, flushed: 0, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), last_analysis: String::new(), did: vec![], last_did: vec![], learned: None, drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0, pending: None, selected_all: false, blocked: None, goal: String::new(), ledger: ProgressLedger::new(), seen_tasks: Vec::new(), continuations: 0, last_shot: None, pasted: None }
+        Brain { host, tell, mind, coordinator: Coordinator::new(""), planner: None, planner_job: None, planner_hint: None, options: Options::default(), classifier: None, web: None, memory: None, last_failure: String::new(), context: Context::default(), context_tried: false, flushed: 0, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), last_analysis: String::new(), did: vec![], last_did: vec![], learned: None, drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0, pending: None, selected_all: false, blocked: None, goal: String::new(), ledger: ProgressLedger::new(), permissions: PermissionStore::new(), seen_tasks: Vec::new(), continuations: 0, last_shot: None, pasted: None }
+    }
+    /// Start a fresh approval session: Session grants are dropped, while
+    /// Surface/Always grants remain bound to their exact surface keys.
+    pub fn reset_session(&mut self) {
+        self.permissions.reset_session();
+        self.sync_permissions_to_context();
+    }
+    /// Persistable grants (Surface/Always only) mirror into the context
+    /// snapshot so a restart restores them with the exact same surfaces.
+    fn sync_permissions_to_context(&mut self) {
+        self.context.set_permission_snapshot(self.permissions.to_persistent_json());
     }
     /// Current control generation (epoch) of the 3-lane coordinator.
     pub fn generation(&self) -> u64 { self.coordinator.control_gen() }
@@ -534,6 +555,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
         self.attach_context();
         self.tell.trace("barge_in", json!({"said": said, "generation": self.coordinator.control_gen()}));
         self.context.barge_in(said);
+        self.sync_permissions_to_context();
         let _ = self.context.save();
         let _ = self.halt();
     }
@@ -553,9 +575,23 @@ impl<H: Host, T: Tell> Brain<H, T> {
         };
         self.context_tried = true;
         if let Ok(mut restored) = Context::open(&dir) {
+            let snapshot = restored.permission_snapshot();
             let recorded = std::mem::take(&mut self.context);
             restored.absorb(recorded);
             self.context = restored;
+            if !snapshot.is_null() {
+                let mut loaded = PermissionStore::from_json(&snapshot);
+                loaded.retain_persistent();
+                loaded.set_session(self.context.session());
+                self.permissions = loaded;
+                self.sync_permissions_to_context();
+            }
+        }
+        // A new context session starts with no Session grants; Surface and
+        // Always grants stay for their matching surfaces only.
+        if self.permissions.session() != self.context.session() {
+            self.permissions.set_session(self.context.session());
+            self.sync_permissions_to_context();
         }
     }
     fn observe_screen(&mut self, thumb: Option<Thumb>) {
@@ -703,6 +739,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
         };
         self.tell.trace("goal_end", json!({"outcome": outcome, "generation": self.coordinator.control_gen(), "mode": self.coordinator.mode().as_str(), "seconds": t.elapsed().as_secs_f64(), "did": self.did}));
         self.trace_progress("goal_end");
+        self.sync_permissions_to_context();
         let _ = self.context.save();
         let episodes = self.context.take_new_episodes();
         if self.learned.is_none() {
@@ -2059,15 +2096,34 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         self.stopper.alive(self.now) && self.tell.confirm(what)
     }
-    fn ask_risk(&self, verdict: &Verdict) -> bool {
+    fn ask_risk(&self, verdict: &Verdict) -> (bool, ApprovalScope) {
         if let Some(l) = &self.line {
             l.until_over(|| self.stopper.job() == self.now);
         }
-        self.stopper.alive(self.now) && self.tell.confirm_risk(verdict)
+        if !self.stopper.alive(self.now) {
+            return (false, ApprovalScope::Once);
+        }
+        match self.tell.approve_risk(verdict) {
+            Some(answer) => answer,
+            None => (self.tell.confirm_risk(verdict), ApprovalScope::Once),
+        }
+    }
+    /// Structural key for a gate verdict: planner/router declared intents use
+    /// the normalized intent shape, executor evidence uses the action shape.
+    fn risk_permission_key(app: &str, title: &str, action: GateAction, verdict: &Verdict) -> PermissionKey {
+        let planner_declared = verdict
+            .evidence
+            .iter()
+            .any(|why| why.starts_with("planner:") || why.starts_with("router:"));
+        if planner_declared {
+            PermissionKey::from_intent(app, title, &verdict.intent)
+        } else {
+            PermissionKey::from_action(app, title, &action)
+        }
     }
     /// The universal gate (guard.rs): structural executor semantics + live UI
     /// target/read-back + the model's declared typed intent. No keyword word
-    /// lists decide anything here; the gate asks through `confirm_risk`.
+    /// lists decide anything here; the gate asks through scoped approval.
     fn gate(&mut self, action: GateAction, said: &Said) -> Option<Option<Risk>> {
         // Read the live UI again before a committing key/window/point click,
         // so the read-back is the recipient/amount as they are now.
@@ -2091,8 +2147,18 @@ impl<H: Host, T: Tell> Brain<H, T> {
             if !self.options.careful || self.options.practice {
                 return Some(Some(v.intent.risk));
             }
+            let key = Self::risk_permission_key(&app, &title, action, &v);
+            let now = crate::context::now_secs();
+            if self.permissions.check(&key, now) {
+                self.tell.trace("gate_grant", json!({
+                    "ok": true, "app": app, "title": title,
+                    "risk": v.intent.risk.name(), "key": key.id(),
+                }));
+                return Some(Some(v.intent.risk));
+            }
             let shown = (self.screen.app.clone(), self.screen.title.clone());
-            if self.ask_risk(&v) {
+            let (approved, scope) = self.ask_risk(&v);
+            if approved {
                 // After approval the front window/target must still be the one
                 // the person saw in the question.
                 self.see_screen();
@@ -2101,6 +2167,16 @@ impl<H: Host, T: Tell> Brain<H, T> {
                     self.tell.trace("gate_recheck", json!({"ok": false, "reason": "screen_changed", "risk": v.intent.risk.name()}));
                     self.did.push(LEFT.into());
                     return None;
+                }
+                if scope.is_reusable() {
+                    let granted = self.permissions.grant_at(key.clone(), scope, crate::context::now_secs());
+                    if granted {
+                        self.sync_permissions_to_context();
+                    }
+                    self.tell.trace("approval_granted", json!({
+                        "app": app, "title": title, "risk": v.intent.risk.name(),
+                        "scope": scope.as_str(), "key": key.id(), "stored": granted,
+                    }));
                 }
                 self.tell.trace("gate_recheck", json!({"ok": true, "app": self.screen.app, "title": self.screen.title, "risk": v.intent.risk.name()}));
                 return Some(Some(v.intent.risk));
@@ -2690,6 +2766,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
     fn stop_blocked(&mut self, said: &str, goal: &str, why: String, options: Vec<String>, remaining: Option<String>) -> Stop {
         let labels = options.clone();
         let listed = labels.iter().enumerate().map(|(i, l)| format!("{}. {l}", i + 1)).collect::<Vec<_>>().join("  ");
+        self.sync_permissions_to_context();
         let _ = self.context.save();
         let (app, title, surface) = (self.screen.app.clone(), self.screen.title.clone(), surface_key(&self.screen));
         self.ledger.checkpoint_interruption(&why, &labels, remaining.as_deref());
@@ -3085,11 +3162,15 @@ mod tests {
         marks: RefCell<Vec<Mark>>,
         shots: RefCell<Vec<Option<[f64; 4]>>>,
         yes: bool,
+        /// scope returned for scoped risk approvals; None means Once
+        scope: Option<ApprovalScope>,
         asked: RefCell<Vec<String>>,
         told: RefCell<String>,
         extra: RefCell<Vec<Item>>,
         /// whole replacement item list (e.g. a modal or a new page)
         override_items: RefCell<Option<Vec<Item>>>,
+        app: RefCell<String>,
+        title: RefCell<String>,
         /// screen item list to switch to after a particular action
         after_act: RefCell<Vec<(Act, Vec<Item>)>>,
         events: RefCell<Vec<(String, Value)>>,
@@ -3117,8 +3198,10 @@ mod tests {
             };
             let menus = if overridden { vec![] } else { vec!["Format > Bold".into()] };
             let apps = if overridden { vec![] } else { [vec!["Notes".into()], self.more.clone()].concat() };
+            let app = { let a = self.app.borrow().clone(); if a.is_empty() { "Slack".into() } else { a } };
             Some(Screen {
-                app: "Slack".into(),
+                app,
+                title: self.title.borrow().clone(),
                 items,
                 menus,
                 all_apps: vec!["Notes".into(), "Calculator".into()],
@@ -3165,6 +3248,10 @@ mod tests {
         fn confirm(&self, what: &str) -> bool {
             self.asked.borrow_mut().push(what.into());
             self.yes
+        }
+        fn approve_risk(&self, verdict: &Verdict) -> Option<(bool, ApprovalScope)> {
+            self.asked.borrow_mut().push(verdict.text.clone());
+            Some((self.yes, self.scope.unwrap_or(ApprovalScope::Once)))
         }
         fn done(&self, _: &[String], _: f64) {}
         fn remembered(&self, id: u64, text: &str) { self.panel.borrow_mut().push(format!("remembered {id} {text}")); }
@@ -3924,6 +4011,171 @@ mod tests {
         assert_eq!(last.status, crate::progress::AttemptStatus::Attempted);
         assert!(last.action.starts_with("Visual retry"));
         assert!(p.told.borrow().contains("one alternate"), "{:?}", p.told.borrow());
+    }
+    fn gate_fixture<H: Host, T: Tell>(
+        b: &mut Brain<H, T>,
+        host: &std::rc::Rc<Pretend>,
+        app: &str,
+        title: &str,
+        items: Vec<Item>,
+    ) {
+        *host.app.borrow_mut() = app.into();
+        *host.title.borrow_mut() = title.into();
+        *host.override_items.borrow_mut() = Some(items);
+        b.screen = Screen {
+            app: app.into(),
+            title: title.into(),
+            items: host.override_items.borrow().clone().unwrap_or_default(),
+            size: (1000.0, 800.0),
+            scale: 2.0,
+            ..Default::default()
+        };
+        b.list = make_list_for(&b.screen, "");
+    }
+    fn password_button_items() -> Vec<Item> {
+        vec![
+            Item { id: 1, role: "password field", name: "Secret".into(), value: String::new() },
+            Item { id: 2, role: "button", name: "Go".into(), value: String::new() },
+        ]
+    }
+    fn gate_button<H: Host, T: Tell>(b: &mut Brain<H, T>) -> Row {
+        b.list.rows.iter().find(|r| r.role == "button").cloned().expect("button row")
+    }
+    #[test]
+    fn approval_grants_are_reused_per_scope_and_never_cross_surfaces() {
+        let p = std::rc::Rc::new(Pretend { yes: true, scope: Some(ApprovalScope::Session), ..Default::default() });
+        let mut b = Brain::new(p.clone(), p.clone(), None);
+        let said = Said::Text("do it".into());
+        gate_fixture(&mut b, &p, "App", "Window", password_button_items());
+        let row = gate_button(&mut b);
+        assert_eq!(b.gate(GateAction::Click(&row), &said), Some(Some(Risk::Password)));
+        assert_eq!(p.asked.borrow().len(), 1);
+        // Same action on the exact same surface is covered by the Session grant.
+        assert_eq!(b.gate(GateAction::Click(&row), &said), Some(Some(Risk::Password)));
+        assert_eq!(p.asked.borrow().len(), 1, "session grant is reused");
+        assert!(p.events.borrow().iter().any(|(e, d)| e == "gate_grant" && d["ok"] == true));
+        // Another window title is a different surface: ask again, never share.
+        gate_fixture(&mut b, &p, "App", "Other Window", password_button_items());
+        let other = gate_button(&mut b);
+        assert_eq!(b.gate(GateAction::Click(&other), &said), Some(Some(Risk::Password)));
+        assert_eq!(p.asked.borrow().len(), 2, "surfaces never share grants");
+        // Another app is a different surface too.
+        gate_fixture(&mut b, &p, "Other App", "Window", password_button_items());
+        let other_app = gate_button(&mut b);
+        assert_eq!(b.gate(GateAction::Click(&other_app), &said), Some(Some(Risk::Password)));
+        assert_eq!(p.asked.borrow().len(), 3, "apps never share grants");
+        // A new session drops Session grants: the original surface asks again.
+        b.reset_session();
+        gate_fixture(&mut b, &p, "App", "Window", password_button_items());
+        let row = gate_button(&mut b);
+        assert_eq!(b.gate(GateAction::Click(&row), &said), Some(Some(Risk::Password)));
+        assert_eq!(p.asked.borrow().len(), 4, "session reset drops Session grants");
+    }
+    #[test]
+    fn once_approval_is_never_reused_and_default_tell_stays_once() {
+        // Pretend with no scope still asks through approve_risk and returns Once.
+        let p = std::rc::Rc::new(Pretend { yes: true, ..Default::default() });
+        let mut b = Brain::new(p.clone(), p.clone(), None);
+        let said = Said::Text("do it".into());
+        gate_fixture(&mut b, &p, "App", "Window", password_button_items());
+        let row = gate_button(&mut b);
+        assert_eq!(b.gate(GateAction::Click(&row), &said), Some(Some(Risk::Password)));
+        assert_eq!(b.gate(GateAction::Click(&row), &said), Some(Some(Risk::Password)));
+        assert_eq!(p.asked.borrow().len(), 2, "Once is never reused");
+        assert!(b.permissions.is_empty());
+
+        // A Tell implementor that only implements confirm/confirm_risk keeps
+        // the exact old behavior via the default approve_risk method.
+        struct PlainTell {
+            asked: std::rc::Rc<RefCell<Vec<String>>>,
+        }
+        impl Tell for PlainTell {
+            fn status(&self, _: Kind, _: &str) {}
+            fn confirm(&self, what: &str) -> bool {
+                self.asked.borrow_mut().push(what.into());
+                true
+            }
+            fn answer(&self, _: &str, _: bool) {}
+            fn done(&self, _: &[String], _: f64) {}
+        }
+        let asked = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let plain = PlainTell { asked: asked.clone() };
+        let host = std::rc::Rc::new(Pretend::default());
+        let mut b = Brain::new(host.clone(), plain, None);
+        gate_fixture(&mut b, &host, "App", "Window", password_button_items());
+        let row = gate_button(&mut b);
+        assert_eq!(b.gate(GateAction::Click(&row), &said), Some(Some(Risk::Password)));
+        assert_eq!(b.gate(GateAction::Click(&row), &said), Some(Some(Risk::Password)));
+        assert_eq!(asked.borrow().len(), 2, "default Tell asks each time with Once");
+        assert!(asked.borrow()[0].contains("password"), "{:?}", asked.borrow());
+        assert!(b.permissions.is_empty());
+    }
+    #[test]
+    fn surface_and_always_grants_survive_session_reset_for_matching_surface_only() {
+        for scope in [ApprovalScope::Surface, ApprovalScope::Always] {
+            let p = std::rc::Rc::new(Pretend { yes: true, scope: Some(scope), ..Default::default() });
+            let mut b = Brain::new(p.clone(), p.clone(), None);
+            let said = Said::Text("do it".into());
+            gate_fixture(&mut b, &p, "App", "Window", password_button_items());
+            let row = gate_button(&mut b);
+            assert_eq!(b.gate(GateAction::Click(&row), &said), Some(Some(Risk::Password)));
+            assert_eq!(p.asked.borrow().len(), 1);
+            b.reset_session();
+            assert_eq!(b.gate(GateAction::Click(&row), &said), Some(Some(Risk::Password)));
+            assert_eq!(p.asked.borrow().len(), 1, "{scope:?} survives session reset");
+            gate_fixture(&mut b, &p, "App", "Other Window", password_button_items());
+            let other = gate_button(&mut b);
+            assert_eq!(b.gate(GateAction::Click(&other), &said), Some(Some(Risk::Password)));
+            assert_eq!(p.asked.borrow().len(), 2, "{scope:?} still never crosses surfaces");
+        }
+    }
+    #[test]
+    fn planner_intent_grants_are_keyed_by_structured_intent_and_target() {
+        let p = std::rc::Rc::new(Pretend { yes: true, scope: Some(ApprovalScope::Session), ..Default::default() });
+        let mut b = Brain::new(p.clone(), p.clone(), None);
+        let said = Said::Text("send it".into());
+        let items = || vec![Item { id: 1, role: "button", name: "Action".into(), value: String::new() }];
+        gate_fixture(&mut b, &p, "Mail", "Compose", items());
+        let row = gate_button(&mut b);
+        b.pending = guard::parse_intent("send to=Bob");
+        assert_eq!(b.gate(GateAction::Click(&row), &said), Some(Some(Risk::Send)));
+        assert_eq!(p.asked.borrow().len(), 1);
+        b.pending = guard::parse_intent("send to=Bob");
+        assert_eq!(b.gate(GateAction::Click(&row), &said), Some(Some(Risk::Send)));
+        assert_eq!(p.asked.borrow().len(), 1, "same structured intent is reused");
+        b.pending = guard::parse_intent("send to=Ann");
+        assert_eq!(b.gate(GateAction::Click(&row), &said), Some(Some(Risk::Send)));
+        assert_eq!(p.asked.borrow().len(), 2, "a different recipient is a different key");
+    }
+    #[test]
+    fn surface_and_always_grants_persist_through_context_but_session_does_not() {
+        let dir = memory_folder("grant_persist");
+        let mem = Memory::open(&dir).unwrap();
+        let p = std::rc::Rc::new(Pretend::default());
+        let mut b = Brain::new(p.clone(), p.clone(), None);
+        b.memory = Some(Arc::new(Mutex::new(mem)));
+        b.attach_context();
+        let always = PermissionKey::new("App", "Window", "click", "button go");
+        let surface = PermissionKey::new("App", "Window", "click", "button other");
+        let session = PermissionKey::new("App", "Window", "click", "button session");
+        assert!(b.permissions.grant_at(always.clone(), ApprovalScope::Always, 10));
+        assert!(b.permissions.grant_at(surface.clone(), ApprovalScope::Surface, 10));
+        assert!(b.permissions.grant_at(session.clone(), ApprovalScope::Session, 10));
+        b.sync_permissions_to_context();
+        assert!(b.context.save().unwrap());
+
+        let mem2 = Memory::open(&dir).unwrap();
+        let p2 = std::rc::Rc::new(Pretend::default());
+        let mut b2 = Brain::new(p2.clone(), p2.clone(), None);
+        b2.memory = Some(Arc::new(Mutex::new(mem2)));
+        b2.attach_context();
+        let now = crate::context::now_secs();
+        assert!(b2.permissions.allows(&always, now));
+        assert!(b2.permissions.allows(&surface, now));
+        assert!(!b2.permissions.allows(&session, now), "Session grants are not persisted");
+        assert!(!b2.permissions.allows(&PermissionKey::new("App", "Other", "click", "button go"), now));
+        assert_eq!(b2.permissions.session(), b2.context.session());
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn blocker_resume_preserves_ledger_history_and_checkpoint() {

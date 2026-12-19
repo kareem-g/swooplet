@@ -334,6 +334,8 @@ pub struct Context {
     last_title: String,
     /// Screens seen, including unchanged ones that were not stored.
     pub observations_seen: u64,
+    /// Persisted snapshot of reusable approval grants (surface/always only).
+    permissions: Value,
     dirty: bool,
     verify_pending: bool,
     new_episodes: Vec<Episode>,
@@ -363,6 +365,7 @@ impl Context {
             last_app: String::new(),
             last_title: String::new(),
             observations_seen: 0,
+            permissions: Value::Null,
             dirty: false,
             verify_pending: false,
             new_episodes: Vec::new(),
@@ -396,6 +399,7 @@ impl Context {
         ctx.session = v["session"].as_u64().unwrap_or(0) + 1;
         ctx.next_id = v["next_id"].as_u64().unwrap_or(1).max(1);
         ctx.observations_seen = v["observations_seen"].as_u64().unwrap_or(0);
+        ctx.permissions = v.get("permissions").cloned().unwrap_or(Value::Null);
         if let Some(list) = v["events"].as_array() {
             for item in list {
                 let (Some(id), Some(kind), Some(text)) = (
@@ -515,6 +519,17 @@ impl Context {
     }
     pub fn path(&self) -> Option<PathBuf> {
         self.folder.as_ref().map(|f| f.join(FILE_NAME))
+    }
+    /// Approval-grant snapshot carried inside the persisted context.
+    pub fn permission_snapshot(&self) -> Value {
+        self.permissions.clone()
+    }
+    /// Update the approval-grant snapshot persisted with the context.
+    pub fn set_permission_snapshot(&mut self, snapshot: Value) {
+        if self.permissions != snapshot {
+            self.permissions = snapshot;
+            self.dirty = true;
+        }
     }
 
     fn push(&mut self, at: u64, kind: EventKind, text: String, app: &str, title: &str) -> u64 {
@@ -1251,6 +1266,7 @@ impl Context {
         self.last_thumb_hash = 0;
         self.last_lines.clear();
         self.seen_lines.clear();
+        self.permissions = Value::Null;
         self.dirty = true;
         self.save().map(|_| ())
     }
@@ -1281,6 +1297,7 @@ impl Context {
                 "note": self.task.note,
                 "steps": self.task.steps, "next": self.task.next,
             },
+            "permissions": self.permissions,
         });
         let body = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
         let path = folder.join(FILE_NAME);

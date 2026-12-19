@@ -3,6 +3,7 @@
 (() => {
   const T = window.__TAURI__, $ = (id) => document.getElementById(id), make = (tag, props) => Object.assign(document.createElement(tag), props);
   const ICON = { done: "m6 12.500 4 4 8-9", wrong: "M7 7l10 10M17 7 7 17" };
+  const SCOPES = [["once", "Once"], ["session", "This session"], ["surface", "This site/page"], ["always", "Always"]];
   let steps = [], from = 0, clock = 0, open = true, high = 0;
 
   /** Only what answers need: titles, lists and bold words. Everything else stays plain text. */
@@ -27,6 +28,7 @@
     // rectangle floating above the pill (its height, ~56px+, never
     // fell under Rust's old hide threshold).
     if (!$("update").hidden && $("update").children.length) return true;
+    if (!$("approval").hidden && $("approval").children.length) return true;
     if (!$("blocked").hidden && $("blocked").children.length) return true;
     if (!$("asked").hidden && ($("ask").textContent.trim() || !$("seen").hidden)) return true;
     if (!$("steps").hidden && steps.some((s) => (s.text || "").trim())) return true;
@@ -78,7 +80,8 @@
     fit();
   }
   function begin(c) {
-    $("update").hidden = true; $("blocked").hidden = true; $("blocked").replaceChildren(); $("worked").hidden = false;
+    $("update").hidden = true; $("blocked").hidden = true; $("blocked").replaceChildren();
+    $("approval").hidden = true; $("approval").replaceChildren(); $("worked").hidden = false;
     steps = (c.steps || []).map((text) => ({ text, state: "later" })); from = performance.now(); high = 0;
     $("ask").textContent = c.ask; $("asked").hidden = !c.ask; $("seen").hidden = true; $("answer").replaceChildren(); $("answer").className = ""; $("sources").hidden = true; worked(true); show(true); paint();
   }
@@ -88,12 +91,65 @@
   function more(c) { if (!steps.length) return; $("ask").textContent = c.ask; (c.steps || []).slice(steps.length).forEach((text) => steps.push({ text, state: "later" })); paint(); }
   function end() {
     $("blocked").hidden = true; $("blocked").replaceChildren();
+    $("approval").hidden = true; $("approval").replaceChildren();
     steps.forEach((s) => { if (s.state === "now") s.state = "later"; }); worked(false); paint(); fit(true);
   }
   function answer(a) {
     $("blocked").hidden = true; $("blocked").replaceChildren();
+    $("approval").hidden = true; $("approval").replaceChildren();
     $("answer").replaceChildren(...read(a.text)); $("answer").className = a.finished ? "" : "coming"; if (open && steps.length < 2) show(false); // the answer matters more than how it was found
     if (a.finished) end(); else fit();
+  }
+  function clearApproval(refit) {
+    const box = $("approval"); if (!box) return;
+    box.hidden = true; box.replaceChildren();
+    if (refit) fit(true);
+  }
+  function scopeChoices(a) {
+    const raw = a && Array.isArray(a.scopes) ? a.scopes : [];
+    const out = [], seen = new Set();
+    for (const item of raw) {
+      const value = typeof item === "string" ? item : item && typeof item.value === "string" ? item.value : "";
+      const known = SCOPES.find(([v]) => v === value);
+      if (!known || seen.has(value)) continue;
+      seen.add(value);
+      const custom = item && typeof item === "object" && typeof item.label === "string" ? item.label.trim().slice(0, 80) : "";
+      out.push({ value, label: custom || known[1] });
+    }
+    return out.length ? out : SCOPES.map(([value, label]) => ({ value, label }));
+  }
+  /** Scoped safety approval: risk text plus Once / This session / This site/page / Always. */
+  function approval(a) {
+    const box = $("approval");
+    const text = a && typeof a.text === "string" ? a.text.trim() : "";
+    if (!text) { clearApproval(true); return; }
+    box.hidden = false;
+    $("blocked").hidden = true; $("blocked").replaceChildren();
+    $("asked").hidden = true; $("worked").hidden = true; $("steps").hidden = true;
+    $("answer").replaceChildren(); $("sources").hidden = true; $("update").hidden = true;
+    const acts = make("div", { className: "acts scopes" });
+    const buttons = scopeChoices(a).map((choice, i) => {
+      const btn = make("button", { textContent: choice.label });
+      btn.type = "button";
+      btn.dataset.scope = choice.value;
+      btn.setAttribute("aria-label", choice.label);
+      if (i === 0) btn.className = "go";
+      btn.onclick = () => {
+        if (!T) return;
+        const all = [...acts.querySelectorAll("button")];
+        all.forEach((b) => { b.disabled = true; });
+        const sent = T.core.invoke("approve", { yes: true, scope: choice.value });
+        if (sent && typeof sent.then === "function") sent.then(() => clearApproval(true)).catch(() => all.forEach((b) => { b.disabled = false; }));
+        else clearApproval(true);
+      };
+      acts.append(btn);
+      return btn;
+    });
+    box.replaceChildren(make("h2", { textContent: "Confirm" }), make("p", { textContent: text }), acts);
+    worked(false);
+    fit(true);
+    $("card").scrollTop = 0;
+    if (buttons[0]) { try { buttons[0].focus({ preventScroll: true }); } catch { buttons[0].focus(); } }
   }
   /** A blocker stopped the task and waits for the person: why, and real
       choices (tap sends the option label; "Continue" resumes the same task). */
@@ -104,6 +160,7 @@
     if (!why && !options.length) { box.hidden = true; box.replaceChildren(); fit(true); return; }
     box.hidden = false;
     $("asked").hidden = true; $("worked").hidden = true; $("steps").hidden = true;
+    $("approval").hidden = true; $("approval").replaceChildren();
     $("answer").replaceChildren(); $("sources").hidden = true; $("update").hidden = true;
     const acts = make("div", { className: "acts" });
     options.forEach((label, i) => {
@@ -146,16 +203,27 @@
     $("worked").hidden = true; $("worked").setAttribute("aria-expanded", "true"); $("worked").firstChild.textContent = "Worked for 0.0 s";
     $("steps").hidden = false; $("steps").replaceChildren();
     $("blocked").hidden = true; $("blocked").replaceChildren();
+    $("approval").hidden = true; $("approval").replaceChildren();
     $("answer").replaceChildren(); $("answer").className = "";
     $("sources").hidden = true; $("sources").replaceChildren();
     $("update").hidden = true; $("update").replaceChildren();
     $("card").scrollTop = 0;
   }
   $("worked").onclick = () => { show(!open); $("card").scrollTop = 0; };
-  addEventListener("keydown", (e) => { if (e.key === "Escape" && T) T.core.invoke("hide"); });
+  addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    const box = $("approval");
+    if (box && !box.hidden && box.children.length) {
+      if (T) T.core.invoke("approve", { yes: false, scope: "once" });
+      clearApproval(true);
+      return;
+    }
+    if (T) T.core.invoke("hide");
+  });
 
   if (T) {
-    for (const [name, f] of Object.entries({ card: begin, more, step, blocked, answer, sources, end, update })) T.event.listen(name, (e) => f(e.payload));
+    for (const [name, f] of Object.entries({ card: begin, more, step, blocked, approval, answer, sources, end, update })) T.event.listen(name, (e) => f(e.payload));
+    T.event.listen("approval_clear", () => clearApproval(true));
     T.event.listen("reset", reset);
     T.event.listen("seen", (e) => { $("seen").onload = fit; $("seen").src = e.payload; $("seen").hidden = false; });
     // Rust sends one picture of the biggest place the panel can take; the lower part of it is what is behind it now
@@ -170,6 +238,10 @@
         update({ offers: [
           { kind: "model", title: "The model abcdef1", size_text: "1.3 GB", notes: "- Hears names better\n- Faster on small laptops" },
           { kind: "app", title: "Swooplet 0.2.0", size_text: "84 MB", notes: "- Updates itself from now on" }] });
+        return;
+      }
+      if (location.hash === "#approval") {
+        approval({ text: "pay 49,99 — Cart → Bob", risk: "pay", target: "Cart", to: "Bob", amount: "49,99" });
         return;
       }
       if (location.hash === "#web") {

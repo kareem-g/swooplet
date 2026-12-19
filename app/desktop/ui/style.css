@@ -134,3 +134,13 @@ html.pen body { cursor: crosshair; background: rgb(0 0 0 / 0.02); touch-action: 
 #blocked .acts .go { background: var(--solid); color: var(--on-solid); }
 #blocked .acts .go::before { color: inherit; opacity: .7; }
 #blocked .acts button:disabled { opacity: .55; }
+
+/* scoped safety approval card: risk read-back and clear lifetime choices */
+#approval { display: grid; gap: 10px; margin-top: 6px; }
+#approval h2 { margin: 0; font-size: 17px; font-weight: 650; color: var(--warn); }
+#approval p { margin: 0; color: var(--ink); font-size: 15px; line-height: 1.45; overflow-wrap: anywhere; }
+#approval .acts { display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; margin-top: 2px; }
+#approval .acts button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; max-width: 100%; min-height: 38px; padding: 8px 16px; background: var(--fill); font-size: 14px; font-weight: 550; line-height: 1.25; white-space: normal; text-align: center; overflow-wrap: anywhere; }
+#approval .acts button:hover { background: var(--fill-strong); }
+#approval .acts .go { background: var(--solid); color: var(--on-solid); }
+#approval .acts button:disabled { opacity: .55; }

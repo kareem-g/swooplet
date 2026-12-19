@@ -1,9 +1,10 @@
 //! What does the thinking: Swooplet's own model on this computer, or any provider the person chose.
-use crate::net::{Hint, Model, Stopper};
+use crate::net::{CallMetrics, Hint, Model, Stopper};
 use crate::words::*;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// What the person said: the words as far as they are known, and the sound (WAV in base64) if it was spoken.
@@ -26,6 +27,7 @@ pub struct Provider {
     url: String,
     key: String,
     model: String,
+    metrics: Arc<Mutex<CallMetrics>>,
 }
 pub struct Vendor {
     pub id: &'static str,
@@ -128,11 +130,33 @@ When you get a picture instead of a list, use click 250 730, double, right or sh
 
 impl Provider {
     pub fn new(url: &str, key: &str, model: &str) -> Self {
-        let agent = ureq::Agent::config_builder().ip_family(ureq::config::IpFamily::Ipv4Only).timeout_connect(Some(Duration::from_secs(10))).timeout_global(Some(Duration::from_secs(120))).http_status_as_error(false).build().into();
-        Provider { agent, url: url.trim().trim_end_matches('/').into(), key: key.trim().into(), model: model.trim().into() }
+        let agent = ureq::Agent::config_builder()
+            .ip_family(ureq::config::IpFamily::Ipv4Only)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global(Some(Duration::from_secs(120)))
+            .max_idle_connections(4)
+            .max_idle_connections_per_host(2)
+            .max_idle_age(Duration::from_secs(30))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        Provider { agent, url: url.trim().trim_end_matches('/').into(), key: key.trim().into(), model: model.trim().into(), metrics: Arc::new(Mutex::new(CallMetrics::default())) }
+    }
+    /// Request timing counters accumulated by this provider.
+    pub fn metrics(&self) -> CallMetrics {
+        self.metrics.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    fn record(&self, started: Instant, ok: bool) {
+        self.metrics.lock().unwrap_or_else(|e| e.into_inner()).record(started.elapsed(), ok);
     }
     /// Streams the answer. Stops when the person stops it.
-    fn chat(&self, system: &str, user: &str, picture: Option<&str>, most: u32, stop: &Stopper, mut piece: impl FnMut(&str) -> bool) -> Result<(), String> {
+    fn chat(&self, system: &str, user: &str, picture: Option<&str>, most: u32, stop: &Stopper, piece: impl FnMut(&str) -> bool) -> Result<(), String> {
+        let started = Instant::now();
+        let result = self.chat_inner(system, user, picture, most, stop, piece);
+        self.record(started, result.is_ok());
+        result
+    }
+    fn chat_inner(&self, system: &str, user: &str, picture: Option<&str>, most: u32, stop: &Stopper, mut piece: impl FnMut(&str) -> bool) -> Result<(), String> {
         let job = stop.job();
         let content = match picture {
             Some(p) => json!([{"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{p}")}}, {"type": "text", "text": user}]),
@@ -193,6 +217,12 @@ impl Provider {
     /// assistant message object (`content`, `tool_calls`) for long-horizon hand-off loops,
     /// where a provider has to think, call a tool, see the result and decide again.
     fn message(&self, messages: &[Value], tools: Option<&[Value]>, most: u32, stop: &Stopper) -> Result<Value, String> {
+        let started = Instant::now();
+        let result = self.message_inner(messages, tools, most, stop);
+        self.record(started, result.is_ok());
+        result
+    }
+    fn message_inner(&self, messages: &[Value], tools: Option<&[Value]>, most: u32, stop: &Stopper) -> Result<Value, String> {
         let job = stop.job();
         // models that think first need room for it
         let limit = if self.url.contains("api.openai.com") { "max_completion_tokens" } else { "max_tokens" };
@@ -625,6 +655,10 @@ mod tests {
         assert_eq!(v["needs_person"], false);
         let sent = sent.recv().unwrap();
         assert!(sent.contains("JSON schema") && sent.contains("\"max_tokens\":96"), "{sent}");
+        let Mind::Provider(p) = &m else { panic!("expected provider") };
+        let metrics = p.metrics();
+        assert_eq!((metrics.calls, metrics.failures), (1, 0));
+        assert_eq!(metrics.to_json()["calls"], 1);
     }
     #[test]
     fn vision_analysis_retries_action_syntax_and_rejects_empty() {

@@ -14,6 +14,7 @@ pub mod ink;
 pub mod memory;
 pub mod mind;
 pub mod net;
+pub mod perception;
 pub mod planner;
 pub mod policy;
 pub mod progress;

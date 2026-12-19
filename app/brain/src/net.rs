@@ -1,19 +1,112 @@
 //! Talks to the model. It runs in llama-server on this computer, so nothing leaves the machine.
 //! A tiny HTTP client on purpose: closing the connection is how a running answer is stopped at once.
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Error, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const IDLE: u8 = 0;
 const THINKING: u8 = 1;
 const ACTING: u8 = 2;
 
 fn now() -> u64 {
-    static FROM: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    FROM.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+    static FROM: OnceLock<Instant> = OnceLock::new();
+    FROM.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Lightweight per-model request timing counters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallMetrics {
+    pub calls: u64,
+    pub failures: u64,
+    pub total_us: u64,
+    pub last_us: u64,
+}
+
+impl CallMetrics {
+    pub fn average_us(&self) -> u64 {
+        if self.calls == 0 { 0 } else { self.total_us / self.calls }
+    }
+
+    pub fn record(&mut self, elapsed: Duration, ok: bool) {
+        let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        self.calls = self.calls.saturating_add(1);
+        if !ok {
+            self.failures = self.failures.saturating_add(1);
+        }
+        self.total_us = self.total_us.saturating_add(us);
+        self.last_us = us;
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "calls": self.calls,
+            "failures": self.failures,
+            "total_us": self.total_us,
+            "last_us": self.last_us,
+            "avg_us": self.average_us(),
+        })
+    }
+}
+
+fn local_metrics() -> &'static Mutex<HashMap<u16, CallMetrics>> {
+    static METRICS: OnceLock<Mutex<HashMap<u16, CallMetrics>>> = OnceLock::new();
+    METRICS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_local(port: u16, elapsed: Duration, ok: bool) {
+    let mut map = local_metrics().lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(port).or_default().record(elapsed, ok);
+}
+
+const MAX_IDLE_PER_PORT: usize = 2;
+const IDLE_MAX_AGE: Duration = Duration::from_secs(30);
+
+struct IdleConnection {
+    stream: TcpStream,
+    since: Instant,
+}
+
+fn idle_pool() -> &'static Mutex<HashMap<u16, Vec<IdleConnection>>> {
+    static POOL: OnceLock<Mutex<HashMap<u16, Vec<IdleConnection>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn connection_is_idle(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut probe = [0u8; 1];
+    let idle = matches!(stream.peek(&mut probe), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+    let _ = stream.set_nonblocking(false);
+    idle
+}
+
+fn take_idle(port: u16) -> Option<TcpStream> {
+    let mut map = idle_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let list = map.get_mut(&port)?;
+    let now = Instant::now();
+    while let Some(idle) = list.pop() {
+        if now.duration_since(idle.since) <= IDLE_MAX_AGE && connection_is_idle(&idle.stream) {
+            return Some(idle.stream);
+        }
+    }
+    None
+}
+
+fn return_idle(port: u16, stream: TcpStream) {
+    if !connection_is_idle(&stream) {
+        return;
+    }
+    let mut map = idle_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let list = map.entry(port).or_default();
+    if list.len() >= MAX_IDLE_PER_PORT {
+        list.remove(0);
+    }
+    list.push(IdleConnection { stream, since: Instant::now() });
 }
 /// Stops what is running, from any thread.
 #[derive(Clone, Default)]
@@ -128,37 +221,127 @@ pub struct Model {
 }
 
 /// The body of an answer, with or without "chunked" pieces.
-struct Body<R: BufRead> {
-    from: R,
+struct Body {
+    from: BufReader<TcpStream>,
     chunked: bool,
     left: Option<usize>,
+    finished: bool,
 }
-impl<R: BufRead> Read for Body<R> {
+impl Read for Body {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.finished || out.is_empty() {
+            return Ok(0);
+        }
         if self.chunked && self.left.unwrap_or(0) == 0 {
-            let mut l = String::new();
             if self.left.is_some() {
-                self.from.read_line(&mut l)?;
-                l.clear();
+                let mut crlf = String::new();
+                if self.from.read_line(&mut crlf)? == 0 {
+                    return Err(Error::new(std::io::ErrorKind::UnexpectedEof, "the model stopped answering"));
+                }
             }
-            self.from.read_line(&mut l)?;
-            let n = usize::from_str_radix(l.trim().split(';').next().unwrap_or(""), 16).map_err(|_| Error::other("the model stopped answering"))?;
-            if n == 0 {
-                self.chunked = false;
-                self.left = Some(0);
-                return Ok(0);
+            loop {
+                let mut l = String::new();
+                if self.from.read_line(&mut l)? == 0 {
+                    return Err(Error::new(std::io::ErrorKind::UnexpectedEof, "the model stopped answering"));
+                }
+                let n = usize::from_str_radix(l.trim().split(';').next().unwrap_or(""), 16).map_err(|_| Error::other("the model stopped answering"))?;
+                if n == 0 {
+                    loop {
+                        let mut trailer = String::new();
+                        let got = self.from.read_line(&mut trailer)?;
+                        if got == 0 || trailer.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    self.chunked = false;
+                    self.left = Some(0);
+                    self.finished = true;
+                    return Ok(0);
+                }
+                self.left = Some(n);
+                break;
             }
-            self.left = Some(n);
         }
         let most = self.left.unwrap_or(usize::MAX).min(out.len());
         if most == 0 {
+            if !self.chunked && self.left.is_some() {
+                self.finished = true;
+            }
             return Ok(0);
         }
         let n = self.from.read(&mut out[..most])?;
-        if let Some(l) = &mut self.left {
-            *l -= n;
+        if n == 0 {
+            if self.chunked || self.left.is_some() {
+                return Err(Error::new(std::io::ErrorKind::UnexpectedEof, "the model stopped answering"));
+            }
+            self.finished = true;
+            return Ok(0);
+        }
+        if let Some(left) = &mut self.left {
+            *left -= n;
+            if *left == 0 && !self.chunked {
+                self.finished = true;
+            }
         }
         Ok(n)
+    }
+}
+
+struct ExchangeError {
+    message: String,
+    retryable: bool,
+}
+
+/// A completed HTTP exchange whose connection returns to the pool when fully read.
+struct Reply {
+    reader: Option<BufReader<Body>>,
+    port: u16,
+    started: Instant,
+    failed: bool,
+    reusable: bool,
+}
+
+impl Read for Reply {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let result = self.reader.as_mut().expect("reply reader").read(out);
+        match result {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+}
+
+impl BufRead for Reply {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        match self.reader.as_mut().expect("reply reader").fill_buf() {
+            Ok(buf) => Ok(buf),
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.reader.as_mut().expect("reply reader").consume(amt);
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        record_local(self.port, self.started.elapsed(), !self.failed);
+        let Some(reader) = self.reader.take() else { return };
+        if !self.reusable || self.failed || !reader.buffer().is_empty() {
+            return;
+        }
+        let body = reader.into_inner();
+        if !body.finished || !body.from.buffer().is_empty() {
+            return;
+        }
+        return_idle(self.port, body.from.into_inner());
     }
 }
 
@@ -174,35 +357,111 @@ impl Model {
     pub fn new(port: u16, key: &str) -> Self {
         Model { port, key: key.into(), mark: "<__media__>".into(), tools: false }
     }
-    fn send(&self, method: &str, path: &str, body: &str, stop: Option<&Stopper>, wait: u64) -> Result<impl BufRead + use<>, String> {
-        let away = |e: Error| format!("The model is not answering ({e})");
-        let mut s = TcpStream::connect(("127.0.0.1", self.port)).map_err(away)?;
+    /// Request timing counters accumulated for this local model port.
+    pub fn metrics(&self) -> CallMetrics {
+        let map = local_metrics().lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&self.port).cloned().unwrap_or_default()
+    }
+    fn exchange(&self, mut s: TcpStream, pooled: bool, method: &str, path: &str, body: &str, stop: Option<&Stopper>, wait: u64, started: Instant) -> Result<Reply, ExchangeError> {
+        let away = |e: Error| ExchangeError { message: format!("The model is not answering ({e})"), retryable: pooled };
         s.set_nodelay(true).ok();
         s.set_read_timeout(Some(Duration::from_secs(wait))).ok();
         if let Some(stop) = stop {
-            *stop.0.line.lock().unwrap() = s.try_clone().ok();
+            *stop.0.line.lock().unwrap_or_else(|e| e.into_inner()) = s.try_clone().ok();
         }
-        let head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", self.key, body.len());
-        s.write_all(head.as_bytes()).and_then(|_| s.write_all(body.as_bytes())).map_err(away)?;
+        let head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", self.key, body.len());
+        if let Err(e) = s.write_all(head.as_bytes()).and_then(|_| s.write_all(body.as_bytes())) {
+            return Err(away(e));
+        }
         let mut from = BufReader::new(s);
-        let (mut status, mut chunked, mut left) = (String::new(), false, None);
-        from.read_line(&mut status).map_err(away)?;
+        let mut status = String::new();
+        match from.read_line(&mut status) {
+            Ok(0) => return Err(ExchangeError { message: "The model is not answering (connection closed)".into(), retryable: pooled }),
+            Ok(_) => {}
+            Err(e) => return Err(away(e)),
+        }
+        if status.trim().is_empty() {
+            return Err(ExchangeError { message: "The model is not answering (connection closed)".into(), retryable: pooled });
+        }
+        let (mut chunked, mut left, mut close, mut keep_alive_header) = (false, None, false, false);
         loop {
             let mut l = String::new();
-            if from.read_line(&mut l).map_err(away)? == 0 || l.trim().is_empty() {
-                break;
+            match from.read_line(&mut l) {
+                Ok(0) => break,
+                Ok(_) if l.trim().is_empty() => break,
+                Ok(_) => {
+                    let lower = l.to_lowercase();
+                    chunked |= lower.starts_with("transfer-encoding:") && lower.contains("chunked");
+                    if let Some(value) = lower.strip_prefix("connection:") {
+                        for token in value.split(',') {
+                            let token = token.trim();
+                            close |= token == "close";
+                            keep_alive_header |= token == "keep-alive";
+                        }
+                    }
+                    left = lower.strip_prefix("content-length:").and_then(|n| n.trim().parse().ok()).or(left);
+                }
+                Err(e) => return Err(away(e)),
             }
-            let l = l.to_lowercase();
-            chunked |= l.starts_with("transfer-encoding:") && l.contains("chunked");
-            left = l.strip_prefix("content-length:").and_then(|n| n.trim().parse().ok()).or(left);
         }
-        let mut body = BufReader::new(Body { from, chunked, left: if chunked { None } else { left } });
-        if status.split(' ').nth(1) != Some("200") {
+        let version = status.split_whitespace().next().unwrap_or("");
+        let keep_alive = if version.eq_ignore_ascii_case("HTTP/1.1") { !close } else { keep_alive_header && !close };
+        let status_ok = status.split_whitespace().nth(1) == Some("200");
+        let mut body_reader = Body { from, chunked, left: if chunked { None } else { left }, finished: !chunked && left == Some(0) };
+        if !status_ok {
             let mut t = String::new();
-            let _ = body.read_to_string(&mut t);
-            return Err(format!("The model said no: {} {}", status.trim(), t.chars().take(200).collect::<String>()));
+            let _ = body_reader.read_to_string(&mut t);
+            return Err(ExchangeError { message: format!("The model said no: {} {}", status.trim(), t.chars().take(200).collect::<String>()), retryable: false });
         }
-        Ok(body)
+        let reusable = keep_alive && (chunked || left.is_some());
+        Ok(Reply { reader: Some(BufReader::new(body_reader)), port: self.port, started, failed: false, reusable })
+    }
+    fn send(&self, method: &str, path: &str, body: &str, stop: Option<&Stopper>, wait: u64) -> Result<impl BufRead + use<>, String> {
+        let started = Instant::now();
+        let job = stop.map(Stopper::job);
+        let mut last_error = String::new();
+        for attempt in 0..2u8 {
+            let (stream, pooled) = if attempt == 0 {
+                match take_idle(self.port) {
+                    Some(stream) => (stream, true),
+                    None => match TcpStream::connect(("127.0.0.1", self.port)) {
+                        Ok(stream) => (stream, false),
+                        Err(e) => {
+                            let message = format!("The model is not answering ({e})");
+                            record_local(self.port, started.elapsed(), false);
+                            return Err(message);
+                        }
+                    },
+                }
+            } else {
+                match TcpStream::connect(("127.0.0.1", self.port)) {
+                    Ok(stream) => (stream, false),
+                    Err(e) => {
+                        let message = format!("The model is not answering ({e})");
+                        record_local(self.port, started.elapsed(), false);
+                        return Err(message);
+                    }
+                }
+            };
+            match self.exchange(stream, pooled, method, path, body, stop, wait, started) {
+                Ok(reply) => return Ok(reply),
+                Err(err) if err.retryable && attempt == 0 => {
+                    if let (Some(stop), Some(job)) = (stop, job) {
+                        if !stop.alive(job) {
+                            record_local(self.port, started.elapsed(), false);
+                            return Err(err.message);
+                        }
+                    }
+                    last_error = err.message;
+                }
+                Err(err) => {
+                    record_local(self.port, started.elapsed(), false);
+                    return Err(err.message);
+                }
+            }
+        }
+        record_local(self.port, started.elapsed(), false);
+        Err(if last_error.is_empty() { "The model is not answering".into() } else { last_error })
     }
     /// True as soon as the model is loaded.
     pub fn ready(&mut self) -> bool {
@@ -218,9 +477,12 @@ impl Model {
         self.tools = v["chat_template"].as_str().is_some_and(|t| !t.is_empty());
         !v.is_null()
     }
-    fn body(prompt: &str, media: &[String], n: i32, stream: bool) -> String {
+    fn body_value(prompt: &str, media: &[String], n: i32, stream: bool) -> Value {
         let prompt = if media.is_empty() { json!(prompt) } else { json!({"prompt_string": prompt, "multimodal_data": media}) };
-        json!({"prompt": prompt, "temperature": 0, "n_predict": n, "cache_prompt": true, "stream": stream}).to_string()
+        json!({"prompt": prompt, "temperature": 0, "n_predict": n, "cache_prompt": true, "stream": stream})
+    }
+    fn body(prompt: &str, media: &[String], n: i32, stream: bool) -> String {
+        Self::body_value(prompt, media, n, stream).to_string()
     }
     /// OpenAI-compatible chat completion, optionally with tool definitions.
     pub fn chat(&self, messages: &[Value], tools: Option<&[Value]>, stop: &Stopper) -> Result<Value, String> {
@@ -298,7 +560,7 @@ impl Model {
     }
     /// The answer, and how sure the model is of the place in it.
     pub fn sure(&self, prompt: &str, media: &[String], n: i32, stop: &Stopper) -> Result<(String, Option<Hint>), String> {
-        let mut body: Value = serde_json::from_str(&Self::body(prompt, media, n, false)).map_err(|e| e.to_string())?;
+        let mut body = Self::body_value(prompt, media, n, false);
         body["n_probs"] = json!(5);
         let mut t = String::new();
         self.send("POST", "/completion", &body.to_string(), Some(stop), 120)?.read_to_string(&mut t).map_err(|e| e.to_string())?;
@@ -315,7 +577,7 @@ impl Model {
     /// The first token's top logprobs, for judging by logits (decide.rs):
     /// one token generated, nothing parsed from prose.
     pub fn first_logits(&self, prompt: &str, stop: &Stopper) -> Result<Vec<(String, f64)>, String> {
-        let mut body: Value = serde_json::from_str(&Self::body(prompt, &[], 1, false)).map_err(|e| e.to_string())?;
+        let mut body = Self::body_value(prompt, &[], 1, false);
         body["n_probs"] = json!(24);
         let mut t = String::new();
         self.send("POST", "/completion", &body.to_string(), Some(stop), 30)?.read_to_string(&mut t).map_err(|e| e.to_string())?;
@@ -430,6 +692,104 @@ pub(crate) mod tests {
         fn then_drop<T>(self, t: T) {
             drop(t)
         }
+    }
+
+    #[test]
+    fn reuses_keep_alive_connection_and_records_metrics() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_accepts = accepts.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                server_accepts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut writer = match stream.try_clone() {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                };
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut request_line = String::new();
+                    match reader.read_line(&mut request_line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    if request_line.trim().is_empty() {
+                        continue;
+                    }
+                    let (mut n, mut keep) = (0usize, true);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                        let lower = line.to_lowercase();
+                        if let Some(v) = lower.strip_prefix("content-length:") {
+                            n = v.trim().parse().unwrap_or(0);
+                        }
+                        if let Some(v) = lower.strip_prefix("connection:") {
+                            keep = !v.contains("close");
+                        }
+                    }
+                    let mut body = vec![0; n];
+                    if n > 0 && reader.read_exact(&mut body).is_err() {
+                        break;
+                    }
+                    let response = json!({"content": "ok"}).to_string();
+                    let connection = if keep { "keep-alive" } else { "close" };
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n", response.len());
+                    if writer.write_all(head.as_bytes()).and_then(|_| writer.write_all(response.as_bytes())).is_err() {
+                        break;
+                    }
+                    if !keep {
+                        break;
+                    }
+                }
+            }
+        });
+        let model = Model::new(port, "k");
+        let stop = Stopper::default();
+        let before = model.metrics();
+        assert_eq!(model.ask("first", &[], 8, &stop).unwrap(), "ok");
+        assert_eq!(model.ask("second", &[], 8, &stop).unwrap(), "ok");
+        let after = model.metrics();
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1, "second request should reuse the pooled connection");
+        assert_eq!(after.calls, before.calls + 2);
+        assert_eq!(after.failures, before.failures);
+        assert_eq!(after.to_json()["calls"].as_u64(), Some(after.calls));
+    }
+
+    #[test]
+    fn retries_when_a_pooled_connection_was_closed() {
+        let (m, _) = pretend(vec!["first", "second"]);
+        let stop = Stopper::default();
+        assert_eq!(m.ask("a", &[], 8, &stop).unwrap(), "first");
+        assert_eq!(m.ask("b", &[], 8, &stop).unwrap(), "second");
+    }
+
+    #[test]
+    fn schema_calls_keep_cache_prompt_and_stable_body() {
+        let (m, seen) = pretend(vec!["JSON:{\"ok\":true}", "JSON:{\"ok\":true}"]);
+        let stop = Stopper::default();
+        let schema = json!({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]});
+        let messages = vec![json!({"role":"user","content":"probe"})];
+        assert_eq!(m.schema_choice(&messages, "probe", &schema, &stop).unwrap()["ok"], true);
+        assert_eq!(m.schema_choice(&messages, "probe", &schema, &stop).unwrap()["ok"], true);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], seen[1]);
+        assert_eq!(seen[0]["cache_prompt"], true);
+        assert_eq!(seen[0]["response_format"]["json_schema"]["name"], "probe");
+    }
+
+    #[test]
+    fn call_metrics_track_average_and_failures() {
+        let mut metrics = CallMetrics::default();
+        metrics.record(Duration::from_micros(20), true);
+        metrics.record(Duration::from_micros(60), false);
+        assert_eq!((metrics.calls, metrics.failures, metrics.total_us, metrics.last_us, metrics.average_us()), (2, 1, 80, 60, 40));
+        assert_eq!(metrics.to_json()["avg_us"], 40);
     }
 
     #[test]

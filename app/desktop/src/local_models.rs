@@ -277,25 +277,53 @@ fn download_and_setup(app: &AppHandle, kind: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn python_ok(path: &str, args: &[&str]) -> bool {
+    let mut cmd = Command::new(path);
+    cmd.args(args);
+    cmd.stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
 fn find_python() -> Result<String, String> {
     // GUI apps on macOS often start with a minimal PATH; check the usual
-    // system, Homebrew (Apple silicon and Intel) and local Python locations
-    // explicitly on every platform so local models/voice work there too.
+    // Homebrew (Apple silicon and Intel) and local Python locations explicitly
+    // on every platform so local models/voice work there too. Prefer the
+    // current stable 3.12/3.13 Pythons over whatever `python3` happens to be
+    // on PATH (Xcode's 3.9 or a bleeding-edge release without wheels).
     let candidates = [
-        "python3", "python",
-        "/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3",
-        "/opt/homebrew/bin/python3.12", "/usr/local/bin/python3.12", "/opt/homebrew/bin/python3.13", "/usr/local/bin/python3.13",
+        "/opt/homebrew/bin/python3.12",
+        "/usr/local/bin/python3.12",
+        "/opt/homebrew/bin/python3.13",
+        "/usr/local/bin/python3.13",
+        "python3.12",
+        "python3.13",
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        "/usr/bin/python3",
+        "python3",
+        "python",
         "py",
     ];
     for c in candidates {
-        // `py` (Windows launcher) needs -3 before -c.
+        // `py` (Windows launcher) needs -3 before -c. Spacy/thinc and Laya
+        // need Python 3.10+.
         let mut cmd = Command::new(c);
         if c == "py" { cmd.arg("-3"); }
-        if cmd.arg("-c").arg("import sys; print(sys.version)").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+        let ok = cmd
+            .args(["-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
             return Ok(c.into());
         }
     }
-    Err("Python 3 is required to run local open models, but was not found".into())
+    Err("Python 3.10+ is required to run local open models, but was not found. Install it from python.org or Homebrew".into())
+}
+
+fn venv_python_ok(py: &Path) -> bool {
+    let Some(s) = py.to_str() else { return false };
+    python_ok(s, &["-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"])
 }
 
 fn run_logged(cmd: &mut Command, log: &Path) -> Result<(), String> {
@@ -316,6 +344,12 @@ fn ensure_runtime(app: &AppHandle, kind: &str) -> Result<(), String> {
     let py = venv_python(app);
     let log = root.join("runtime.log");
     if let Some(parent) = py.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+    if py.exists() && !venv_python_ok(&py) {
+        // An older app version may have created the shared venv with a
+        // system Python that is too old for Kokoro/spacy or current Laya.
+        // Rebuild it with a supported interpreter instead of reusing it.
+        let _ = std::fs::remove_dir_all(&venv);
+    }
     if !py.exists() {
         let sys = find_python()?;
         emit_progress(app, kind, 0.83, "Creating local Python environment…");

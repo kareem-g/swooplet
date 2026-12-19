@@ -24,7 +24,7 @@ const DC: &str = "org.gnome.Mutter.DisplayConfig";
 /// How long the stream lives after the phone stops asking.
 const IDLE: Duration = Duration::from_secs(8);
 /// Frames are encoded at most this often; the phone asks about as often.
-const FRAME_EVERY: Duration = Duration::from_millis(66);
+const FRAME_EVERY: Duration = Duration::from_millis(80);
 
 #[derive(Clone)]
 struct Frame {
@@ -433,14 +433,14 @@ fn offsets(fmt: VideoFormat) -> Option<(usize, usize, usize)> {
         _ => None,
     }
 }
-/// Bilinear downscale of 4-byte pixels to an RGB picture at most 1440 wide.
+/// Bilinear downscale of 4-byte pixels to an RGB picture at most 1920 wide.
 fn convert(data: &[u8], w: u32, h: u32, stride: i32, fmt: VideoFormat) -> Option<Picture> {
     let (ro, go, bo) = offsets(fmt)?;
     if w == 0 || h == 0 {
         return None;
     }
     let stride = if stride > 0 { stride as usize } else { (w * 4) as usize };
-    let out_w = w.min(1440);
+    let out_w = w.min(1920);
     let out_h = ((h as u64 * out_w as u64) / w as u64).max(1) as u32;
     let mut rgb = vec![0u8; (out_w * out_h * 3) as usize];
     let (sx, sy) = (w as f32 / out_w as f32, h as f32 / out_h as f32);
@@ -554,7 +554,7 @@ fn pipewire(node: u32, display: &Display, generation: u64) -> End {
                     eprintln!("[cast] black frame ignored ({}x{})", picture.w, picture.h);
                     return;
                 }
-                if let Ok(jpeg) = picture.jpeg_at(60) {
+                if let Ok(jpeg) = picture.jpeg_at(74) {
                     s.last_encode = Some(Instant::now());
                     s.last_hash = hash;
                     s.encoded += 1;

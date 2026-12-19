@@ -3,6 +3,7 @@ pub mod apps;
 pub mod cast;
 pub mod ax;
 pub mod keys;
+pub mod media;
 pub mod picture;
 pub mod portal;
 pub mod x;
@@ -139,7 +140,7 @@ pub fn glimpse_live(r: Rect, masks: &[Rect]) -> Option<String> {
     let part = p.cut(cx, cy, cw, ch);
     Some(base64(&part.jpeg().ok()?))
 }
-/// A live picture of the whole screen for the phone (JPEG), the same as the Mac sends: at most 1440 wide.
+/// A live picture of the whole screen for the phone (JPEG), the same as the Mac sends: at most 1920 wide.
 /// X11 reads it straight; on Wayland the desktop's own screenshot door is used, so the person is asked as usual.
 pub fn glance(want: &str) -> Result<Vec<u8>, String> {
     // Empty want = main display, always.
@@ -163,9 +164,9 @@ pub fn glance(want: &str) -> Result<Vec<u8>, String> {
         Some([x, y, w, h]) => p.cut(x.max(0) as usize, y.max(0) as usize, w as usize, h as usize),
         None => p,
     };
-    let w = p.w.min(1440);
+    let w = p.w.min(1920);
     let h = (p.h * w / p.w.max(1)).max(1);
-    p.resize(w, h).jpeg_at(60)
+    p.resize(w, h).jpeg_at(74)
 }
 /// A display id is where it sits and how big it is: "1920,0,2560,1440".
 pub fn parse_display(id: &str) -> Option<[i64; 4]> {
@@ -263,6 +264,7 @@ pub struct Linux {
     /// was not ready at autostart must not blind the app forever.
     ax: RefCell<Result<Ax, String>>,
     ax_tried: Cell<Option<Instant>>,
+    ax_checked: Cell<Option<Instant>>,
     x: Option<X>,
     /// XWayland connection for window titles only, even on Wayland:
     /// Chrome tabs name themselves there when accessibility cannot.
@@ -293,10 +295,20 @@ impl Linux {
             x::tidy_up();
             x::follow();
         }
-        Linux { wayland, beside: RefCell::default(), field: RefCell::default(), sel_all: Cell::default(), given: Cell::new(false), ax: RefCell::new(Ax::new()), ax_tried: Cell::new(Some(Instant::now())), x: if wayland { None } else { X::new().ok() }, xtitle: X::new().ok(), portal: RefCell::default(), memory: folder.join("desktop-permission"), aside, front: RefCell::default(), window: RefCell::default(), places: RefCell::default(), menus: RefCell::default(), opening: RefCell::default(), place: RefCell::default(), all: apps::installed() }
+        Linux { wayland, beside: RefCell::default(), field: RefCell::default(), sel_all: Cell::default(), given: Cell::new(false), ax: RefCell::new(Ax::new()), ax_tried: Cell::new(Some(Instant::now())), ax_checked: Cell::new(None), x: if wayland { None } else { X::new().ok() }, xtitle: X::new().ok(), portal: RefCell::default(), memory: folder.join("desktop-permission"), aside, front: RefCell::default(), window: RefCell::default(), places: RefCell::default(), menus: RefCell::default(), opening: RefCell::default(), place: RefCell::default(), all: apps::installed() }
     }
-    /// Retry the accessibility connection if it failed earlier (throttled).
+    /// Retry the accessibility connection if it was down or the accessibility
+    /// bus restarted (the socket path stays the same, the connection does not).
     fn heal_ax(&self) {
+        if self.ax_checked.get().is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
+            self.ax_checked.set(Some(Instant::now()));
+            let alive = self.ax.try_borrow().ok().and_then(|a| a.as_ref().ok().map(|ax| ax.alive())).unwrap_or(false);
+            if !alive && self.ax.try_borrow().is_ok_and(|a| a.is_ok()) {
+                if let Ok(mut slot) = self.ax.try_borrow_mut() {
+                    *slot = Err("the accessibility bus restarted".into());
+                }
+            }
+        }
         let dead = self.ax.try_borrow().is_ok_and(|a| a.is_err());
         if dead && self.ax_tried.get().is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             self.ax_tried.set(Some(Instant::now()));
@@ -312,11 +324,28 @@ impl Linux {
         }
     }
     fn ahead(&self, ax: &Ax) -> Option<(Node, Node)> {
-        let x = self.x.as_ref()?;
-        let front = x.front()?;
-        let pid = x.pid(front);
-        let title = x.title(front);
-        ax.front(pid, (!title.trim().is_empty()).then_some(title.as_str()))
+        // On Wayland `x` is absent, but the XWayland connection `xtitle`
+        // still names the focused X11 window (Chrome, terminals, Electron).
+        let x = self.x.as_ref().or(self.xtitle.as_ref());
+        if let Some(x) = x {
+            if let Some(front) = x.front() {
+                let pid = x.pid(front);
+                let title = x.title(front);
+                return ax.front(pid, (!title.trim().is_empty()).then_some(title.as_str()));
+            }
+            // Swooplet's own popup has the focus: keep the app that was in
+            // front before it opened instead of guessing another one.
+            if x.active().is_some_and(|w| x.pid(w) == Some(std::process::id())) {
+                return None;
+            }
+        }
+        // On X11 we know whether another window is in front; never guess
+        // a different app when the front one does not speak accessibility.
+        if self.x.is_some() {
+            return None;
+        }
+        // Native Wayland window in front: let accessibility report its active window.
+        ax.front(None, None)
     }
     /// Waits for the window of a program that was just started, so that the next step does not land in the old one.
     fn wait_for_opened(&self, go: &dyn Fn() -> bool) -> Option<u32> {
@@ -493,9 +522,33 @@ impl Linux {
         match self.ahead(ax) {
             Some(f) => *old = Some(f),
             // another program is in front that does not say what is in it: then only looking helps
-            None if self.x.as_ref().is_some_and(|x| x.front().is_some()) => *old = None,
-            None if old.as_ref().is_some_and(|f| ax.gone(&f.1)) => *old = None,
-            None => {}
+            None if self.x.as_ref().or(self.xtitle.as_ref()).is_some_and(|x| x.front().is_some()) => *old = None,
+            None => {
+                if old.as_ref().is_some_and(|f| ax.gone(&f.1)) {
+                    *old = None;
+                }
+                // Swooplet's own popup (or no active X window) is in front:
+                // keep/find the topmost other program window by the X stacking
+                // order so perception still reads the person's app while the
+                // pill has focus. Never guess if accessibility cannot name it.
+                if old.is_none() {
+                    if let Some(x) = self.x.as_ref().or(self.xtitle.as_ref()) {
+                        let ws = x.windows();
+                        if std::env::var_os("SWOOPLET_TRACE").is_some() {
+                            eprintln!("[note] own/none active; other windows {:?}", ws.iter().map(|w| (*w, x.pid(*w), x.title(*w))).collect::<Vec<_>>());
+                        }
+                        for w in ws.into_iter().rev() {
+                            let Some(pid) = x.pid(w) else { continue };
+                            let title = x.title(w);
+                            if let Some(f) = ax.window(pid, &title).or_else(|| ax.front(Some(pid), (!title.is_empty()).then_some(title.as_str()))) {
+                                if std::env::var_os("SWOOPLET_TRACE").is_some() { eprintln!("[note] picked pid {pid} {title:?} -> app {}", ax.names(&f.0)); }
+                                *old = Some(f);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
         old.clone()
     }
@@ -613,7 +666,11 @@ impl Linux {
         if !s.apps.contains(&s.app) && s.all_apps.contains(&s.app) {
             s.apps.insert(0, s.app.clone());
         }
-        let ax::Read { found, bars, sheet, place } = ax.read(&window, self.start(&app), Duration::from_millis(900));
+        let ax::Read { mut found, bars, sheet, place } = ax.read(&window, self.start(&app), Duration::from_millis(900));
+        // Keep the window's tabs at the top of the list, then its address bar
+        // and the rest in tree order: browser tab strips otherwise come after
+        // helper buttons of the tab strip.
+        found.sort_by_key(|f| u8::from(f.role != "tab"));
         s.sheet = sheet;
         *self.place.borrow_mut() = place;
         let mut places = self.places.borrow_mut();
@@ -685,25 +742,11 @@ impl Linux {
     /// a part of it. The live cast frame answers first; a portal
     /// screenshot is the fallback, retried once for a fresh frame.
     pub fn shot(&self, part: Option<[f64; 4]>, w: u32, h: u32, own: &[Rect]) -> Result<String, String> {
-        if self.x.is_none() && cast::available() {
-            let area = self.view_area();
-            if let Some(pic) = cast::picture("") {
-                if !pic.looks_black() {
-                    let pic = match part {
-                        Some([x, y, pw, ph]) => {
-                            let kx = pic.w as f64 / area.w.max(1.0);
-                            let ky = pic.h as f64 / area.h.max(1.0);
-                            pic.cut((x * kx).max(0.0) as usize, (y * ky).max(0.0) as usize, (pw * kx).max(1.0) as usize, (ph * ky).max(1.0) as usize)
-                        }
-                        None => pic,
-                    };
-                    return Ok(base64(&pic.resize(w.max(1) as usize, h.max(1) as usize).jpeg()?));
-                }
-                eprintln!("[shot] cast frame black; falling back to screenshot");
-            } else {
-                eprintln!("[shot] no cast frame; falling back to screenshot");
-            }
-        }
+        // Prefer a fresh screenshot with Swooplet's own windows stepped aside.
+        // The pill/card can overlap page controls (a cookie banner at the
+        // bottom, for example); masking over them with older pixels would
+        // garble the page for the vision model. The live cast frame is only
+        // the fallback when no fresh screenshot can be taken.
         let mut last = String::new();
         for attempt in 0..2 {
             match self.picture_of(part, own, true) {
@@ -715,6 +758,39 @@ impl Linux {
             }
             eprintln!("[shot] attempt {attempt} failed: {last}");
             std::thread::sleep(Duration::from_millis(250));
+        }
+        if self.x.is_none() && cast::available() {
+            let area = self.view_area();
+            if let Some(pic) = cast::picture("") {
+                if !pic.looks_black() {
+                    let mut pic = pic;
+                    // The cast frame shows the whole composited display, so
+                    // mask Swooplet's own windows out of it just like the
+                    // screenshot path does. Without this the model reads its
+                    // own blocker card/pill as a popup on the page.
+                    let kx = pic.w as f64 / area.w.max(1.0);
+                    let ky = pic.h as f64 / area.h.max(1.0);
+                    for o in own {
+                        let x = ((o.x - area.x) * kx).round() as i64;
+                        let y = ((o.y - area.y) * ky).round() as i64;
+                        let ow = (o.w * kx).round().max(1.0) as i64;
+                        let oh = (o.h * ky).round().max(1.0) as i64;
+                        if x < pic.w as i64 && y < pic.h as i64 && x + ow > 0 && y + oh > 0 {
+                            pic.cover(x, y, ow, oh);
+                        }
+                    }
+                    let pic = match part {
+                        Some([x, y, pw, ph]) => {
+                            pic.cut((x * kx).max(0.0) as usize, (y * ky).max(0.0) as usize, (pw * kx).max(1.0) as usize, (ph * ky).max(1.0) as usize)
+                        }
+                        None => pic,
+                    };
+                    return Ok(base64(&pic.resize(w.max(1) as usize, h.max(1) as usize).jpeg()?));
+                }
+                eprintln!("[shot] cast frame black; falling back to screenshot");
+            } else {
+                eprintln!("[shot] no cast frame; falling back to screenshot");
+            }
         }
         Err(format!("I can't see the screen right now ({last})"))
     }
@@ -828,6 +904,12 @@ impl Linux {
     }
     /// Goes to a cell of a spreadsheet and looks whether it got there, so that nothing is ever written into the wrong one.
     /// None: the program has no box that can be read for this. Then its keys have to do.
+    /// Play, pause or stop the video or music on the desktop through MPRIS.
+    pub fn media(&self, action: &str) -> Result<(), String> {
+        let (name, status) = media::control(action)?;
+        eprintln!("[media] {action} -> {name} ({status})");
+        Ok(())
+    }
     pub fn cell(&self, keys: &str, cell: &str) -> Option<Result<(), String>> {
         self.heal_ax();
         let ax_ref = self.ax.borrow();
@@ -931,8 +1013,16 @@ impl Linux {
                     return Ok(());
                 }
                 // Already running on Wayland: focus its window, never launch it
-                // again (Chromium would open a new tab instead of switching).
+                // again (Chromium would open a new tab in another profile).
                 if self.x.is_none() {
+                    if let Some(x) = self.xtitle.as_ref().or(self.x.as_ref()) {
+                        if let Some(w) = x.window_of(|n| app.is(n)) {
+                            eprintln!("[open] {} already running; focusing existing window", app.name);
+                            x.activate(w);
+                            std::thread::sleep(Duration::from_millis(300));
+                            return Ok(());
+                        }
+                    }
                     if let Some((a, w)) = ax.and_then(|ax| ax.app_window(&app.name)) {
                         eprintln!("[open] {} already running; focusing its window", app.name);
                         ax.unwrap().focus(&w);
@@ -955,6 +1045,19 @@ impl Linux {
                 if ok { Ok(()) } else { Err("The menu did not open".into()) }
             }
             Act::Click(how, spot) => {
+                // On a Wayland session with Chrome on XWayland, XTest drives
+                // the real active Chrome window directly and avoids the
+                // portal permission prompt; keep portal for native Wayland.
+                if self.x.is_none() && std::env::var_os("SWOOPLET_XTEST").is_some() {
+                    if let (Some(x), Spot::At(px, py)) = (self.xtitle.as_ref(), spot) {
+                        let a = self.view_area();
+                        x.go(a.x + *px, a.y + *py)?;
+                        let b = match how { How::Right => 3, _ => 1 };
+                        x.button(b, true)?;
+                        x.button(b, false)?;
+                        return Ok(());
+                    }
+                }
                 if let Spot::Row(r) = spot {
                     let ax = ax.ok_or("I can't see that right now")?;
                     let (n, _) = self.node(r.id).ok_or("I lost sight of that")?;
@@ -985,6 +1088,24 @@ impl Linux {
                 self.free(a).and_then(|_| self.free(b))?;
                 self.there(|h| h.drag(a, b))
             }
+            Act::Scroll(way, by) if self.x.is_none() && std::env::var_os("SWOOPLET_XTEST").is_some() => {
+                // XTest wheel over the existing window: works even when the
+                // browser address bar still has keyboard focus and avoids a
+                // portal remote-desktop prompt during scripted/XWayland runs.
+                let x = self.xtitle.as_ref().ok_or("There is no window to scroll")?;
+                let a = self.view_area();
+                x.go(a.x + a.w * 0.5, a.y + a.h * 0.5)?;
+                let (b, count) = if *by == 0 {
+                    (if way == "top" { 4u8 } else { 5u8 }, 120u32)
+                } else {
+                    (match way.as_str() { "up" => 4u8, "down" => 5u8, "left" => 6u8, _ => 7u8 }, *by)
+                };
+                for _ in 0..count {
+                    x.button(b, true)?;
+                    x.button(b, false)?;
+                }
+                Ok(())
+            }
             Act::Scroll(way, 0) => self.there(|h| h.press(if way == "top" { "ctrl+home" } else { "ctrl+end" })),
             Act::Scroll(way, by) => {
                 let middle = self.x.as_ref().zip(*self.window.borrow()).and_then(|(x, w)| x.rect(w)).map(|r| r.middle()).map(|(x, y)| (x - self.corner().0, y - self.corner().1));
@@ -1001,6 +1122,13 @@ impl Linux {
                 let n = self.field.borrow().clone().or_else(only).ok_or("Which field? Say \"click\" and its name first")?;
                 if ax.insert(&n, t) { Ok(()) } else { Err("This field can't be filled in the background on Wayland".into()) }
             }
+            Act::Type(t, soft) if self.x.is_none() && std::env::var_os("SWOOPLET_XTEST").is_some() => {
+                if let Some(x) = self.xtitle.as_ref() {
+                    x.write(t, *soft)?;
+                    return Ok(());
+                }
+                self.there(|h| h.write(t, *soft))
+            }
             Act::Type(t, soft) => self.there(|h| h.write(t, *soft)),
             Act::Key(k, n) if is_select_all(k) && ax.is_none_or(|a| !self.select_all_verified(a)) => {
                 // The keyboard is not verified to be in a text field, so
@@ -1009,6 +1137,14 @@ impl Linux {
                 // and say why nothing was selected.
                 self.clear_page_selection();
                 Err("I did not select all: no text field has the keyboard, so that would have selected the whole page. Click the field first".into())
+            }
+            Act::Key(k, n) if self.x.is_none() && std::env::var_os("SWOOPLET_XTEST").is_some() => {
+                if let Some(x) = self.xtitle.as_ref() {
+                    let (hold, main) = keys::combination(k).ok_or(format!("I don't know the key {k}"))?;
+                    for _ in 0..*n { x.press(&hold, main)?; }
+                    return Ok(());
+                }
+                self.there(|h| (0..*n).try_for_each(|_| h.press(k)))
             }
             Act::Key(k, n) => self.there(|h| (0..*n).try_for_each(|_| h.press(k))),
             Act::Set(r, v) => self.set(ax.ok_or("I can't see that right now")?, r, v),

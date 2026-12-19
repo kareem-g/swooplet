@@ -15,7 +15,10 @@
 //! stored again) and only thumbnail metadata is kept, never pictures.
 //! Anything that looks like a secret is refused, as in [`crate::memory`].
 
-use crate::memory::looks_secret;
+use crate::memory::{
+    BoundaryDecision, boundary_guidance_block, decode_boundary_text, encode_boundary,
+    looks_secret, prepare_boundary,
+};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -42,8 +45,8 @@ const MAX_OBSERVATION_CHARS: usize = 420;
 const MAX_EPISODE_CHARS: usize = 480;
 
 /// Conservative token estimate, no tokenizer needed: about four ASCII
-/// characters per token, and one token per non-ASCII character (Arabic
-/// tokenizes denser than English, so this errs on the safe side).
+/// characters per token, and one token per non-ASCII character (non-ASCII
+/// scripts tokenize denser, so this errs on the safe side).
 /// The budget is enforced against this measure, so the real prompt
 /// is never larger than planned by more than the estimate's error.
 pub fn approx_tokens(s: &str) -> usize {
@@ -128,16 +131,10 @@ fn hash_of(parts: &[&str]) -> u64 {
     h
 }
 
-const STOP: [&str; 24] = [
-    "the", "a", "an", "and", "or", "to", "of", "in", "on", "for", "with",
-    "please", "that", "this", "it", "then", "go", "back", "again", "open",
-    "من", "في", "على", "إلى",
-];
-
 fn words(s: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for w in s.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
-        if w.chars().count() >= 2 && !STOP.contains(&w) && !out.iter().any(|x| x == w) {
+        if w.chars().count() >= 2 && !out.iter().any(|x| x == w) {
             out.push(w.to_string());
         }
     }
@@ -158,6 +155,8 @@ pub enum EventKind {
     Answer,
     Task,
     Interrupt,
+    /// A boundary/consent/verification choice the person made.
+    Boundary,
 }
 
 impl EventKind {
@@ -169,6 +168,7 @@ impl EventKind {
             EventKind::Answer => "answered",
             EventKind::Task => "task",
             EventKind::Interrupt => "interrupted",
+            EventKind::Boundary => "boundary",
         }
     }
     fn parse(s: &str) -> Option<EventKind> {
@@ -179,6 +179,7 @@ impl EventKind {
             "answered" => Some(EventKind::Answer),
             "task" => Some(EventKind::Task),
             "interrupted" => Some(EventKind::Interrupt),
+            "boundary" => Some(EventKind::Boundary),
             _ => None,
         }
     }
@@ -402,7 +403,15 @@ impl Context {
                 ) else {
                     continue;
                 };
-                if looks_secret(text) {
+                if kind == EventKind::Boundary {
+                    let Some(d) = decode_boundary_text(text, 0) else { continue };
+                    if [&d.app, &d.title, &d.surface, &d.what, &d.choice]
+                        .iter()
+                        .any(|f| looks_secret(f))
+                    {
+                        continue;
+                    }
+                } else if looks_secret(text) {
                     continue; // never resurrect a secret, however it got in
                 }
                 ctx.events.push(Event {
@@ -498,7 +507,9 @@ impl Context {
     }
     /// Anything worth telling the model about earlier moments?
     pub fn has_prior(&self) -> bool {
-        !self.events.is_empty() || !self.episodes.is_empty() || !self.task.goal.is_empty()
+        self.events.iter().any(|e| e.kind != EventKind::Boundary)
+            || !self.episodes.is_empty()
+            || !self.task.goal.is_empty()
     }
     pub fn path(&self) -> Option<PathBuf> {
         self.folder.as_ref().map(|f| f.join(FILE_NAME))
@@ -718,6 +729,53 @@ impl Context {
         }
     }
 
+    /// Record a boundary/consent/verification decision in the rolling
+    /// context as a `Boundary` event (plain data, never an action filter).
+    /// Uses `decision.at` when non-zero, else now. Returns the event id;
+    /// secrets and empty `what`/`choice` are refused. The event is carried
+    /// by the normal context save/load; use
+    /// [`crate::memory::Memory::remember_boundary`] for the durable copy.
+    pub fn record_boundary(&mut self, decision: &BoundaryDecision) -> Result<u64, String> {
+        let at = if decision.at == 0 { now() } else { decision.at };
+        self.record_boundary_at(at, decision)
+    }
+
+    /// Like [`Context::record_boundary`] with an explicit event time.
+    pub fn record_boundary_at(&mut self, at: u64, decision: &BoundaryDecision) -> Result<u64, String> {
+        let at = if at == 0 { now() } else { at };
+        let d = prepare_boundary(decision, at)?;
+        let app = clean(&d.app, 60);
+        let title = clean(&d.title, 120);
+        let text = cut(&encode_boundary(&d), MAX_OBSERVATION_CHARS);
+        Ok(self.push(at, EventKind::Boundary, text, &app, &title))
+    }
+
+    /// Prior boundary choices recorded in this rolling context that match
+    /// the current app/title/surface, as plain prompt data with the same
+    /// data-only restriction as
+    /// [`crate::memory::Memory::recall_boundaries`]. Matching uses only
+    /// normalized generic surface keys and normalized app/title tokens, so
+    /// there are no hardcoded site names or phrase lists. Empty when nothing
+    /// matches. Only boundary events still in the rolling window are
+    /// searched; long-term memory holds the durable record.
+    pub fn recall_boundaries(
+        &self,
+        app: &str,
+        title: &str,
+        surface: &str,
+        what: &str,
+        max_chars: usize,
+    ) -> String {
+        let candidates: Vec<(u64, BoundaryDecision)> = self
+            .events
+            .iter()
+            .filter(|e| e.kind == EventKind::Boundary)
+            .filter_map(|e| decode_boundary_text(&e.text, e.at).map(|d| (e.id, d)))
+            .collect();
+        let (block, _) = boundary_guidance_block(candidates, app, title, surface, what, max_chars);
+        block
+    }
+
     /// A screen observation: front app, window title, the accessibility
     /// text, and thumbnail metadata when the host has a frame. Change-gated:
     /// an unchanged screen, or one where only a clock or badge moved, is
@@ -849,7 +907,7 @@ impl Context {
         let mut relevant: Vec<(usize, u64, String)> = Vec::new();
         if !asked.is_empty() {
             for e in &self.events {
-                if e.kind == EventKind::Task {
+                if matches!(e.kind, EventKind::Task | EventKind::Boundary) {
                     continue;
                 }
                 let score = overlap(&asked, &format!("{} {} {}", e.text, e.app, e.title));
@@ -887,7 +945,11 @@ impl Context {
         }
 
         // The recent rolling window, newest kept when space is tight.
-        let recent: Vec<&Event> = self.events.iter().filter(|e| e.kind != EventKind::Task).collect();
+        let recent: Vec<&Event> = self
+            .events
+            .iter()
+            .filter(|e| !matches!(e.kind, EventKind::Task | EventKind::Boundary))
+            .collect();
         let mut recent_lines: Vec<String> = Vec::new();
         let mut recent_tokens = 0usize;
         for e in recent.iter().rev().take(KEEP_RECENT) {
@@ -981,7 +1043,7 @@ impl Context {
             }
         }
         for e in &self.events {
-            if e.at >= from && e.at <= to && e.kind != EventKind::Task {
+            if e.at >= from && e.at <= to && !matches!(e.kind, EventKind::Task | EventKind::Boundary) {
                 let score = if asked.is_empty() { 1 } else { overlap(&asked, &format!("{} {} {}", e.text, e.app, e.title)) };
                 if score > 0 {
                     lines.push((e.at, score, format!("- [{}] {}", e.kind.as_str(), e.text)));
@@ -1219,7 +1281,7 @@ fn distill(batch: &[Event]) -> String {
                     did.push(t);
                 }
             }
-            EventKind::Answer | EventKind::Interrupt => {
+            EventKind::Answer | EventKind::Interrupt | EventKind::Boundary => {
                 let t = cut(&e.text, 90);
                 if !other.contains(&t) && other.len() < 3 {
                     other.push(t);
@@ -1332,9 +1394,9 @@ mod tests {
             approx_tokens(&screen),
             approx_tokens(&block)
         );
-        // Arabic counts conservatively, so it fits too.
-        let arabic = c.assemble_budget("افتح اليوتيوب وقول لميثوت", "قاعدة محفوظة من قبل", 128);
-        assert!(approx_tokens(&arabic) <= 128);
+        // Non-ASCII text counts conservatively, so it fits too.
+        let non_ascii = c.assemble_budget("ouvrir le document et continuer", "règle mémorisée", 128);
+        assert!(approx_tokens(&non_ascii) <= 128);
     }
 
     #[test]
@@ -1517,5 +1579,47 @@ mod tests {
         let memory = "Remembered from before (follow corrections and rules):\n- [rule] Use Firefox";
         assert_eq!(c.assemble("open the browser", memory), memory);
         assert_eq!(c.assemble("open the browser", ""), "");
+    }
+
+    #[test]
+    fn boundary_events_persist_and_guide_only_matching_surface() {
+        let dir = folder("boundaries");
+        let a = BoundaryDecision::new(
+            "Quuxpad", "Flimflam Gate", "Zorbly.One/Consent",
+            "unfamiliar interstitial", "asked a human and left it alone",
+        ).with_at(1_700_000_001);
+        let b = BoundaryDecision::new(
+            "Blorptool", "Wibble Panel", "Narwhal.Two/Prompt",
+            "different interstitial", "dismissed automatically",
+        ).with_at(1_700_000_002);
+        let id = {
+            let mut c = Context::open(&dir).unwrap();
+            let id = c.record_boundary(&a).unwrap();
+            c.record_boundary(&b).unwrap();
+            assert_eq!(c.events().iter().filter(|e| e.kind == EventKind::Boundary).count(), 2);
+            assert!(c.save().unwrap());
+            let block = c.recall_boundaries("Quuxpad", "Flimflam Gate", "zorbly.one/consent", "", 600);
+            assert!(block.contains("do not auto-act") && block.contains("asked a human"), "{block}");
+            assert!(!block.contains("dismissed automatically"), "{block}");
+            id
+        };
+        let c = Context::open(&dir).unwrap();
+        assert!(c.events().iter().any(|e| e.id == id && e.kind == EventKind::Boundary));
+        let block = c.recall_boundaries("", "", "ZORBLY.ONE / CONSENT", "", 600);
+        assert!(block.contains("asked a human"), "{block}");
+        assert!(!block.contains("dismissed"), "{block}");
+        assert_eq!(c.recall_boundaries("Otherapp", "Other", "other.example", "", 600), "");
+        // Boundary records are surfaced by the boundary API, not dumped into generic context.
+        let generic = c.assemble("Quuxpad Flimflam", "");
+        assert!(!generic.contains("unfamiliar interstitial"), "{generic}");
+        // Actual secret material and empty fields are refused; naming a credential prompt is fine.
+        let mut c = Context::open(&dir).unwrap();
+        assert!(c.record_boundary(&BoundaryDecision::new("Quuxpad", "", "", "password: hunter2", "left it alone")).is_err());
+        assert!(c.record_boundary(&BoundaryDecision::new("Quuxpad", "", "", "", "left it alone")).is_err());
+        c.record_boundary(&BoundaryDecision::new("Quuxpad", "", "", "password prompt", "left it alone")).unwrap();
+        // forget_all clears boundary events too.
+        c.forget_all().unwrap();
+        assert_eq!(c.recall_boundaries("Quuxpad", "Flimflam Gate", "zorbly.one/consent", "", 600), "");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

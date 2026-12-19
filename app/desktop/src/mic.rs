@@ -20,6 +20,11 @@ pub enum Order {
     Long,
     /// the app makes a sound itself
     Deaf(Duration),
+    /// the app's own voice is playing: duck the microphone when echo
+    /// cancellation is unavailable, do not mute it, so the person can talk over it
+    Echo(Duration),
+    /// the app's own voice stopped: stop ducking right away
+    Hush,
     Sound(Vec<f32>),
     Broken(String),
 }
@@ -67,8 +72,13 @@ impl Slower {
     }
 }
 
-fn open(orders: &Sender<Order>) -> Result<(cpal::Stream, u32), String> {
-    let device = cpal::default_host().default_input_device().ok_or("I can't find a microphone. You can still type")?;
+/// True for the audio device name or id of the echo-cancelled microphone.
+fn echo_cancel_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("echo_cancel") || name.contains("echo-cancel") || name.contains("swooplet_echo")
+}
+
+fn open_device(device: &cpal::Device, orders: &Sender<Order>) -> Result<(cpal::Stream, u32), String> {
     let closed = |e: cpal::Error| {
         eprintln!("microphone: {e}");
         "The microphone does not open. You can still type".to_string()
@@ -103,6 +113,27 @@ fn open(orders: &Sender<Order>) -> Result<(cpal::Stream, u32), String> {
     Ok((stream, rate))
 }
 
+/// Opens the echo-cancelled virtual source when present, else the default microphone.
+/// Returns whether echo cancellation is active on the stream.
+fn open(orders: &Sender<Order>) -> Result<(cpal::Stream, u32, bool), String> {
+    let host = cpal::default_host();
+    let echo_device = host.input_devices().ok().and_then(|mut devices| {
+        devices.find(|device| {
+            let id = device.id().map(|id| id.id().to_string()).unwrap_or_default();
+            let name = device.description().map(|desc| desc.name().to_string()).unwrap_or_default();
+            echo_cancel_name(&id) || echo_cancel_name(&name)
+        })
+    });
+    if let Some(device) = echo_device {
+        match open_device(&device, orders) {
+            Ok((stream, rate)) => return Ok((stream, rate, true)),
+            Err(e) => eprintln!("[mic] echo-cancelled microphone did not open ({e}); trying the default microphone"),
+        }
+    }
+    let device = host.default_input_device().ok_or("I can't find a microphone. You can still type")?;
+    open_device(&device, orders).map(|(stream, rate)| (stream, rate, false))
+}
+
 /// For tests: with SWOOPLET_EAR set there is no microphone, and `--hear FILE` plays a sound file into the ears instead.
 pub fn pretend() -> bool {
     cfg!(debug_assertions) && std::env::var_os("SWOOPLET_EAR").is_some()
@@ -126,51 +157,74 @@ pub fn play(file: &str, to: Sender<Order>) {
 /// Runs until the app ends. `tx` is the sending side of `orders`.
 pub fn run(tx: Sender<Order>, orders: Receiver<Order>, news: impl Fn(News)) {
     let mut ears = Ears::default();
-    let mut mic: Option<(Option<cpal::Stream>, Slower)> = None;
+    let mut mic: Option<(Option<cpal::Stream>, Slower, bool)> = None;
     let mut sound: Vec<i16> = vec![];
     let mut deaf = Instant::now();
+    let mut echo = Instant::now();
     let mut sent = None; // what the live words know
     for o in orders {
         match o {
             Order::On if mic.is_none() => {
                 ears.reset();
                 sound.clear();
-                match if pretend() { Ok((None, 16000)) } else { open(&tx).map(|(s, rate)| (Some(s), rate)) } {
-                    Ok((s, rate)) => mic = Some((s, Slower::new(rate))),
+                let opened = if pretend() { Ok((None, 16000, false)) } else { open(&tx).map(|(s, rate, aec)| (Some(s), rate, aec)) };
+                match opened {
+                    Ok((s, rate, aec)) => mic = Some((s, Slower::new(rate), aec)),
                     Err(e) => news(News::Trouble(e)),
                 }
             }
-            Order::On => {}
+            Order::On => {
+                // Real stream already open between turns: start a fresh
+                // sentence without reopening the microphone.
+                ears.reset();
+                sound.clear();
+            }
             Order::Away => {
                 ears.reset();
                 sound.clear();
-                mic = Some((None, Slower::new(16000)));
+                mic = Some((None, Slower::new(16000), false));
             }
             Order::Off => {
                 mic = None;
                 ears.reset();
+                sound.clear();
             }
             Order::Finish => {
-                mic = None;
+                // Keep a real microphone stream open between turns so full
+                // duplex listening does not pay the reopen delay; Order::Off
+                // still closes it. Virtual (phone/pretend) streams close as before.
+                let real = matches!(&mic, Some((Some(_), _, _)));
+                sound.clear();
                 if let Some(h) = ears.finish() {
                     news(News::Heard(h));
+                }
+                sent = None;
+                if !real {
+                    mic = None;
                 }
             }
             Order::Used(turn, to) => ears.used(turn, to),
             Order::Forget => ears.reset(),
             Order::Long => ears.long = true,
             Order::Deaf(t) => deaf = deaf.max(Instant::now() + t),
+            Order::Echo(t) => echo = echo.max(Instant::now() + t),
+            Order::Hush => echo = Instant::now(),
             Order::Broken(e) => {
                 mic = None;
                 news(News::Trouble(format!("The microphone stopped: {e}")));
             }
             Order::Sound(x) => {
-                let Some((_, slower)) = &mut mic else { continue };
+                let Some((_, slower, aec)) = &mut mic else { continue };
                 slower.feed(&x, &mut sound);
                 while sound.len() >= PIECE {
                     let mut piece: Vec<i16> = sound.drain(..PIECE).collect();
-                    if Instant::now() < deaf {
+                    let now = Instant::now();
+                    if now < deaf {
                         piece.fill(0);
+                    } else if now < echo && !*aec {
+                        // Without echo cancellation, own voice through the
+                        // speakers is ducked; a person talking over it still passes.
+                        for x in &mut piece { *x = (*x as f32 * 0.16) as i16; }
                     }
                     let heard = ears.feed(&piece);
                     news(News::Level(ears.level));
@@ -192,6 +246,22 @@ pub fn run(tx: Sender<Order>, orders: Receiver<Order>, news: impl Fn(News)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selects_echo_cancel_device_names() {
+        for name in [
+            "swooplet_echo_cancel",
+            "echo-cancel-source",
+            "Echo-Cancel Source",
+            "Swooplet echo-cancelled microphone",
+            "swooplet_echo_cancel_sink",
+        ] {
+            assert!(echo_cancel_name(name), "{name}");
+        }
+        for name in ["pulse", "default", "Built-in Audio Analog Stereo", "alsa_input.pci-0000_05_00.6.analog-stereo", "USB Microphone"] {
+            assert!(!echo_cancel_name(name), "{name}");
+        }
+    }
+
     #[test]
     fn slower_keeps_voices_and_drops_whistles() {
         for rate in [44100u32, 48000, 16000, 96000] {

@@ -282,19 +282,6 @@ pub enum Action {
     Later,
     Skip,
 }
-/// What the person said to an update alert, by voice or typing. Only whole,
-/// short answers count, so a normal command is never stolen.
-pub fn spoken(text: &str) -> Option<Action> {
-    let t = text.trim().trim_matches(|c: char| " .!?؟،,".contains(c)).to_lowercase();
-    let t = t.replace('ّ', "").replace('ً', "").replace('ٌ', "").replace('ٍ', "");
-    match t.as_str() {
-        "update" | "update now" | "yes update" | "install" | "install it" | "حدث" | "حدّث" | "تحديث" | "حدث الان" | "حدث الآن" | "نعم حدث" => Some(Action::Update),
-        "later" | "remind me later" | "not now" | "لاحقا" | "لاحقاً" | "بعدين" | "مش دلوقتي" => Some(Action::Later),
-        "skip" | "skip this" | "skip this version" | "ignore" | "تخطي" | "تخطى" | "تجاهل" => Some(Action::Skip),
-        _ => None,
-    }
-}
-
 // ---------- reading the sources (pure: fixtures in, offer out) ----------
 
 fn asset_for<'a>(assets: &'a [Value], platform: &str) -> Option<&'a Value> {
@@ -514,7 +501,7 @@ pub fn differs(offer: &Offer, dir: &Path) -> bool {
 // ---------- downloading: resume, verify, only then use ----------
 
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(15))).http_status_as_error(false).build().into()
+    ureq::Agent::config_builder().ip_family(ureq::config::IpFamily::Ipv4Only).timeout_connect(Some(Duration::from_secs(15))).http_status_as_error(false).build().into()
 }
 
 /// Downloads one file into `dir`, resuming a `.part` left by an earlier try.
@@ -802,11 +789,6 @@ mod tests {
         assert_eq!(decide(&o, &s, 100 + 86_401), Decision::Alert, "later means tomorrow, not never");
         s.skipped.push(o.key());
         assert_eq!(decide(&o, &s, i64::MAX / 2), Decision::Skipped);
-        assert_eq!(spoken("update"), Some(Action::Update));
-        assert_eq!(spoken("Later."), Some(Action::Later));
-        assert_eq!(spoken("تخطي"), Some(Action::Skip));
-        assert_eq!(spoken("حدث الآن"), Some(Action::Update));
-        assert_eq!(spoken("update my spreadsheet"), None, "normal commands are not stolen");
     }
 
     #[test]

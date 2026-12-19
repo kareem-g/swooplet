@@ -59,7 +59,32 @@ impl App {
         self.run(true)
     }
     fn run(&self, behind: bool) -> Result<(), String> {
-        let quiet = |c: &mut Command| if behind { c.env("DESKTOP_STARTUP_ID", format!("swooplet-{}_TIME0", std::process::id())) } else { c }.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        let quiet = |c: &mut Command| {
+            let c = if behind { c.env("DESKTOP_STARTUP_ID", format!("swooplet-{}_TIME0", std::process::id())) } else { c };
+            c.env("ACCESSIBILITY_ENABLED", "1").env("GNOME_ACCESSIBILITY", "1").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+        };
+        // A browser must use the person's real profile/session, not any
+        // separate XDG folder the app itself was given for its config.
+        let quiet_browser = |c: &mut Command| {
+            let c = c.env_remove("XDG_CONFIG_HOME").env_remove("XDG_DATA_HOME").env_remove("XDG_CACHE_HOME");
+            let c = if behind { c.env("DESKTOP_STARTUP_ID", format!("swooplet-{}_TIME0", std::process::id())) } else { c };
+            c.env("ACCESSIBILITY_ENABLED", "1").env("GNOME_ACCESSIBILITY", "1").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+        };
+        // Chromium-based browsers only expose their page controls and tab
+        // strip to AT-SPI when started with accessibility forced on. Without
+        // this, a browser launched by Swooplet is a blank accessibility window.
+        let lower = format!("{} {} {}", self.id, self.name, self.exec).to_lowercase();
+        let chromium = ["chrome", "chromium", "brave", "vivaldi", "microsoft-edge"].iter().any(|b| lower.contains(b));
+        if chromium {
+            let parts = words(&self.exec);
+            let (first, rest) = parts.split_first().ok_or(format!("{} does not open", self.name))?;
+            let rest: Vec<String> = rest.iter().filter(|a| !a.starts_with('%')).cloned().collect();
+            let mut cmd = Command::new(first);
+            cmd.args(&rest).arg("--force-renderer-accessibility");
+            let mut child = quiet_browser(&mut cmd).map_err(|e| format!("{} does not open: {e}", self.name))?;
+            std::thread::spawn(move || child.wait());
+            return Ok(());
+        }
         let wait = quiet(Command::new("gio").arg("launch").arg(&self.file)).and_then(|mut c| c.wait());
         if wait.is_ok_and(|s| s.success()) {
             return Ok(());

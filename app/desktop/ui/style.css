@@ -3,7 +3,7 @@
 :root {
   color-scheme: light dark;
   --ink: light-dark(#0d0d0d, #fff);
-  --soft: light-dark(rgb(13 13 13 / 0.56), rgb(255 255 255 / 0.66));
+  --soft: light-dark(rgb(13 13 13 / 0.60), rgb(255 255 255 / 0.70));
   --fill: light-dark(rgb(0 0 0 / 0.07), rgb(255 255 255 / 0.15));
   --fill-strong: light-dark(rgb(0 0 0 / 0.13), rgb(255 255 255 / 0.25));
   --solid: light-dark(#0d0d0d, #fff);
@@ -15,7 +15,7 @@
 * { box-sizing: border-box; }
 html, body {
   margin: 0; height: 100%; background: transparent; overflow: hidden; cursor: default; user-select: none; -webkit-user-select: none;
-  color: var(--ink); font: 450 15px/1.35 -apple-system, "Segoe UI Variable Text", "Segoe UI", "Adwaita Sans", Cantarell, system-ui, sans-serif; letter-spacing: -0.005em; -webkit-font-smoothing: antialiased;
+  color: var(--ink); font: 500 16px/1.4 -apple-system, "Segoe UI Variable Text", "Segoe UI", "Adwaita Sans", Cantarell, system-ui, sans-serif; -webkit-font-smoothing: antialiased;
 }
 html.liquid { --edge: 18px; }
 html.liquid body { padding: var(--edge); }
@@ -125,8 +125,12 @@ html.pen body { cursor: crosshair; background: rgb(0 0 0 / 0.02); touch-action: 
 
 /* blocker card: why it stopped and real choices; persists until answered */
 #blocked { display: grid; gap: 10px; margin-top: 6px; }
-#blocked h2 { margin: 0; font-size: 17px; font-weight: 650; }
-#blocked p { margin: 0; color: var(--soft); overflow-wrap: anywhere; }
-#blocked .acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
-#blocked .acts button { min-height: 34px; padding: 0 16px; background: var(--fill); font-size: 14px; font-weight: 550; }
+#blocked h2 { margin: 0; font-size: 17px; font-weight: 650; color: var(--warn); }
+#blocked p { margin: 0; color: var(--ink); font-size: 15px; line-height: 1.45; overflow-wrap: anywhere; }
+#blocked .acts { display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; margin-top: 2px; }
+#blocked .acts button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; max-width: 100%; min-height: 38px; padding: 8px 16px; background: var(--fill); font-size: 14px; font-weight: 550; line-height: 1.25; white-space: normal; text-align: center; overflow-wrap: anywhere; }
+#blocked .acts button::before { content: attr(data-n) "."; color: var(--soft); font-weight: 600; font-variant-numeric: tabular-nums; flex: none; }
+#blocked .acts button:hover { background: var(--fill-strong); }
 #blocked .acts .go { background: var(--solid); color: var(--on-solid); }
+#blocked .acts .go::before { color: inherit; opacity: .7; }
+#blocked .acts button:disabled { opacity: .55; }

@@ -17,7 +17,7 @@ pub struct Settings {
     pub url: String,
     /// ask before deleting, sending, buying or publishing
     pub careful: bool,
-    /// language for safety confirmations ("ar", "tr", "de", …); empty is English
+    /// optional language tag for safety confirmations; empty: model default
     pub language: String,
     /// only show what would happen
     pub practice: bool,

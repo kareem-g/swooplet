@@ -26,7 +26,10 @@ pub struct CursorEvent {
     pub rect: Option<Rect>,
     /// The target's own name, verbatim ("Save", "حفظ"). Never typed text.
     pub name: String,
-    pub lang: String, // "en" | "ar" — the language of the person's command
+    /// Optional explicit label supplied by the harness (already in the person's words).
+    pub label: String,
+    /// Opaque language tag of the running command, when the harness provides one.
+    pub lang: String,
     pub background: bool, // working beside the person: ghost styling
     pub ghost_enabled: bool,
     pub seq: u64,
@@ -34,11 +37,11 @@ pub struct CursorEvent {
 
 impl CursorEvent {
     pub fn new(kind: &'static str, seq: u64) -> Self {
-        CursorEvent { kind, at: None, rect: None, name: String::new(), lang: "en".into(), background: false, ghost_enabled: true, seq }
+        CursorEvent { kind, at: None, rect: None, name: String::new(), label: String::new(), lang: String::new(), background: false, ghost_enabled: true, seq }
     }
 
-    /// Wire shape for the overlay windows. `label` is left to the renderer,
-    /// which owns the words (cursor-core.js WORDS) — one place to localise.
+    /// Wire shape for the overlay windows. The renderer shows `label` when the
+    /// harness supplied one, else the dynamic target name; no built-in word table.
     pub fn json(&self) -> Value {
         let mut v = json!({
             "kind": self.kind,
@@ -48,6 +51,9 @@ impl CursorEvent {
             "ghostEnabled": self.ghost_enabled,
             "seq": self.seq,
         });
+        if !self.label.is_empty() {
+            v["label"] = json!(self.label);
+        }
         if let Some((x, y)) = self.at {
             v["x"] = json!(x);
             v["y"] = json!(y);
@@ -82,18 +88,6 @@ impl CursorEvent {
         }
         v
     }
-}
-
-/// The language of a command, for the label chip: Arabic script wins,
-/// else the settings language, else English. Mirrors cursor-core.js langOf.
-pub fn lang_of(text: &str, settings_lang: &str) -> String {
-    if text.chars().any(|c| ('\u{0600}'..='\u{06ff}').contains(&c) || ('\u{0750}'..='\u{077f}').contains(&c) || ('\u{08a0}'..='\u{08ff}').contains(&c)) {
-        return "ar".into();
-    }
-    if settings_lang == "ar" || settings_lang == "en" {
-        return settings_lang.into();
-    }
-    "en".into()
 }
 
 /// What an action looks like as a cursor event, before coordinates are known.
@@ -240,13 +234,17 @@ mod tests {
     }
 
     #[test]
-    fn row_name_and_language() {
+    fn row_name_and_explicit_label() {
         let row = Row { id: 3, role: "button", name: "حفظ".into(), value: String::new(), same: 0 };
         let e = for_act(&Act::Click(How::Click, Spot::Row(row)), 1, at(10.0, 10.0)).unwrap();
         assert_eq!(e.name, "حفظ");
-        assert_eq!(lang_of("افتح الكروم", "en"), "ar");
-        assert_eq!(lang_of("open chrome", "ar"), "ar");
-        assert_eq!(lang_of("open chrome", ""), "en");
+        let mut e = CursorEvent::new("click", 2);
+        e.label = "dynamic label".into();
+        e.lang = "xx".into();
+        let v = e.json();
+        assert_eq!(v["label"], "dynamic label");
+        assert_eq!(v["lang"], "xx");
+        assert_eq!(CursorEvent::new("click", 3).label, "");
     }
 
     #[test]

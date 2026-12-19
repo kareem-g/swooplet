@@ -56,10 +56,13 @@ pub struct Computer {
     pub seen: std::cell::Cell<Option<Seen>>,
     /// language of the running command, so the cursor's one chip speaks it
     lang: std::cell::RefCell<String>,
+    /// pointer position just after our last action: if it moves away from
+    /// this without us acting, the person took over (OpenSkydive takeover).
+    own_cursor: std::cell::Cell<Option<(f64, f64)>>,
 }
 impl Computer {
     pub fn new(app: AppHandle) -> Self {
-        Computer { native: native::Native::new(app.clone()), app, seen: Default::default(), lang: Default::default() }
+        Computer { native: native::Native::new(app.clone()), app, seen: Default::default(), lang: Default::default(), own_cursor: Default::default() }
     }
     /// Remembers the app in front, just before the popup opens.
     pub fn note(&self) {
@@ -108,13 +111,41 @@ impl Host for Computer {
             if let Some(mut e) = crate::cursor::for_act(a, seq, resolve) {
                 let set = self.app.state::<crate::App>().set();
                 let lang = self.lang.borrow().clone();
-                e.lang = if lang.is_empty() { crate::cursor::lang_of("", &set.language) } else { lang };
+                // Language is supplied by the harness or the person's settings,
+                // never guessed from the command's script/words.
+                e.lang = if lang.is_empty() { set.language.clone() } else { lang };
                 e.background = set.background;
                 e.ghost_enabled = set.agent_cursor_ghost;
                 crate::cursor_event(&self.app, &e);
             }
         }
-        self.native.act(a)
+        let r = self.native.act(a);
+        self.own_cursor.set(Some(self.native.mouse()));
+        r
+    }
+    fn frame_key(&self) -> Option<u64> {
+        // Cheap fingerprint of the frame the live capture lane last produced:
+        // used to verify closed-loop feedback without another screenshot.
+        #[cfg(target_os = "linux")]
+        if swooplet_linux::wayland() && swooplet_linux::cast::available() {
+            if let Some(jpeg) = swooplet_linux::cast::glance("") {
+                let mut h: u64 = 0xcbf29ce484222325;
+                for b in jpeg {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                return Some(h);
+            }
+        }
+        None
+    }
+    fn human_took_over(&self) -> bool {
+        let Some((x, y)) = self.own_cursor.get() else { return false };
+        let (mx, my) = self.native.mouse();
+        (mx - x).hypot(my - y) > 12.0
+    }
+    fn media(&self, action: &str) -> Result<(), String> {
+        self.native.media(action)
     }
     #[cfg(target_os = "linux")]
     fn cell(&self, keys: &str, cell: &str) -> Option<Result<(), String>> {
@@ -126,6 +157,8 @@ impl Host for Computer {
         self.native.begin(beside, self.seen.take());
         #[cfg(not(target_os = "linux"))]
         self.native.begin(beside);
+        // A new task starts with the pointer where the person left it.
+        self.own_cursor.set(Some(self.native.mouse()));
     }
     fn end(&self) {
         crate::cursor_event(&self.app, &crate::cursor::CursorEvent::new("hide", next_seq()));

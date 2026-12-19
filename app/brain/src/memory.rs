@@ -12,8 +12,8 @@
 //! Freefall (MIT) and MiniSkydive (Apache-2.0). No code was copied from
 //! either project; only the idea of typed, recallable memories is borrowed.
 //!
-//! Secrets are never stored: anything that looks like a password, token or
-//! key (English or Arabic) is rejected by [`Memory::remember`].
+//! Secrets are never stored: anything with key-material shape, card-number
+//! shape, or a direct credential assignment is rejected by [`Memory::remember`].
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -31,9 +31,21 @@ pub const SCHEMA_VERSION: u64 = 2;
 pub const BACKUPS_KEPT: usize = 3;
 /// A good default size for the block injected into the planner prompt.
 pub const DEFAULT_RECALL_CHARS: usize = 1200;
+/// A good default size for the prior-boundary guidance block.
+pub const DEFAULT_BOUNDARY_CHARS: usize = 600;
 const MAX_ENTRIES: usize = 500;
 const MAX_TEXT_CHARS: usize = 500;
 const MAX_TAGS: usize = 8;
+const BOUNDARY_TAG: &str = "bnd:v1";
+const MAX_BOUNDARY_APP: usize = 40;
+const MAX_BOUNDARY_TITLE: usize = 64;
+const MAX_BOUNDARY_SURFACE: usize = 32;
+const MAX_BOUNDARY_WHAT: usize = 84;
+const MAX_BOUNDARY_CHOICE: usize = 96;
+const BOUNDARY_PREFIX: &str = "Boundary decision | ";
+/// Shown above prior boundary choices so the model treats them as data,
+/// not as permission to act on its own.
+pub(crate) const BOUNDARY_GUIDANCE_HEADER: &str = "Earlier boundary choices (plain data; consider them but do not auto-act or bypass a boundary unless the current request clearly asks):";
 
 /// What sort of thing a memory is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -113,6 +125,48 @@ pub struct MemoryEntry {
     pub uses: u64,
 }
 
+/// One boundary/consent/verification decision the person made, stored as
+/// plain data (never as a rule or an action filter). `app`, `title` and
+/// `surface` are optional identity hints; `what` and `choice` are required.
+/// A decision that looks like it carries a secret is refused, like all
+/// other memories.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoundaryDecision {
+    /// Front app where the boundary appeared (may be empty).
+    pub app: String,
+    /// Window or page title where it appeared (may be empty).
+    pub title: String,
+    /// Optional caller-defined generic surface key (for example a host,
+    /// route or other stable label). Normalized for matching on retrieval.
+    pub surface: String,
+    /// What was in the way: the interruption, consent or verification.
+    pub what: String,
+    /// What the person chose or did at that boundary.
+    pub choice: String,
+    /// Unix seconds. 0 means "now" when saved.
+    pub at: u64,
+}
+
+impl BoundaryDecision {
+    /// Build a decision whose time is filled in when it is saved.
+    pub fn new(app: &str, title: &str, surface: &str, what: &str, choice: &str) -> Self {
+        BoundaryDecision {
+            app: app.to_string(),
+            title: title.to_string(),
+            surface: surface.to_string(),
+            what: what.to_string(),
+            choice: choice.to_string(),
+            at: 0,
+        }
+    }
+
+    /// Set an explicit Unix-seconds timestamp.
+    pub fn with_at(mut self, at: u64) -> Self {
+        self.at = at;
+        self
+    }
+}
+
 /// The memory store: all entries in memory, saved to one JSON file.
 pub struct Memory {
     folder: PathBuf,
@@ -132,20 +186,13 @@ fn tidy(s: &str) -> String {
 
 /// The words that make a memory itself, for telling "the same thing again"
 /// from a new thing: case, spacing and end punctuation do not matter, nor
-/// does the "(before, it wrongly did: ...)" a correction carries, nor a
-/// leading "no," / "remember that" the person happened to say it with.
+/// does the "(before, it wrongly did: ...)" a correction carries.
 fn memory_key(text: &str) -> String {
     let mut t = tidy(text).to_lowercase();
     if let Some(at) = t.find(" (before, it wrongly did:") {
         t.truncate(at);
     }
-    for pre in ["remember that ", "remember ", "no, ", "nope, ", "لا، ", "افتكر ان ", "افتكر "] {
-        if let Some(rest) = t.strip_prefix(pre) {
-            t = rest.to_string();
-            break;
-        }
-    }
-    t.trim_end_matches(['.', '!', '?', '؟', ' ']).to_string()
+    t.trim_matches(|c: char| !c.is_alphanumeric()).to_string()
 }
 fn same_memory(a: &str, b: &str) -> bool {
     !memory_key(a).is_empty() && memory_key(a) == memory_key(b)
@@ -159,21 +206,22 @@ fn cut(s: &str, most: usize) -> String {
     }
 }
 
-/// True when the text looks like it carries a secret. Deliberately strict:
-/// even "never ask for my password" is refused, so a real secret can never
-/// slip in phrased as a rule.
-pub fn looks_secret(text: &str) -> bool {
-    let low = text.to_lowercase();
-    const WORDS: [&str; 24] = [
-        "password", "passwd", "passcode", "passphrase", "secret", "token",
-        "api key", "api_key", "apikey", "private key", "access key",
-        "auth key", "bearer ", "credential", "pin is", "pin:", "pin code",
-        "كلمة السر", "كلمة المرور", "الباسورد", "الرقم السري",
-        "المفتاح السري", "كود سري", "رمز سري",
-    ];
-    if WORDS.iter().any(|w| low.contains(w)) {
-        return true;
-    }
+fn dimension_like(t: &str) -> bool {
+    let lower = t.to_ascii_lowercase();
+    matches!(lower.split_once('x'), Some((a, b))
+        if !a.is_empty() && !b.is_empty()
+            && a.chars().all(|c| c.is_ascii_digit())
+            && b.chars().all(|c| c.is_ascii_digit()))
+}
+fn credential_token(value: &str) -> bool {
+    let t = value.trim_matches(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'));
+    let digits = t.chars().filter(|c| c.is_ascii_digit()).count();
+    let alpha = t.chars().any(|c| c.is_ascii_alphabetic());
+    t.len() >= 4 && digits > 0 && alpha && !dimension_like(t)
+}
+/// True for the shapes that carry a key, card number, token value, or a
+/// direct `label: value` / `label=value` assignment, regardless of wording.
+fn has_secret_material(low: &str) -> bool {
     // Well-known key shapes, wherever they appear.
     const PREFIXES: [&str; 9] = [
         "sk-", "ghp_", "gho_", "github_pat_", "akia", "xoxb-", "xoxp-",
@@ -184,8 +232,16 @@ pub fn looks_secret(text: &str) -> bool {
         if PREFIXES.iter().any(|p| word.starts_with(p)) && word.len() >= 12 {
             return true;
         }
+        // A compact token mixing letters and digits is credential-like.
+        if (6..24).contains(&word.len())
+            && !dimension_like(word)
+            && word.chars().all(|c| c.is_ascii_alphanumeric())
+            && word.chars().any(|c| c.is_ascii_digit())
+            && word.chars().any(|c| c.is_ascii_alphabetic())
+        {
+            return true;
+        }
         // A long unbroken mix of letters and digits is a key, not a word.
-        // (Plain long words and plain long numbers stay allowed.)
         if word.len() >= 24
             && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
             && word.chars().any(|c| c.is_ascii_digit())
@@ -195,23 +251,52 @@ pub fn looks_secret(text: &str) -> bool {
         }
     }
     // Card-like runs of digits, with or without spaces/dashes between groups.
-    let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
-    let only_card_chars = text.chars().all(|c| c.is_ascii_digit() || c == ' ' || c == '-');
-    only_card_chars && (13..=19).contains(&digits.len())
+    let digits: String = low.chars().filter(|c| c.is_ascii_digit()).collect();
+    let only_card_chars = low.chars().all(|c| c.is_ascii_digit() || c == ' ' || c == '-');
+    if only_card_chars && (13..=19).contains(&digits.len()) {
+        return true;
+    }
+    // `label: value` or `label=value` assignments with a credential-shaped token.
+    let tokens: Vec<&str> = low.split_whitespace().collect();
+    for (i, tok) in tokens.iter().enumerate() {
+        let tok = tok.trim_matches(|c: char| !(c.is_alphanumeric() || c == ':' || c == '=' || c == '_' || c == '-'));
+        if let Some(lhs) = tok.strip_suffix(':') {
+            let value = tokens.get(i + 1).copied().unwrap_or("");
+            if !lhs.is_empty()
+                && lhs.chars().any(|c| c.is_alphanumeric())
+                && credential_token(value)
+            {
+                return true;
+            }
+        }
+        if let Some((lhs, rhs)) = tok.split_once('=') {
+            if !lhs.is_empty()
+                && lhs.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+                && credential_token(rhs)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
-const STOP: [&str; 28] = [
-    "the", "a", "an", "and", "or", "to", "of", "in", "on", "for", "with",
-    "please", "i", "you", "my", "me", "it", "this", "that", "is", "are",
-    "do", "don", "t", "من", "في", "على", "إلى",
-];
+/// True when the text carries a secret.
+pub fn looks_secret(text: &str) -> bool {
+    has_secret_material(&text.to_lowercase())
+}
+
+/// A boundary record is a description of a prompt and a chosen option, not a
+/// credential store. Ordinary descriptions such as "password prompt" are
+/// allowed; actual key shapes, card numbers and assignments are refused.
+fn boundary_looks_secret(text: &str) -> bool {
+    has_secret_material(&text.to_lowercase())
+}
 
 fn words(s: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    // Arabic forms (ة/ه, ى/ي, diacritics, digits) meet in the middle, so a
-    // rule learned from one phrasing is recalled by another.
-    for w in crate::words::normalize_arabic(&s.to_lowercase()).split(|c: char| !c.is_alphanumeric()) {
-        if w.chars().count() >= 2 && !STOP.contains(&w) && !out.iter().any(|x| x == w) {
+    for w in s.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
+        if w.chars().count() >= 2 && !out.iter().any(|x| x == w) {
             out.push(w.to_string());
         }
     }
@@ -224,6 +309,220 @@ fn same_word(a: &str, b: &str) -> bool {
     a == b
         || (a.chars().count() >= 4 && b.starts_with(a))
         || (b.chars().count() >= 4 && a.starts_with(b))
+}
+
+fn is_boundary_entry(e: &MemoryEntry) -> bool {
+    e.tags.iter().any(|t| t == BOUNDARY_TAG)
+}
+
+fn boundary_field(s: &str, most: usize) -> String {
+    cut(&tidy(s).replace('|', "/"), most)
+}
+
+/// Normalize a generic caller surface key (case, punctuation) into one
+/// stable token for matching, without any site-name table.
+pub(crate) fn boundary_surface_key(surface: &str) -> String {
+    let low = surface.to_lowercase();
+    let mut key = String::new();
+    for part in low.split(|c: char| !c.is_alphanumeric()) {
+        if part.is_empty() {
+            continue;
+        }
+        if !key.is_empty() {
+            key.push('-');
+        }
+        key.push_str(part);
+    }
+    cut(&key, 32)
+}
+
+fn shared_tokens(a: &[String], b: &[String]) -> usize {
+    a.iter().filter(|w| b.iter().any(|x| x == *w)).count()
+}
+
+/// Trim, validate and timestamp one boundary decision before it is encoded.
+pub(crate) fn prepare_boundary(decision: &BoundaryDecision, at: u64) -> Result<BoundaryDecision, String> {
+    let what = tidy(&decision.what);
+    let choice = tidy(&decision.choice);
+    if what.is_empty() || choice.is_empty() {
+        return Err("a boundary needs both what was in the way and the person's choice".to_string());
+    }
+    let app = tidy(&decision.app);
+    let title = tidy(&decision.title);
+    let surface = tidy(&decision.surface);
+    for field in [&app, &title, &surface, &what, &choice] {
+        if boundary_looks_secret(field) {
+            return Err("that looks like a secret, so it was not saved".to_string());
+        }
+    }
+    Ok(BoundaryDecision {
+        app,
+        title,
+        surface,
+        what,
+        choice,
+        at: if at == 0 { now() } else { at },
+    })
+}
+
+/// Encode a decision into the normal memory text field so existing
+/// storage, dedup, checksum and backup recovery keep working unchanged.
+pub(crate) fn encode_boundary(d: &BoundaryDecision) -> String {
+    format!(
+        "{BOUNDARY_PREFIX}app={} | title={} | surface={} | what={} | choice={} | at={}",
+        boundary_field(&d.app, MAX_BOUNDARY_APP),
+        boundary_field(&d.title, MAX_BOUNDARY_TITLE),
+        boundary_field(&d.surface, MAX_BOUNDARY_SURFACE),
+        boundary_field(&d.what, MAX_BOUNDARY_WHAT),
+        boundary_field(&d.choice, MAX_BOUNDARY_CHOICE),
+        d.at,
+    )
+}
+
+/// Decode one stored boundary decision; None for anything malformed.
+pub(crate) fn decode_boundary_text(text: &str, fallback_at: u64) -> Option<BoundaryDecision> {
+    let rest = text.strip_prefix(BOUNDARY_PREFIX)?;
+    let mut d = BoundaryDecision::default();
+    let mut any = false;
+    for part in rest.split(" | ") {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "app" => { d.app = value.to_string(); any = true; }
+            "title" => { d.title = value.to_string(); any = true; }
+            "surface" => { d.surface = value.to_string(); any = true; }
+            "what" => { d.what = value.to_string(); any = true; }
+            "choice" => { d.choice = value.to_string(); any = true; }
+            "at" => { d.at = value.parse().unwrap_or(0); }
+            _ => {}
+        }
+    }
+    if !any || d.what.is_empty() || d.choice.is_empty() {
+        return None;
+    }
+    if d.at == 0 {
+        d.at = fallback_at;
+    }
+    Some(d)
+}
+
+/// How relevant a stored decision is for the current surface. Matching uses
+/// only normalized generic surface keys and normalized app/title tokens.
+/// Two explicit, different surface keys never cross-match by title alone.
+pub(crate) fn boundary_match_score(d: &BoundaryDecision, app: &str, title: &str, surface: &str) -> usize {
+    let q_surface = boundary_surface_key(surface);
+    let d_surface = boundary_surface_key(&d.surface);
+    let surface_exact = !q_surface.is_empty() && q_surface == d_surface;
+    let app_overlap = shared_tokens(&words(app), &words(&d.app));
+    let mut q_tokens = words(title);
+    for t in words(surface) {
+        if !q_tokens.contains(&t) {
+            q_tokens.push(t);
+        }
+    }
+    let mut d_tokens = words(&d.title);
+    for t in words(&d.surface) {
+        if !d_tokens.contains(&t) {
+            d_tokens.push(t);
+        }
+    }
+    let title_overlap = shared_tokens(&q_tokens, &d_tokens);
+    if !q_surface.is_empty() && !d_surface.is_empty() && !surface_exact {
+        return 0;
+    }
+    usize::from(surface_exact) * 6 + app_overlap * 3 + title_overlap
+}
+
+pub(crate) fn boundary_what_overlap(d: &BoundaryDecision, what: &str) -> usize {
+    let asked = words(what);
+    if asked.is_empty() {
+        return 0;
+    }
+    let have = words(&d.what);
+    asked.iter().filter(|w| have.iter().any(|x| x == *w)).count()
+}
+
+pub(crate) fn boundary_prompt_line(d: &BoundaryDecision) -> String {
+    let mut place = String::new();
+    if !d.app.is_empty() {
+        place.push_str(&d.app);
+    }
+    if !d.title.is_empty() {
+        if !place.is_empty() {
+            place.push_str(" / ");
+        }
+        place.push_str(&d.title);
+    }
+    if !d.surface.is_empty() {
+        if !place.is_empty() {
+            place.push_str(" / ");
+        }
+        place.push_str("surface: ");
+        place.push_str(&d.surface);
+    }
+    if place.is_empty() {
+        place.push_str("unknown surface");
+    }
+    format!("- On {place}: {} -> person chose: {}", d.what, d.choice)
+}
+
+/// Rank already-recorded decisions for a query and assemble the bounded
+/// plain-prompt block. Returns the block and the memory/event ids that fit.
+pub(crate) fn boundary_guidance_block(
+    mut candidates: Vec<(u64, BoundaryDecision)>,
+    app: &str,
+    title: &str,
+    surface: &str,
+    what: &str,
+    max_chars: usize,
+) -> (String, Vec<u64>) {
+    if max_chars == 0 || BOUNDARY_GUIDANCE_HEADER.chars().count() >= max_chars {
+        return (String::new(), Vec::new());
+    }
+    let mut ranked: Vec<((usize, usize, u64), u64, BoundaryDecision)> = Vec::new();
+    for (id, d) in candidates.drain(..) {
+        let score = boundary_match_score(&d, app, title, surface);
+        if score == 0 {
+            continue;
+        }
+        let rank = (score, boundary_what_overlap(&d, what), d.at);
+        ranked.push((rank, id, d));
+    }
+    if ranked.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    ranked.sort_by(|a, b| {
+        b.0.0.cmp(&a.0.0)
+            .then(b.0.1.cmp(&a.0.1))
+            .then(b.0.2.cmp(&a.0.2))
+            .then(a.1.cmp(&b.1))
+    });
+    let mut block = BOUNDARY_GUIDANCE_HEADER.to_string();
+    let mut used_ids: Vec<u64> = Vec::new();
+    let mut seen_lines: Vec<String> = Vec::new();
+    for (_, id, d) in ranked {
+        let line = format!("\n{}", boundary_prompt_line(&d));
+        if seen_lines.contains(&line) {
+            continue;
+        }
+        if block.chars().count() + line.chars().count() <= max_chars {
+            block.push_str(&line);
+            seen_lines.push(line);
+            used_ids.push(id);
+        } else if used_ids.is_empty() {
+            let room = max_chars.saturating_sub(block.chars().count());
+            if room > 16 {
+                block.push_str(&cut(&line, room));
+                used_ids.push(id);
+            }
+            break;
+        }
+    }
+    if used_ids.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    (block, used_ids)
 }
 
 
@@ -267,7 +566,21 @@ fn parse(raw: &str) -> Result<(Vec<MemoryEntry>, u64, bool), String> {
                 item["text"].as_str(),
             ) else { continue };
             let text = cut(&tidy(text), MAX_TEXT_CHARS);
-            if text.is_empty() || looks_secret(&text) || entries.iter().any(|e| e.id == id) {
+            let raw_tags: Vec<&str> = item["tags"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|t| t.as_str()).collect())
+                .unwrap_or_default();
+            let boundary = raw_tags.iter().any(|t| *t == BOUNDARY_TAG);
+            let safe = if boundary {
+                decode_boundary_text(&text, 0).is_some_and(|d| {
+                    ![&d.app, &d.title, &d.surface, &d.what, &d.choice]
+                        .iter()
+                        .any(|f| boundary_looks_secret(f))
+                })
+            } else {
+                !looks_secret(&text)
+            };
+            if text.is_empty() || !safe || entries.iter().any(|e| e.id == id) {
                 continue;
             }
             let mut tags: Vec<String> = Vec::new();
@@ -530,7 +843,17 @@ impl Memory {
         if text.is_empty() {
             return Err("nothing to remember".to_string());
         }
-        if looks_secret(&text) || tags.iter().any(|t| looks_secret(t)) {
+        if tags.iter().any(|t| looks_secret(t)) {
+            return Err("that looks like a secret, so it was not remembered".to_string());
+        }
+        if tags.iter().any(|t| *t == BOUNDARY_TAG) {
+            let Some(d) = decode_boundary_text(&text, now()) else {
+                return Err("that boundary record is not valid".to_string());
+            };
+            if [&d.app, &d.title, &d.surface, &d.what, &d.choice].iter().any(|f| boundary_looks_secret(f)) {
+                return Err("that looks like a secret, so it was not remembered".to_string());
+            }
+        } else if looks_secret(&text) {
             return Err("that looks like a secret, so it was not remembered".to_string());
         }
         let mut clean_tags: Vec<String> = Vec::new();
@@ -617,8 +940,14 @@ impl Memory {
         }
         let asked = words(query);
         let at = now();
+        let is_lesson = |e: &MemoryEntry| e.tags.iter().any(|t| t == "lesson");
         let mut ranked: Vec<(f64, usize)> = Vec::new();
         for (i, e) in self.entries.iter().enumerate() {
+            // Boundary decisions are structured data with their own
+            // restricted guidance API; keep them out of generic recall.
+            if is_boundary_entry(e) {
+                continue;
+            }
             let mut overlap = 0.0;
             for tag in &e.tags {
                 if words(tag).iter().any(|t| asked.iter().any(|q| same_word(q, t))) {
@@ -640,7 +969,7 @@ impl Memory {
             // Failure lessons are useful when the query touches them, but must
             // not crowd out the person's actual rules/preferences forever:
             // they rank below an equally relevant normal memory.
-            let failure_penalty = if e.text.contains("it failed:") { 0.9 } else { 0.0 };
+            let failure_penalty = if is_lesson(e) { 0.9 } else { 0.0 };
             let score = overlap
                 + e.kind.weight()
                 - failure_penalty
@@ -664,7 +993,7 @@ impl Memory {
         let mut failures_used = 0usize;
         for (_, i) in ranked {
             let e = &self.entries[i];
-            if e.text.contains("it failed:") {
+            if is_lesson(e) {
                 if failures_used >= 2 {
                     continue; // standing rules/preferences and fresh procedures win
                 }
@@ -703,36 +1032,17 @@ impl Memory {
         block
     }
 
-    /// Learn on its own, with no "remember that" needed. `said` is what
-    /// the person said, `did` is what Swooplet had just done (may be
-    /// empty). A correction ("no, use Firefox", "always ask first",
-    /// "لا، مش كده") is stored as a [`Kind::Correction`], a plain
-    /// preference ("I prefer the main display") as a
-    /// [`Kind::Preference`], and its id is returned; anything else
-    /// stores nothing and `None` comes back. The same correction said
-    /// again merges into the one entry, even when what it wrongly did
-    /// before was different. A secret is quietly dropped, never stored.
+    /// Learn from an explicit correction. `said` is what the person said,
+    /// `did` what Swooplet had just done. Both are required; questions,
+    /// one-token utterances and secrets are ignored. The same correction
+    /// said again merges into the one entry.
     pub fn learn_from_correction(&mut self, said: &str, did: &str) -> Result<Option<u64>, String> {
-        let said = tidy(said);
-        let kind = if sounds_like_correction(&said) {
-            Kind::Correction
-        } else if sounds_like_preference(&said) {
-            Kind::Preference
-        } else {
-            return Ok(None);
-        };
-        // Not a lesson: a stop phrase, a bare yes/no, or a question.
-        let low = said.to_lowercase();
-        let words = said.split_whitespace().count();
-        let arabic = said.chars().any(|c| ('\u{600}'..='\u{6ff}').contains(&c));
+        let (said, did) = (tidy(said), tidy(did));
         if self.paused
             || said.is_empty()
-            || said.ends_with('?')
-            || said.ends_with('؟')
-            || words < if arabic { 2 } else { 3 }
-            || ["never mind", "no wait", "forget it", "stop", "cancel", "no", "yes", "لا", "خلاص"]
-                .iter()
-                .any(|stop| low.trim_end_matches(['.', '!']) == *stop)
+            || did.is_empty()
+            || said.split_whitespace().count() < 2
+            || said.trim_end().ends_with('?')
         {
             return Ok(None);
         }
@@ -745,77 +1055,53 @@ impl Memory {
         {
             return Ok(Some(self.remember(kind, &text, &[]).unwrap_or(id)));
         }
-        let did = tidy(did);
-        let text = if did.is_empty() || kind == Kind::Preference {
-            said.clone()
-        } else {
-            format!("{said} (before, it wrongly did: {})", cut(&did, 160))
-        };
-        match self.remember(kind, &text, &[]) {
+        let text = format!("{said} (before, it wrongly did: {})", cut(&did, 160));
+        match self.remember(Kind::Correction, &text, &[]) {
             Ok(id) => Ok(Some(id)),
             Err(e) if e.contains("secret") => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    /// Learn from a failure so the same failure is not repeated
-    /// (the Freefall/MiniSkydive "Computer Memory" loop): what was
-    /// asked, why it failed, and a concrete next-time hint, stored as
-    /// a standing correction the planner recalls before retrying.
-    /// Repeating the identical failure merges and counts as a use.
+    /// Learn from a failure so the same failure is not repeated: what was
+    /// asked, why it failed, and a concrete next-time hint, stored as a
+    /// correction the planner recalls before retrying. Repeating the
+    /// identical failure merges and counts as a use.
     pub fn learn_from_failure(&mut self, said: &str, why: &str, did: &[String]) -> Result<Option<u64>, String> {
         let (said, why) = (tidy(said), tidy(why));
         if said.is_empty() || why.is_empty() {
             return Ok(None);
         }
-        let low = format!("{} {}", said.to_lowercase(), why.to_lowercase());
-        let hint = if low.contains("captcha") {
-            "stop and tell the person a captcha is in the way with a Continue option; never solve or bypass it; after they clear it, resume the same task at its checkpoint"
-        } else if low.contains("waiting for the person") || low.contains("blocked") || low.contains("in the way") || low.contains("options:") {
-            "stop with the exact blocker, keep the plan checkpoint, wait for the person's choice, and resume the remaining steps only"
-        } else if low.contains("whatsapp") || low.contains("chat") {
-            "switch to the existing WhatsApp window or tab first, verify the chat name, and only then type; do not open a new browser window"
-        } else if low.contains("http") || low.contains("website") || low.contains("site")
-            || low.contains(".com") || low.contains(".org") || low.contains(".net") {
-            "site-open recipe: focus the existing browser window, press Ctrl+L (Cmd+L on Mac) for the address bar, type the URL, press Enter, wait for the load, then verify the page title"
-        } else if ["browser", "chrome", "chromium", "tab", "window", "switch"]
-            .iter().any(|w| low.contains(w)) {
-            "switch to the existing browser window or tab first instead of opening a new one, and verify by the window or tab title"
-        } else if low.contains("can't find") || low.contains("could not find") || low.contains("not there") {
-            "look again and check the windows and tabs that are already open before giving up; verify by title and visible text, not by position"
-        } else {
-            "check what is already open and verify each step, instead of repeating the same attempt"
-        };
-        // Keep the lesson keyed by topic+hint rather than the exact wording,
-        // so the same recurring failure merges (counts as a use) instead of
-        // filling memory with near-duplicates.
-        let mut text = format!("Lesson ({}): when asked \"{}\", it failed: {}. Next time: {hint}.",
-                               topic_tags(&low).first().copied().unwrap_or("general"),
-                               cut(&said, 120), cut(&why, 140));
+        let hint = "check what is already open and the current screen, verify each step, and try a different concrete next step instead of repeating the same attempt";
+        let mut text = format!(
+            "Lesson: when asked \"{}\", it failed: {}. Next time: {hint}.",
+            cut(&said, 120),
+            cut(&why, 140)
+        );
         if !did.is_empty() {
             text.push_str(&format!(" (It had done: {})", cut(&did.join(", "), 120)));
         }
-        match self.remember(Kind::Correction, &text, &topic_tags(&low)) {
+        match self.remember(Kind::Correction, &text, &["lesson"]) {
             Ok(id) => Ok(Some(id)),
             Err(e) if e.contains("secret") => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    /// Learn a proven recipe from a success, so a repeated job starts
-    /// from what already worked. Only for repeatable jobs (opening,
-    /// switching, sending, sites); one-off chatter stores nothing.
+    /// Learn a proven recipe from a success when at least two actions were
+    /// recorded, so a repeated job starts from what already worked.
     pub fn learn_from_success(&mut self, said: &str, did: &[String]) -> Result<Option<u64>, String> {
         let said = tidy(said);
-        let low = said.to_lowercase();
-        const JOBS: [&str; 10] = ["open", "switch", "go to", "send", "play",
-            "fullscreen", "full screen", "website", "site", "tab"];
-        if said.is_empty() || did.is_empty() || !JOBS.iter().any(|w| low.contains(w)) {
+        let useful: Vec<&String> = did.iter().filter(|d| !d.trim().is_empty()).collect();
+        if said.is_empty() || useful.len() < 2 {
             return Ok(None);
         }
-        let text = format!("Recipe that worked for \"{}\": {}.",
-                           cut(&said, 140), cut(&did.join("; "), 240));
-        match self.remember(Kind::Procedure, &text, &topic_tags(&low)) {
+        let text = format!(
+            "Recipe that worked for \"{}\": {}.",
+            cut(&said, 140),
+            cut(&useful.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; "), 240)
+        );
+        match self.remember(Kind::Procedure, &text, &[]) {
             Ok(id) => Ok(Some(id)),
             Err(e) if e.contains("secret") => Ok(None),
             Err(e) => Err(e),
@@ -823,46 +1109,22 @@ impl Memory {
     }
 
     /// Continuous screen learning: notice what app and window the person
-    /// is using and keep a short, privacy-filtered note in memory. Runs
-    /// all day while the app is open; the caller decides when the setting
-    /// or pause is off. Sensitive windows (passwords, banking, sign-in,
-    /// private tabs, captchas) are skipped completely; nothing else is
-    /// captured beyond the app name and cleaned window title.
+    /// is using and keep a short, privacy-filtered note in memory. Secrets
+    /// (key shapes, card numbers, credential assignments) are skipped; no
+    /// hardcoded site or app-name list is consulted. Runs all day while the
+    /// app is open; the caller decides when the setting or pause is off.
     pub fn learn_from_screen(&mut self, app: &str, title: &str) -> Result<Option<u64>, String> {
         if self.paused {
             return Ok(None);
         }
         let clean = |s: &str| tidy(&s.replace('\u{2014}', "-").replace('\u{2013}', "-"));
         let app = clean(app);
-        let mut title = clean(title);
+        let title = clean(title);
         if app.is_empty() && title.is_empty() {
             return Ok(None);
         }
-        if app.to_lowercase().contains("swooplet") || title.to_lowercase().contains("swooplet") {
-            return Ok(None);
-        }
-        // Strip the browser suffix so the same page is one memory.
-        for suffix in [" - Google Chrome", " - Chromium", " - Brave", " - Mozilla Firefox", " - Microsoft Edge", " - Opera", " — Mozilla Firefox", " — Google Chrome"] {
-            if let Some(rest) = title.strip_suffix(suffix) {
-                title = rest.trim().to_string();
-                break;
-            }
-        }
         let low = format!("{} {}", app, title).to_lowercase();
-        if title.is_empty()
-            || title.eq_ignore_ascii_case("about:blank")
-            || title.eq_ignore_ascii_case("new tab")
-            || looks_secret(&low)
-            || [
-                "password", "passcode", "sign in", "signin", "log in", "login", "bank",
-                "checkout", "credit card", "card number", "captcha", "2fa", "two-factor",
-                "verification code", "private browsing", "incognito", "inprivate",
-                "authenticator", "recovery key", "crypto wallet", "seed phrase",
-                "كلمة السر", "كلمه المرور", "تسجيل الدخول", "رمز التحقق", "بطاقة",
-            ]
-            .iter()
-            .any(|w| low.contains(w))
-        {
+        if looks_secret(&low) {
             return Ok(None);
         }
         // Keep a stable short label for the app and page. Repeated
@@ -875,18 +1137,75 @@ impl Memory {
         } else {
             format!("On screen: {app} - {title}")
         };
-        let mut tags: Vec<String> = vec!["screen".into()];
-        if let Some(a) = topic_tags(&app.to_lowercase()).first() {
-            tags.push((*a).to_string());
-        }
-        if let Some(t) = topic_tags(&title.to_lowercase()).first() {
-            if !tags.iter().any(|x| x == t) { tags.push((*t).to_string()); }
-        }
         // Screen memories are episodes: useful for recall ("what was I
         // looking at?") but never standing instructions.
-        let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-        let id = self.remember(Kind::Episode, &text, &tag_refs)?;
+        let id = self.remember(Kind::Episode, &text, &["screen"])?;
         Ok(Some(id))
+    }
+
+    /// Record one boundary/consent/verification decision as plain data,
+    /// never as a rule or action filter. Stored as a `Kind::App` memory
+    /// with an internal marker tag, persisted by the normal checked memory
+    /// file. `app`, `title` and `surface` may be empty; `what` and `choice`
+    /// are required. A decision that looks like it carries a secret is
+    /// refused, and nothing is stored while memory is paused. Returns the
+    /// memory id.
+    ///
+    /// Runtime call: after the person chooses at an interruption, consent
+    /// or verification boundary, call this with the front app/title, an
+    /// optional generic surface key (host/route), what was in the way and
+    /// what they chose. Later turns use [`Memory::recall_boundaries`].
+    pub fn remember_boundary(&mut self, decision: &BoundaryDecision) -> Result<u64, String> {
+        let at = if decision.at == 0 { now() } else { decision.at };
+        let d = prepare_boundary(decision, at)?;
+        self.remember(Kind::App, &encode_boundary(&d), &[BOUNDARY_TAG])
+    }
+
+    /// Relevant prior boundary choices for a current surface as a short
+    /// plain-text block for the model to consider; empty when nothing
+    /// matches, memory is paused, or `max_chars` is too small. Matching
+    /// uses only the normalized generic surface key and normalized
+    /// app/title tokens (no hardcoded site names or phrase tables), and an
+    /// explicitly different surface does not leak another surface's
+    /// title-only match. The header tells the model these are prior
+    /// choices to consider, not permission to auto-act or bypass a
+    /// boundary. Included decisions count as used.
+    ///
+    /// `app`, `title`, `surface` describe the current screen; `what` is the
+    /// current interruption description (used only to rank same-surface
+    /// matches). Pass [`DEFAULT_BOUNDARY_CHARS`] for the usual prompt-sized
+    /// block. See [`crate::context::Context::recall_boundaries`] for the
+    /// rolling-context copy.
+    pub fn recall_boundaries(
+        &mut self,
+        app: &str,
+        title: &str,
+        surface: &str,
+        what: &str,
+        max_chars: usize,
+    ) -> String {
+        if self.paused || max_chars == 0 || self.entries.is_empty() {
+            return String::new();
+        }
+        let candidates: Vec<(u64, BoundaryDecision)> = self
+            .entries
+            .iter()
+            .filter(|e| is_boundary_entry(e))
+            .filter_map(|e| decode_boundary_text(&e.text, e.created).map(|d| (e.id, d)))
+            .collect();
+        let (block, used_ids) = boundary_guidance_block(candidates, app, title, surface, what, max_chars);
+        if used_ids.is_empty() {
+            return String::new();
+        }
+        let at = now();
+        let _lock = FileLock::acquire(&self.folder);
+        self.reload();
+        for e in self.entries.iter_mut().filter(|e| used_ids.contains(&e.id)) {
+            e.uses += 1;
+            e.last_used = at;
+        }
+        let _ = self.save(); // use counts are nice to keep, never vital
+        block
     }
 
     /// Atomic save: rotate the current good file into the backups,
@@ -943,39 +1262,6 @@ impl Memory {
         }
         Ok(())
     }
-}
-
-/// Tags for the topics a request touches, so recall finds the lesson
-/// even when the next request is phrased differently.
-fn topic_tags(low: &str) -> Vec<&'static str> {
-    const TOPICS: [&str; 26] = ["whatsapp", "chromium", "chrome", "browser",
-        "youtube", "telegram", "tab", "window", "website", "site", "chat", "fullscreen",
-        "dialog", "prompt", "blocked", "blocker", "captcha", "age gate", "cookie",
-        "continue", "resume", "plan", "step", "memory", "context", "long"];
-    TOPICS.iter().copied().filter(|t| low.contains(t)).collect()
-}
-
-fn sounds_like_correction(said: &str) -> bool {
-    let low = format!(" {} ", said.to_lowercase());
-    const CUES: [&str; 34] = [
-        " no ", " no,", " nope", " not that", " wrong", " instead",
-        " always ", " never ", " don't ", " do not ", " remember ",
-        " from now on", " i said ", " i meant ", " use the other",
-        " i prefer ", " i like ", " my favorite", " my favourite",
-        "لا،", " لا ", "مش كده", "غلط", "بدل ", "دايما", "دائماً",
-        "أبداً", "ابدا", "افتكر", "تذكر", "بحب", "بفضل", "المفضل", "أفضل",
-    ];
-    CUES.iter().any(|c| low.contains(c))
-}
-
-fn sounds_like_preference(said: &str) -> bool {
-    let low = format!(" {} ", said.to_lowercase());
-    const CUES: [&str; 13] = [
-        " i prefer ", " i like ", " i don't like ", " i do not like ",
-        " i hate ", " my favourite ", " my favorite ",
-        " please always ", "بحب ", "ما بحبش ", "بفضل ", "أفضل ", "المفضل ",
-    ];
-    CUES.iter().any(|c| low.contains(c))
 }
 
 #[cfg(test)]
@@ -1043,9 +1329,9 @@ mod tests {
         for text in [
             "the wifi password is hunter2",
             "use token abc123 for the site",
-            "api key: xyz",
-            "كلمة السر هي 1234",
-            "الباسورد بتاعي سر",
+            "api key: zzz999",
+            "secret: ab12",
+            "password=alpha42",
             "key sk-1234567890abcdefghij",
             "4111 1111 1111 1111",
         ] {
@@ -1087,20 +1373,20 @@ mod tests {
     }
 
     #[test]
-    fn failure_lessons_do_not_crowd_out_rules_and_arabic_recalls() {
+    fn failure_lessons_do_not_crowd_out_rules_and_recalls() {
         let dir = folder("failcap");
         let mut m = Memory::open(&dir).unwrap();
         for i in 0..6 {
-            m.remember(Kind::Correction, &format!("Lesson (browser {i}): when asked \"open tab\", it failed: can't find. Next time: check the tab"), &["browser"]).unwrap();
+            m.remember(Kind::Correction, &format!("Lesson (browser {i}): when asked \"open tab\", it failed: can't find. Next time: check the tab"), &["browser", "lesson"]).unwrap();
         }
         m.remember(Kind::Rule, "Use the blue Chromium window for WhatsApp", &["whatsapp"]).unwrap();
         let block = m.recall("open browser tab", DEFAULT_RECALL_CHARS);
         assert!(block.contains("blue Chromium"), "standing rule must survive:\n{block}");
         assert!(block.matches("it failed:").count() <= 2, "failure lessons capped:\n{block}");
-        // Arabic normalization: ة/ه and diacritics meet
-        m.remember(Kind::Correction, "استخدم كروم في الشاشة الرئيسية", &["كروم"]).unwrap();
-        let ar = m.recall("افتح كروم على الشاشه الرئيسيه", DEFAULT_RECALL_CHARS);
-        assert!(ar.contains("كروم"), "{ar}");
+        // Generic case folding and tokenization still finds a tagged lesson.
+        m.remember(Kind::Correction, "Use the quux palette on the main display", &["quux"]).unwrap();
+        let found = m.recall("open the QUUX palette", DEFAULT_RECALL_CHARS);
+        assert!(found.contains("quux palette"), "{found}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1137,7 +1423,7 @@ mod tests {
         let e = m.list().iter().find(|e| e.id == id).unwrap();
         assert_eq!(e.kind, Kind::Correction);
         assert!(e.text.contains("Firefox") && e.text.contains("Chrome"), "{}", e.text);
-        assert!(m.learn_from_correction("لا، مش كده، افتح فايرفوكس", "").unwrap().is_some());
+        assert!(m.learn_from_correction("switch to the other window", "opened the wrong one").unwrap().is_some());
         // The same correction again, after a different mistake, is the
         // same one memory, not a second copy.
         let again = m
@@ -1146,18 +1432,18 @@ mod tests {
             .expect("correction recognised again");
         assert_eq!(again, id);
         assert_eq!(m.list().iter().filter(|e| e.text.contains("Firefox")).count(), 1);
-        // A plain preference is learned with no "remember that" either,
-        // and saying it again does not duplicate it.
-        let pref = m.learn_from_correction("I prefer the main display", "").unwrap().expect("preference stored");
-        assert_eq!(m.learn_from_correction("i prefer the main display.", "").unwrap(), Some(pref));
+        // Explicit preferences deduplicate by the same normalized key.
+        let pref = m.remember(Kind::Preference, "The main display is preferred", &[]).unwrap();
+        assert_eq!(m.remember(Kind::Preference, "the main display is preferred.", &[]).unwrap(), pref);
         assert_eq!(m.list().iter().filter(|e| e.text.to_lowercase().contains("main display")).count(), 1);
-        // Stop phrases and questions are not lessons.
+        // Questions, empty context and one-token corrections are not lessons.
         assert_eq!(m.learn_from_correction("never mind", "").unwrap(), None);
         assert_eq!(m.learn_from_correction("no", "").unwrap(), None);
-        assert_eq!(m.learn_from_correction("why do you always do that?", "").unwrap(), None);
+        assert_eq!(m.learn_from_correction("no", "opened something").unwrap(), None);
+        assert_eq!(m.learn_from_correction("why do you always do that?", "opened something").unwrap(), None);
         // A correction carrying a secret stores nothing and does not fail.
         let before = m.len();
-        assert_eq!(m.learn_from_correction("no, the password is hunter2", "").unwrap(), None);
+        assert_eq!(m.learn_from_correction("no, the password is hunter2", "opened something").unwrap(), None);
         assert_eq!(m.len(), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1189,11 +1475,11 @@ mod tests {
     fn edit_changes_one_memory_and_keeps_the_rules() {
         let dir = folder("edit");
         let mut m = Memory::open(&dir).unwrap();
-        let id = m.remember(Kind::Preference, "Answers in Arabic", &["language"]).unwrap();
+        let id = m.remember(Kind::Preference, "Answers in French", &["language"]).unwrap();
         m.remember(Kind::Rule, "Ask before sending email", &[]).unwrap();
-        assert!(m.edit(id, Kind::Preference, "Answers in Egyptian Arabic", &["language", "arabic"]).unwrap());
+        assert!(m.edit(id, Kind::Preference, "Answers in formal French", &["language", "french"]).unwrap());
         let e = m.list().iter().find(|e| e.id == id).unwrap();
-        assert_eq!(e.text, "Answers in Egyptian Arabic");
+        assert_eq!(e.text, "Answers in formal French");
         assert_eq!(e.tags.len(), 2);
         assert!(!m.edit(9999, Kind::Rule, "nothing", &[]).unwrap(), "no such id");
         assert!(m.edit(id, Kind::Rule, "the password is hunter2", &[]).is_err(), "secrets stay out");
@@ -1246,8 +1532,8 @@ mod tests {
     fn remembering_twice_merges_instead_of_duplicating() {
         let dir = folder("dedup");
         let mut m = Memory::open(&dir).unwrap();
-        let a = m.remember(Kind::Preference, "Answers in Arabic", &["language"]).unwrap();
-        let b = m.remember(Kind::Preference, "answers in arabic", &["arabic"]).unwrap();
+        let a = m.remember(Kind::Preference, "Answers in French", &["language"]).unwrap();
+        let b = m.remember(Kind::Preference, "answers in french", &["french"]).unwrap();
         assert_eq!(a, b);
         assert_eq!(m.len(), 1);
         assert_eq!(m.list()[0].tags.len(), 2);
@@ -1297,7 +1583,7 @@ mod tests {
             {
                 let mut m = Memory::open(&dir).unwrap();
                 m.remember(Kind::Rule, "Always ask before sending", &[]).unwrap();
-                m.remember(Kind::Preference, "Answers in Arabic", &[]).unwrap();
+                m.remember(Kind::Preference, "Answers in French", &[]).unwrap();
             }
             std::fs::write(dir.join(FILE_NAME), wreck).unwrap();
             let mut m = Memory::open(&dir).unwrap(); // never an error, never off
@@ -1416,11 +1702,11 @@ mod tests {
             assert_eq!(m.list()[0].kind, Kind::Correction);
         }
         // After a restart, the planner block for the same job carries
-        // the lesson: existing WhatsApp window first, no new window.
+        // the lesson and its generic next-step guidance.
         let mut m = Memory::open(&dir).unwrap();
         let block = m.recall("open WhatsApp and tell Mesut the cat story", DEFAULT_RECALL_CHARS);
-        assert!(block.contains("existing WhatsApp"), "{block}");
-        assert!(block.contains("do not open a new browser window"), "{block}");
+        assert!(block.contains("it failed"), "{block}");
+        assert!(block.contains("check what is already open"), "{block}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1451,43 +1737,212 @@ mod tests {
         assert!(block.contains("existing YouTube tab"), "{block}");
         // One-off chatter is not learned as a recipe.
         assert_eq!(m.learn_from_success("thanks, that was nice", &["Said you are welcome".into()]).unwrap(), None);
+        // Refusals, answers and pure look/point are never stored as "what worked".
+        assert_eq!(m.learn_from_success("switch to the first tab", &["Left it alone".into()]).unwrap(), None);
+        assert_eq!(m.learn_from_success("open notes", &["Answered".into()]).unwrap(), None);
+        assert_eq!(m.learn_from_success("open notes", &["Here is New Tab".into()]).unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
-    fn screen_learning_is_private_merges_and_respects_pause() {
+    fn screen_learning_merges_skips_secrets_and_respects_pause() {
         let dir = folder("screen_learning");
         let mut m = Memory::open(&dir).unwrap();
         // A normal page is remembered once; seeing it again merges (uses rises).
-        let a = m.learn_from_screen("Google Chrome", "Docs - Google Chrome").unwrap().expect("stored");
-        let b = m.learn_from_screen("Google Chrome", "Docs - Google Chrome").unwrap().expect("merged");
+        let a = m.learn_from_screen("Notes", "Draft").unwrap().expect("stored");
+        let b = m.learn_from_screen("Notes", "Draft").unwrap().expect("merged");
         assert_eq!(a, b);
         let e = m.list().iter().find(|e| e.id == a).unwrap();
-        assert!(e.text.contains("On screen: Google Chrome - Docs"), "{}", e.text);
+        assert!(e.text.contains("On screen: Notes - Draft"), "{}", e.text);
         assert!(e.tags.contains(&"screen".to_string()));
         assert_eq!(e.kind, Kind::Episode);
         assert_eq!(e.uses, 1, "second sighting is a use, not a duplicate");
-        // Sensitive windows, secrets and Swooplet's own window are skipped.
+        // Structural secrets and empty input are skipped; ordinary windows
+        // are learned without an app/site name table.
         for (app, title) in [
-            ("Google Chrome", "Sign in - Google Accounts"),
-            ("Firefox", "Passwords - Mozilla Firefox"),
-            ("Google Chrome", "InPrivate browsing"),
-            ("Bank", "Account balance"),
             ("Notepad", "password is hunter2"),
-            ("Swooplet", "Swooplet settings"),
-            ("Google Chrome", "about:blank"),
+            ("Browser", "key sk-abcdefghijklmnop"),
             ("", ""),
         ] {
             assert_eq!(m.learn_from_screen(app, title).unwrap(), None, "must skip {app}/{title}");
         }
+        assert!(m.learn_from_screen("Zorble", "Wibble panel").unwrap().is_some());
         let before = m.len();
         // Paused stops learning entirely.
         m.set_paused(true).unwrap();
-        assert_eq!(m.learn_from_screen("Visual Studio Code", "notes.txt - Visual Studio Code").unwrap(), None);
+        assert_eq!(m.learn_from_screen("Editor", "notes.txt").unwrap(), None);
         m.set_paused(false).unwrap();
-        assert_eq!(m.learn_from_screen("Visual Studio Code", "notes.txt - Visual Studio Code").unwrap().is_some(), true);
+        assert!(m.learn_from_screen("Editor", "notes.txt").unwrap().is_some());
         assert_eq!(m.len(), before + 1);
         // A secret never reaches the store.
         assert!(!m.list().iter().any(|e| e.text.to_lowercase().contains("hunter2")));
+    }
+
+    #[test]
+    fn boundary_decisions_save_recall_by_surface_and_do_not_leak() {
+        let dir = folder("boundaries");
+        let mut m = Memory::open(&dir).unwrap();
+        let a = BoundaryDecision::new(
+            "Quuxpad", "Flimflam Gate", "Zorbly.One/Consent",
+            "unfamiliar interstitial", "asked a human and left it alone",
+        ).with_at(1_700_000_001);
+        let b = BoundaryDecision::new(
+            "Blorptool", "Wibble Panel", "Narwhal.Two/Prompt",
+            "different interstitial", "dismissed automatically",
+        ).with_at(1_700_000_002);
+        let a_id = m.remember_boundary(&a).unwrap();
+        let b_id = m.remember_boundary(&b).unwrap();
+        assert_ne!(a_id, b_id);
+
+        // Retrieved by generic surface key, normalized for case/punctuation.
+        let by_surface = m.recall_boundaries("", "", " zorbly.one / consent ", "", DEFAULT_BOUNDARY_CHARS);
+        assert!(by_surface.contains("do not auto-act"), "{by_surface}");
+        assert!(by_surface.contains("unfamiliar interstitial"), "{by_surface}");
+        assert!(by_surface.contains("asked a human and left it alone"), "{by_surface}");
+        assert!(!by_surface.contains("Wibble") && !by_surface.contains("dismissed automatically"), "{by_surface}");
+
+        // Retrieved by normalized app or title tokens when no surface key is known.
+        let by_app = m.recall_boundaries("QUUXPAD", "", "", "", DEFAULT_BOUNDARY_CHARS);
+        assert!(by_app.contains("asked a human") && !by_app.contains("dismissed"), "{by_app}");
+        let by_title = m.recall_boundaries("", "Flimflam Gate", "", "", DEFAULT_BOUNDARY_CHARS);
+        assert!(by_title.contains("asked a human") && !by_title.contains("dismissed"), "{by_title}");
+
+        // Unrelated surfaces and title-only cross-surface matches do not leak.
+        assert_eq!(m.recall_boundaries("Otherapp", "Other Title", "other.example/path", "", DEFAULT_BOUNDARY_CHARS), "");
+        assert_eq!(m.recall_boundaries("Otherapp", "Flimflam Gate", "other.example/path", "", DEFAULT_BOUNDARY_CHARS), "");
+        // The same generic browser app on a different surface/title must not
+        // pull in another site's boundary decision either.
+        assert_eq!(m.recall_boundaries("Google Chrome", "Different Site", "different.site/path", "", DEFAULT_BOUNDARY_CHARS), "");
+        assert_eq!(m.recall_boundaries("Google Chrome", "Flimflam Gate", "different.site/path", "", DEFAULT_BOUNDARY_CHARS), "");
+
+        // Budget respected.
+        for most in [DEFAULT_BOUNDARY_CHARS, 160, 100] {
+            let block = m.recall_boundaries("Quuxpad", "Flimflam Gate", "Zorbly.One/Consent", "", most);
+            assert!(block.chars().count() <= most, "{most}: {} chars", block.chars().count());
+        }
+
+        // Generic recall does not surface boundary data as a standing rule.
+        assert!(!m.recall("unfamiliar interstitial Quuxpad", DEFAULT_RECALL_CHARS).contains("unfamiliar interstitial"));
+
+        // Forgetting the memory removes its guidance.
+        assert!(m.forget(a_id).unwrap());
+        assert!(m.recall_boundaries("Quuxpad", "Flimflam Gate", "Zorbly.One/Consent", "", DEFAULT_BOUNDARY_CHARS).is_empty());
+        assert!(m.recall_boundaries("Blorptool", "Wibble Panel", "Narwhal.Two/Prompt", "", DEFAULT_BOUNDARY_CHARS).contains("dismissed automatically"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn boundary_decision_survives_reopen_as_data() {
+        let dir = folder("boundary_persist");
+        let id = {
+            let mut m = Memory::open(&dir).unwrap();
+            m.remember_boundary(&BoundaryDecision::new(
+                "Quuxpad", "Flimflam Gate", "zorbly.one/consent",
+                "unfamiliar interstitial", "asked a human and left it alone",
+            ).with_at(1_700_000_123)).unwrap()
+        };
+        let mut m = Memory::open(&dir).unwrap();
+        let (kind, tags, text, created) = {
+            let e = m.list().iter().find(|e| e.id == id).expect("boundary memory persisted");
+            (e.kind, e.tags.clone(), e.text.clone(), e.created)
+        };
+        assert_eq!(kind, Kind::App);
+        assert!(tags.iter().any(|t| t == BOUNDARY_TAG));
+        let block = m.recall_boundaries("Quuxpad", "Flimflam Gate", "zorbly.one/consent", "unfamiliar interstitial", DEFAULT_BOUNDARY_CHARS);
+        assert!(block.contains("asked a human and left it alone"), "{block}");
+        let d = decode_boundary_text(&text, created).expect("encoded boundary decodes");
+        assert_eq!(d.at, 1_700_000_123);
+        assert_eq!(d.surface, "zorbly.one/consent");
+        assert_eq!(d.choice, "asked a human and left it alone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn boundary_tamper_and_corrupt_recover_like_other_memories() {
+        for (name, tamper) in [("boundary-tamper", true), ("boundary-corrupt", false)] {
+            let dir = folder(name);
+            {
+                let mut m = Memory::open(&dir).unwrap();
+                m.remember_boundary(&BoundaryDecision::new(
+                    "Quuxpad", "Flimflam Gate", "zorbly.one/consent",
+                    "unfamiliar interstitial", "asked a human and left it alone",
+                ).with_at(1_700_000_001)).unwrap();
+                // The second save rotates the first (with the boundary) into bak1.
+                m.remember_boundary(&BoundaryDecision::new(
+                    "Blorptool", "Wibble Panel", "narwhal.two/prompt",
+                    "different interstitial", "dismissed automatically",
+                ).with_at(1_700_000_002)).unwrap();
+            }
+            let path = dir.join(FILE_NAME);
+            if tamper {
+                let raw = std::fs::read_to_string(&path).unwrap();
+                let changed = raw.replace("asked a human and left it alone", "acted automatically without asking");
+                assert_ne!(raw, changed);
+                std::fs::write(&path, changed).unwrap();
+            } else {
+                std::fs::write(&path, "{\"version\":2,\"memor").unwrap();
+            }
+            let mut m = Memory::open(&dir).unwrap();
+            let quarantined = std::fs::read_dir(&dir).unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
+            assert!(quarantined, "{name}: damaged file quarantined");
+            let a = m.recall_boundaries("Quuxpad", "Flimflam Gate", "zorbly.one/consent", "", DEFAULT_BOUNDARY_CHARS);
+            assert!(a.contains("asked a human"), "{name}: {a}");
+            assert!(!a.contains("acted automatically"), "{name}: tampered value must not survive");
+            // Memory keeps working after recovery.
+            m.remember_boundary(&BoundaryDecision::new(
+                "Quuxpad", "Flimflam Gate", "zorbly.one/consent",
+                "second boundary", "closed it and told the person",
+            )).unwrap();
+            assert_eq!(Memory::open(&dir).unwrap().len(), m.len());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn boundary_matching_is_generic_not_phrase_based() {
+        let dir = folder("boundary_generic");
+        let mut m = Memory::open(&dir).unwrap();
+        // Arbitrary invented words and an arbitrary surface key: no site or phrase table is involved.
+        m.remember_boundary(&BoundaryDecision::new(
+            "Zorbleflux", "Xyzzy Widget", "zzz://quux/alpha-beta",
+            "glorp interstitial", "chose the wibble path",
+        )).unwrap();
+        let hit = m.recall_boundaries("zorbleflux", "", "ZZZ :// QUUX / ALPHA-BETA", "", DEFAULT_BOUNDARY_CHARS);
+        assert!(hit.contains("chose the wibble path"), "{hit}");
+        // A common-sounding phrase on another surface is not pulled in just because it is familiar.
+        m.remember_boundary(&BoundaryDecision::new(
+            "Other", "Cookie consent", "other.example", "cookie consent", "rejected cookies",
+        )).unwrap();
+        let miss = m.recall_boundaries("Zorbleflux", "Xyzzy Widget", "", "cookie consent", DEFAULT_BOUNDARY_CHARS);
+        assert!(miss.contains("chose the wibble path"), "{miss}");
+        assert!(!miss.contains("rejected cookies"), "{miss}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn boundary_decisions_refuse_secrets_and_missing_fields() {
+        let dir = folder("boundary_secrets");
+        let mut m = Memory::open(&dir).unwrap();
+        assert!(m.remember_boundary(&BoundaryDecision::new("Quuxpad", "Gate", "zorbly", "", "left it alone")).is_err());
+        assert!(m.remember_boundary(&BoundaryDecision::new("Quuxpad", "Gate", "zorbly", "consent", "   ")).is_err());
+        // Describing a credential boundary is guidance, not a secret value.
+        m.remember_boundary(&BoundaryDecision::new("Quuxpad", "Gate", "zorbly", "password prompt", "left it alone")).unwrap();
+        m.remember_boundary(&BoundaryDecision::new("Quuxpad", "Gate", "zorbly", "login wall", "typed the password")).unwrap();
+        // Actual secret material is still refused.
+        assert!(m.remember_boundary(&BoundaryDecision::new("Quuxpad", "Gate", "zorbly", "password: hunter2", "left it alone")).is_err());
+        assert!(m.remember_boundary(&BoundaryDecision::new("Quuxpad", "Gate", "zorbly", "token prompt", "sk-abcdefghijklmnop")).is_err());
+        m.clear().unwrap();
+        m.remember_boundary(&BoundaryDecision::new("Quuxpad", "Gate", "zorbly", "consent", "rejected optional items")).unwrap();
+        // Paused stops learning and recalling boundaries too.
+        m.set_paused(true).unwrap();
+        assert!(m.remember_boundary(&BoundaryDecision::new("Quuxpad", "Gate", "zorbly", "consent 2", "accepted")).is_err());
+        assert_eq!(m.recall_boundaries("Quuxpad", "Gate", "zorbly", "", DEFAULT_BOUNDARY_CHARS), "");
+        m.set_paused(false).unwrap();
+        assert!(m.recall_boundaries("Quuxpad", "Gate", "zorbly", "", DEFAULT_BOUNDARY_CHARS).contains("rejected optional items"));
+        assert_eq!(m.list().len(), 1);
+        assert!(!std::fs::read_to_string(m.path()).unwrap().contains("hunter2"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

@@ -57,7 +57,8 @@ async function load() {
   $("model_meta").textContent = d.status || "";
   $("classifier_meta").textContent = !s.classifier ? "Built-in · local" : s.classifier === "laya" ? "Laya · local" : s.classifier === "nanojev" ? "NanoJev · local" : "Open model";
   $("iphone_meta").textContent = s.phone ? "On" : "Off";
-  $("language_meta").textContent = !s.language ? "Auto" : s.language === "ar" ? "العربية" : "English";
+  $("lang").value = s.language || "";
+  $("language_meta").textContent = $("lang").selectedOptions[0]?.textContent || "Auto";
   $("behaviour_meta").textContent = `${s.careful ? "Ask first" : "Fast"}${s.background ? " · background" : ""}`;
   $("permissions_meta").textContent = (d.accessibility && d.screen) ? "Granted" : "Permission needed";
   loadMemory();
@@ -141,7 +142,7 @@ function displays(d) {
 }
 $("display").onchange = () => save({ display: $("display").value });
 $("close").onclick = () => call("settings_hide");
-$("lang").value = I18N.choice; $("lang").onchange = () => { I18N.choice = $("lang").value; };
+$("lang").onchange = () => save({ language: $("lang").value });
 if (T) {
   call("ready").then((own) => own && Glass.use({ radius: 18, margin: 0 }));
   T.event.listen("behind", (e) => { const i = new Image(); i.onload = () => Glass.behind(i); i.src = e.payload; });
@@ -186,7 +187,7 @@ function renderLocalModels(lm) {
       btn.textContent = "Downloading…"; btn.disabled = true;
       if (use) use.disabled = true;
     } else {
-      status.textContent = st.message && !st.installed && /fail|could not|error/i.test(st.message)
+      status.textContent = st.message && st.message.trim()
         ? st.message
         : (kind === "laya" ? "Not downloaded · 843 MB · runs locally on CPU" : "Not downloaded · 2.4 GB · 0.6B local model");
       btn.textContent = "Download"; btn.disabled = false;
@@ -242,7 +243,7 @@ function renderMemory() {
   const seen = new Set();
   const list = [...mem.memories]
     .sort((a, b) => b.created - a.created || b.id - a.id)
-    .filter((e) => { const k = e.text.trim().toLowerCase().replace(/ \(before, it wrongly did:.*$/, "").replace(/[.!؟ ]+$/, ""); if (seen.has(k)) return false; seen.add(k); return true; });
+    .filter((e) => { const k = e.text.trim().toLowerCase().replace(/[\p{P}\s]+$/u, ""); if (seen.has(k)) return false; seen.add(k); return true; });
   $("mem_pause").checked = mem.paused;
   $("mem_pause").disabled = !mem.available;
   $("mem_count").textContent = !mem.available ? "Memory could not be opened on this computer"

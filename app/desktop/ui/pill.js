@@ -3,14 +3,14 @@
 const $ = (id) => document.getElementById(id), T = window.__TAURI__;
 const call = (name, args) => (T ? T.core.invoke(name, args).catch((e) => show({ state: "sorry", text: String(e) })) : console.log(name, args));
 const bars = [...document.querySelectorAll(".g-live i")], SHAPE = [0.45, 0.8, 1, 0.7, 0.4];
-const BUSY = ["think", "look", "write"], LIVE = ["listen", "hear"], NAMES = { talk: I18N.t("Talk", "اتكلم"), send: I18N.t("Send", "ابعت"), stop: I18N.t("Stop", "وقف"), live: I18N.t("Stop listening", "وقف السمع") };
+const BUSY = ["think", "look", "write"], LIVE = ["listen", "hear"], NAMES = { talk: "Talk", send: "Send", stop: "Stop", live: "Stop listening" };
 let state = "idle", back = 0, panel = false, remembered = null, attached = false;
 
 /** The placeholder shows only while the field is empty AND the typing layer is the visible one, like the Mac.
     WebKitGTK does not hide it by itself and keeps painting it over the status words, so clear it outright
     whenever a status is showing, not just hide the input. */
 function hint(typing = !$("text").hidden) {
-  $("text").placeholder = !typing || $("text").value ? "" : attached ? "Image attached — ask about it or press Enter" : state === "listen" ? I18N.t("Listening. Say or type what to do", "بسمعك. قول أو اكتب عايز إيه") : panel ? I18N.t("Ask a follow-up", "اسأل سؤال تاني") : I18N.t("Type or say what to do", "اكتب أو قول عايز إيه");
+  $("text").placeholder = !typing || $("text").value ? "" : attached ? "Image attached — ask about it or press Enter" : state === "listen" ? "Listening. Say or type what to do" : panel ? "Ask a follow-up" : "Type or say what to do";
 }
 /** What the round button does now */
 function button() {

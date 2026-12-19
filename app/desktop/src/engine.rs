@@ -82,7 +82,10 @@ impl Engine {
         #[cfg(windows)]
         let mut c = Command::new(&f.server);
         c.arg("-m").arg(&f.model).arg("--mmproj").arg(&f.senses);
-        c.args("-c 4096 -np 1 -ngl 99 -b 1024 -ub 1024 --cache-ram 0 --image-max-tokens 600 --no-webui --host 127.0.0.1 --port".split(' ')).arg(port.to_string());
+        // Keep a small host-side prompt cache: the model-first router system prompt
+        // and action prefix are stable across requests, so caching them removes the
+        // multi-second re-prefill that made every live command feel turn-based.
+        c.args("-c 4096 -np 1 -ngl 99 -b 1024 -ub 1024 --cache-ram 512 --image-max-tokens 600 --no-webui --host 127.0.0.1 --port".split(' ')).arg(port.to_string());
         c.env("LLAMA_API_KEY", &key).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // no black window

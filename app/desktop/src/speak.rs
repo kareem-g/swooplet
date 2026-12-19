@@ -12,6 +12,9 @@ static CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
 static WORKER: OnceLock<Mutex<Option<Worker>>> = OnceLock::new();
 static WARMED: AtomicBool = AtomicBool::new(false);
 static SEQ: AtomicU64 = AtomicU64::new(0);
+/// Bumped by every hush so a reply synthesized for an interrupted answer
+/// cannot start playing after the person stopped or barged in.
+static EPOCH: AtomicU64 = AtomicU64::new(0);
 struct Worker {
     child: Child,
     stdin: ChildStdin,
@@ -24,9 +27,17 @@ fn worker() -> &'static Mutex<Option<Worker>> {
     WORKER.get_or_init(|| Mutex::new(None))
 }
 
-/// Stop whatever is being spoken right now.
+fn epoch() -> u64 {
+    EPOCH.load(SeqCst)
+}
+fn current(epoch: u64) -> bool {
+    EPOCH.load(SeqCst) == epoch
+}
+/// Stop whatever is being spoken right now and cancel replies still being synthesized.
 pub fn hush() {
-    if let Some(mut c) = child().lock().unwrap().take() {
+    EPOCH.fetch_add(1, SeqCst);
+    let taken = child().lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(mut c) = taken {
         let _ = c.kill();
         let _ = c.wait();
     }
@@ -77,7 +88,7 @@ fn log_line(app: &AppHandle, msg: &str) {
     }
 }
 
-fn play(app: &AppHandle, wav: &PathBuf) -> Result<(), String> {
+fn play(app: &AppHandle, wav: &PathBuf, text: &str, wanted: u64) -> Result<(), String> {
     let mut candidates: Vec<(&str, Vec<String>)> = Vec::new();
     if cfg!(target_os = "macos") {
         candidates.push(("/usr/bin/afplay", vec![wav.display().to_string()]));
@@ -85,9 +96,23 @@ fn play(app: &AppHandle, wav: &PathBuf) -> Result<(), String> {
         let ps = format!("(New-Object Media.SoundPlayer '{}').PlaySync()", wav.display().to_string().replace('\'', "''"));
         candidates.push(("powershell", vec!["-NoProfile".into(), "-Command".into(), ps]));
     } else {
+        // Route TTS through the echo-cancel sink when present, so PipeWire
+        // has the reference signal to cancel our own voice from the mic.
+        let sink = crate::echo::playback_sink();
+        let mut pa = vec![];
+        if let Some(sink) = sink {
+            pa.push(format!("--device={sink}"));
+        }
+        pa.push(wav.display().to_string());
+        candidates.push(("paplay", pa));
+        let mut pw = vec![];
+        if let Some(sink) = sink {
+            pw.push(format!("--target={sink}"));
+        }
+        pw.push("--latency=50ms".into());
+        pw.push(wav.display().to_string());
+        candidates.push(("pw-play", pw));
         for (bin, args) in [
-            ("paplay", vec![]),
-            ("pw-play", vec![]),
             ("aplay", vec!["-q".into()]),
             ("ffplay", vec!["-nodisp".into(), "-autoexit".into(), "-loglevel".into(), "quiet".into()]),
         ] {
@@ -97,17 +122,65 @@ fn play(app: &AppHandle, wav: &PathBuf) -> Result<(), String> {
         }
     }
     let mut last_err = "No audio player found".to_string();
+    let seconds = wav_seconds(wav);
     for (bin, args) in candidates {
+        // Keep the child slot locked across the cancellation check, spawn and
+        // state update: a concurrent hush either bumps the epoch before we
+        // check (we skip) or waits for the slot and kills the new child.
+        let mut slot = child().lock().unwrap_or_else(|e| e.into_inner());
+        if !current(wanted) {
+            return Ok(());
+        }
         match Command::new(bin).args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
             Ok(c) => {
-                *child().lock().unwrap() = Some(c);
+                *slot = Some(c);
+                // The microphone stays open while Swooplet works and speaks
+                // (full duplex). Without AEC it is ducked for the length of
+                // the sound, plus a little; with AEC it stays at full gain.
+                let s = app.state::<crate::App>();
+                *s.spoken.lock().unwrap() = text.to_string();
+                if let Some(secs) = seconds {
+                    let span = std::time::Duration::from_millis((secs * 1000.0) as u64 + 350);
+                    *s.speech_ends.lock().unwrap() = Some(std::time::Instant::now() + span);
+                    let _ = s.mic.send(crate::mic::Order::Echo(span));
+                }
                 return Ok(());
             }
             Err(e) => last_err = format!("{bin}: {e}"),
         }
     }
-    let _ = app;
     Err(last_err)
+}
+
+/// How long a WAV file plays, from its header chunks and byte rate.
+fn wav_seconds(path: &PathBuf) -> Option<f64> {
+    wav_seconds_of(&std::fs::read(path).ok()?)
+}
+
+fn wav_seconds_of(b: &[u8]) -> Option<f64> {
+    if b.len() < 12 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
+        return None;
+    }
+    let u32at = |i: usize| -> Option<u32> {
+        Some(u32::from_le_bytes([*b.get(i)?, *b.get(i + 1)?, *b.get(i + 2)?, *b.get(i + 3)?]))
+    };
+    let mut at = 12;
+    let mut byte_rate = 0u32;
+    while at + 8 <= b.len() {
+        let id = b.get(at..at + 4)?;
+        let len = u32at(at + 4)? as usize;
+        if id == b"fmt " && len >= 12 {
+            byte_rate = u32at(at + 16)?;
+        } else if id == b"data" {
+            if byte_rate == 0 {
+                return None;
+            }
+            let data_len = len.min(b.len().saturating_sub(at + 8));
+            return Some(data_len as f64 / byte_rate as f64);
+        }
+        at = at.checked_add(8)?.checked_add(len)?.checked_add(len & 1)?;
+    }
+    None
 }
 
 /// Starts the persistent Kokoro worker early so the first reply is quick.
@@ -246,17 +319,24 @@ fn speak_inner(app: &AppHandle, raw: &str, local: bool) {
     if text.trim().is_empty() {
         return;
     }
-    hush();
+    crate::hush_voice(app);
+    let wanted = epoch();
     let app = app.clone();
+    let spoken = text.clone();
     std::thread::spawn(move || match synthesize(&app, &text) {
         Ok(wav) => {
+            if !current(wanted) {
+                return; // stopped or barged in while synthesizing
+            }
             if to_phone {
                 if let Ok(bytes) = std::fs::read(&wav) {
-                    app.state::<crate::App>().phones.tell_audio(bytes);
+                    if current(wanted) {
+                        app.state::<crate::App>().phones.tell_audio(bytes);
+                    }
                 }
             }
             if play_local {
-                if let Err(e) = play(&app, &wav) {
+                if let Err(e) = play(&app, &wav, &spoken, wanted) {
                     log_line(&app, &format!("[speak] play failed: {e}"));
                 }
             }
@@ -273,5 +353,35 @@ mod tests {
         let s = clean("# Title\n- **one** thing\n- `two`");
         assert_eq!(s, "Title\none thing\ntwo");
         assert!(clean("   ").is_empty());
+    }
+    #[test]
+    fn hush_invalidates_pending_speech() {
+        let pending = epoch();
+        assert!(current(pending));
+        hush();
+        assert!(!current(pending), "a reply still synthesizing must not play after a hush");
+        let fresh = epoch();
+        assert!(current(fresh));
+        assert!(!current(pending));
+    }
+    #[test]
+    fn wav_seconds_reads_header() {
+        // 24 kHz mono 16-bit, 96000 bytes = 2.0 seconds
+        let mut b = vec![0u8; 44];
+        b[0..4].copy_from_slice(b"RIFF");
+        b[8..12].copy_from_slice(b"WAVE");
+        b[12..16].copy_from_slice(b"fmt ");
+        b[16..20].copy_from_slice(&16u32.to_le_bytes());
+        b[20..22].copy_from_slice(&1u16.to_le_bytes());
+        b[22..24].copy_from_slice(&1u16.to_le_bytes());
+        b[24..28].copy_from_slice(&24000u32.to_le_bytes());
+        b[28..32].copy_from_slice(&48000u32.to_le_bytes());
+        b[32..34].copy_from_slice(&2u16.to_le_bytes());
+        b[34..36].copy_from_slice(&16u16.to_le_bytes());
+        b[36..40].copy_from_slice(b"data");
+        b[40..44].copy_from_slice(&96000u32.to_le_bytes());
+        b.extend(vec![0u8; 96000]);
+        assert!((wav_seconds_of(&b).unwrap() - 2.0).abs() < 1e-9);
+        assert_eq!(wav_seconds_of(b"nope"), None);
     }
 }

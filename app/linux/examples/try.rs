@@ -1,6 +1,6 @@
 //! Tries the Linux part on the app in front: `try list`, `try click Save`, `try set "Search" hello`, `try type hello`, `try key ctrl+a`, `try open Calculator`, `try window left`, `try scroll down`, `try shot picture.jpg`
 use swooplet_brain::run::{Act, Spot};
-use swooplet_brain::words::{How, Platform, cell_keys, cell_wait, make_list_for, named};
+use swooplet_brain::words::{How, Platform, cell_keys, cell_wait, make_list_for};
 use swooplet_linux::Linux;
 
 fn main() {
@@ -11,7 +11,12 @@ fn main() {
     let s = l.screen().expect("no accessibility");
     let list = make_list_for(&s, a.get(1).unwrap_or(&""));
     eprintln!("read {} in {:.0} ms", s.app, t.elapsed().as_secs_f64() * 1000.0);
-    let row = |n: &str| list.rows[named(n, &list.rows).unwrap_or_else(|| panic!("no {n} in\n{}", list.text)) - 1].clone();
+    let row = |n: &str| {
+        let want = n.trim().to_lowercase();
+        list.rows.iter().find(|r| r.name.trim().to_lowercase() == want)
+            .or_else(|| list.rows.iter().find(|r| r.name.to_lowercase().contains(&want)))
+            .cloned().unwrap_or_else(|| panic!("no {n} in\n{}", list.text))
+    };
     let act = match a[..] {
         ["shot", file] => {
             let p = l.picture(None, &[]).unwrap();

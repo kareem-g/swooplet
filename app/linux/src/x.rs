@@ -224,9 +224,13 @@ impl X {
             Rect { x: 0.0, y: 0.0, w: s.width_in_pixels.into(), h: s.height_in_pixels.into() }
         })
     }
+    /// The window the desktop says has the keyboard, also when it is Swooplet's own.
+    pub fn active(&self) -> Option<Window> {
+        self.numbers(self.root, self.a._NET_ACTIVE_WINDOW).into_iter().next().filter(|w| *w != 0)
+    }
     /// The window in front, if it belongs to another program.
     pub fn front(&self) -> Option<Window> {
-        let w = *self.numbers(self.root, self.a._NET_ACTIVE_WINDOW).first().filter(|w| **w != 0)?;
+        let w = self.active()?;
         (self.pid(w) != Some(std::process::id())).then_some(w)
     }
     /// All windows of other programs, the topmost one last. Panels and the desktop are not windows to work in.

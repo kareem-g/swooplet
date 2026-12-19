@@ -94,44 +94,15 @@ fn ease(t: f64) -> f64 {
     if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 }
 }
 
+/// Label chip text: only dynamic data from the event (an explicit harness label,
+/// else the target's own name). No built-in language or action word table.
 fn label_for(e: &CursorEvent) -> Option<String> {
-    let lang = if e.lang == "ar" || e.lang == "tr" { e.lang.as_str() } else { "en" };
-    let name = e.name.trim();
-    let text = match (lang, e.kind) {
-        ("ar", "click") => if name.is_empty() { "بيضغط".into() } else { format!("بيضغط على {name}") },
-        ("ar", "double") => if name.is_empty() { "بيضغط مرتين".into() } else { format!("بيضغط مرتين على {name}") },
-        ("ar", "right") => if name.is_empty() { "بيضغط يمين".into() } else { format!("بيضغط يمين على {name}") },
-        ("ar", "dragStart") | ("ar", "dragMove") | ("ar", "dragEnd") => "بيسحب".into(),
-        ("ar", "type") | ("ar", "key") => "بيكتب".into(),
-        ("ar", "scroll") => "بيمرّر".into(),
-        ("ar", "open") => if name.is_empty() { "بيفتح".into() } else { format!("بيفتح {name}") },
-        ("ar", "menu") => if name.is_empty() { "بيفتح القائمة".into() } else { format!("بيفتح {name}") },
-        ("ar", "set") => if name.is_empty() { "بيغيّرها".into() } else { format!("بيغيّرها {name}") },
-        ("ar", _) => return None,
-        ("tr", "click") => if name.is_empty() { "Tıklanıyor".into() } else { format!("{name} tıklanıyor") },
-        ("tr", "double") => if name.is_empty() { "Çift tıklanıyor".into() } else { format!("{name} çift tıklanıyor") },
-        ("tr", "right") => if name.is_empty() { "Sağ tıklanıyor".into() } else { format!("{name} sağ tıklanıyor") },
-        ("tr", "dragStart") | ("tr", "dragMove") | ("tr", "dragEnd") => "Sürükleniyor".into(),
-        ("tr", "type") | ("tr", "key") => "Yazılıyor".into(),
-        ("tr", "scroll") => "Kaydırılıyor".into(),
-        ("tr", "open") => if name.is_empty() { "Açılıyor".into() } else { format!("{name} açılıyor") },
-        ("tr", "menu") => if name.is_empty() { "Menü açılıyor".into() } else { format!("{name} açılıyor") },
-        ("tr", _) => return None,
-        (_, "click") => if name.is_empty() { "Clicking".into() } else { format!("Clicking {name}") },
-        (_, "double") => if name.is_empty() { "Double-clicking".into() } else { format!("Double-clicking {name}") },
-        (_, "right") => if name.is_empty() { "Right-clicking".into() } else { format!("Right-clicking {name}") },
-        (_, "dragStart") | (_, "dragMove") | (_, "dragEnd") => "Dragging".into(),
-        (_, "type") => "Typing".into(),
-        (_, "key") => if name.is_empty() { "Pressing a key".into() } else { format!("Pressing {name}") },
-        (_, "scroll") => "Scrolling".into(),
-        (_, "open") => if name.is_empty() { "Opening".into() } else { format!("Opening {name}") },
-        (_, "menu") => if name.is_empty() { "Opening the menu".into() } else { format!("Opening {name}") },
-        (_, "set") => if name.is_empty() { "Changing it".into() } else { format!("Changing {name}") },
-        (_, "window") => "Window".into(),
-        (_, "guide") | (_, "highlight") | (_, "circle") => return None,
-        _ => return None,
-    };
-    Some(text)
+    match e.kind {
+        "guide" | "highlight" | "circle" | "hide" | "move" | "window" => return None,
+        _ => {}
+    }
+    let text = if !e.label.trim().is_empty() { e.label.trim() } else { e.name.trim() };
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 fn start_move(st: &mut State, to: (f64, f64), now: Instant) {
@@ -660,4 +631,25 @@ pub fn init(app: &AppHandle) {
         }
         glib::ControlFlow::Continue
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_chip_uses_dynamic_names_not_word_tables() {
+        let mut e = CursorEvent::new("click", 1);
+        e.name = "حفظ".into();
+        assert_eq!(label_for(&e).as_deref(), Some("حفظ"));
+        e.label = "Label from harness".into();
+        assert_eq!(label_for(&e).as_deref(), Some("Label from harness"));
+        let mut empty = CursorEvent::new("scroll", 2);
+        assert_eq!(label_for(&empty), None);
+        empty.name = "target".into();
+        assert_eq!(label_for(&empty).as_deref(), Some("target"));
+        let mut guide = CursorEvent::new("guide", 3);
+        guide.name = "mark".into();
+        assert_eq!(label_for(&guide), None);
+    }
 }

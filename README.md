@@ -27,7 +27,7 @@ The demo was filmed in one take and at real speed on a Mac mini M1 with 8 GB. Th
 |---|---|---|---|
 | **The app** | in testing | in testing | not yet: it can't see or control anything there |
 | **The model by itself** | yes | yes | yes |
-| Download | [**Swooplet-Mac.dmg**](https://github.com/kareem-g/swooplet/releases/latest/download/Swooplet-Mac.dmg) (39 MB app; model downloads on first start) | [**Swooplet_0.2.2_amd64.deb**](https://github.com/kareem-g/swooplet/releases/latest/download/Swooplet_0.2.2_amd64.deb) (62 MB app; model downloads on first start) | [the model](https://huggingface.co/kareemgameel/Swooplet-Omni-2B#how-to-use-it) |
+| Download | [**Swooplet-Mac.dmg**](https://github.com/kareem-g/swooplet/releases/latest/download/Swooplet-Mac.dmg) (39 MB app; model downloads on first start) | [**Swooplet_0.2.3_amd64.deb**](https://github.com/kareem-g/swooplet/releases/latest/download/Swooplet_0.2.3_amd64.deb) (62 MB app; model downloads on first start) | [the model](https://huggingface.co/kareemgameel/Swooplet-Omni-2B#how-to-use-it) |
 | How to install | [on a Mac](#install-on-a-mac) | [on Linux](#install-on-linux) | |
 | Tested on | M1 with 8 GB | Ubuntu 22.04, X11 | Windows Server 2025 (the model) |
 | Open the popup | Option+Space | Ctrl+Alt+Space | |
@@ -45,11 +45,11 @@ On Windows you can already use the model in your own programs. [Three steps on t
 | Move around | `scroll down` · `go to the top` · `put this window on the left` |
 | Use the keyboard | `select everything` · `undo that` · `press ctrl+5` (shortcuts such as copy and save fit your system) |
 | Find something by looking | `click the green circle` |
-| Work something out | `509 * 100` · `what is 12.5 percent of 840` (exact, no model needed) |
+| Work something out | `509 * 100` · `what is 12.5 percent of 840` (exact) |
 | Ask about the screen | `what is this window about?` |
 | Chat naturally (text on screen + voice) | `can you hear me?` · `An you hear me` · `what can you do?` |
 | Analyze a pasted picture | copy an image, paste it in the popup with Ctrl+V / Cmd+V |
-| Look something up or open a site (model calls tools) | `look up the Eiffel Tower` · `who is the current CEO of OpenAI?` · `open the 2048 game` |
+| Look something up or open a site | `look up the Eiffel Tower` · `who is the current CEO of OpenAI?` · `open the 2048 game` |
 | Be shown something | `where is the save button` |
 | Draw on the screen | `draw a red arrow at the save button` · `write Look here on the screen` |
 | Do many things in a row | `open the calculator, then press 7, then press times, then press 8, then press equals` |
@@ -70,9 +70,8 @@ You don't have to press anything while you talk. Open the popup, speak, and stop
 ## How it feels
 
 - **A small glass popup** at the bottom of the screen. Press **Option+Space** on a Mac or **Ctrl+Alt+Space** on Linux, then talk or type.
-- **It listens while you speak.** Your words appear live, and the next words are guessed in grey.
-- **It begins before you finish.** In "open the calculator, then open Chess, then …" the calculator opens while you are still talking.
-- **Change your mind in mid-sentence.** "Stop", "cancel", "never mind", "hold on", "no, don't do that" stop everything. "No wait, open Notes instead" and "open Chess, I mean the calculator" do the other thing. It pauses as soon as you talk over it.
+- **It listens while you speak.** Your words appear live, and the next words are guessed in grey. When you finish, the whole request goes to Swooplet-Omni, which can do several steps in a row.
+- **Change your mind.** A new request while something is running stops the old task and starts the new one. Escape or the stop button stops everything; Swooplet hushes when you talk over an answer.
 - **A panel above the popup** answers questions, with a small picture of what it looked at. Ask a follow-up and it remembers the last answer. For long tasks, the panel ticks off each step.
 - **It asks first** before it deletes, sends, buys or publishes something. Answer with the buttons or just say "yes" or "no".
 - **It can work in the background** (switch it on in the settings). You keep your mouse, your keyboard and the window you are in, and Swooplet works beside you in another one.
@@ -125,7 +124,7 @@ Keys are kept in the safe place of your system (keychain), never in a file.
 
 ## Web search
 
-On by default; switch it off in the settings. Swooplet answers questions about the world from the web, shows the pages it used, and its model can call web search and open a URL as tools when a request needs them (for example "open the 2048 game"). Click a source to open it.
+On by default; switch it off in the settings. Swooplet answers questions about the world from the web, shows the pages it used, and its model can choose a web search or open a URL when a request needs it (for example "open the 2048 game"). Click a source to open it.
 
 - **Without a key** it searches Wikipedia (in English).
 - **With your own [Brave Search](https://brave.com/search/api/) key** it searches the whole web. Not tested with a real key yet.
@@ -159,25 +158,31 @@ The times count from when it has read the buttons of the app. Most clicks don't 
 The app itself:
 
 - **Mac** (M1, 8 GB, final model): 15 of 15 typed tasks right on a real desktop, with real clicks and typing. Spoken commands were tried with computer voices only, not yet with real people.
-- **Linux** (Ubuntu 22.04, X11, no graphics chip, final model): 40 of 42 tasks right: 28 of 29 everyday commands, 7 of 7 long tasks, 2 of 3 with web search and 3 of 3 in the background. Half of the everyday commands took 0.1 seconds or less, because simple ones need no model. A long task took about 4 seconds, and finding something by looking about 15.
+- **Linux** (Ubuntu 22.04, X11, no graphics chip, final model): 40 of 42 tasks right: 28 of 29 everyday commands, 7 of 7 long tasks, 2 of 3 with web search and 3 of 3 in the background. Half of the everyday commands took 0.1 seconds or less. A long task took about 4 seconds, and finding something by looking about 15.
   - What went wrong: it could not find the menu entry for "turn on the line numbers" and said so, and right after a question about a book it answered "what does this text say?" with that book.
 - **Windows:** the app can't control anything there yet. The model gave the right answer to all 6 example commands.
 
 ## How it works
 
+Swooplet runs a local live-control runtime in the spirit of [OpenSkydive](https://openskydive.ai): a streaming voice lane, an optional asynchronous planner, a closed-loop motor and one coordinator that can stop or fence anything stale. **Swooplet-Omni is the only controller that decides every click, key and app action; risky actions are confirmed by the person.** See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
+
 ```
- you speak ──► Earlybird-29M ──► live words
+ you speak ──► Earlybird-29M ──► live words (full-duplex, echo-cancelled)
      │                              │
      └────────► Swooplet model ◄────┘◄── list of buttons, fields, menus and apps on the screen
-                      │              ◄── a picture, only when the list is not enough
+       optional planner guidance      ◄── frame feedback where available + a picture only when needed
+                      │
                       ▼
         click · type · keys · scroll · drag · window · write · answer · draw
+                      │
+                      ▼ (every action)
+        root coordinator: generation fence · motor lease · guard · trace · human takeover
 ```
 
 1. While the popup is open, the app reads what is on the screen and the model reads along, so the answer comes quickly.
-2. Simple commands such as "scroll down" need no model and are done in a few hundredths of a second.
-3. The model answers in very short lines, like `click 012`, `type hello` or `window left`.
-4. Long requests are split into steps. The screen is read again before each step, and Swooplet says where it stopped if a step fails.
+2. There is no word, phrase or language table router in front of the model. Swooplet-Omni analyses the screen in plain language; a focused decision schema decides whether an interruption needs the person, or selects a generic harness capability (open site, search page, answer, computer action) when needed. Vision action screenshots carry a model-only coordinate grid, never shown on screen.
+3. The native action model answers in short lines like `click 012`, `type hello` or `window left`, and every action is checked against fresh screen perception before the next step.
+4. Requests can take several steps. If a page interruption (consent, age check, cookie notice, permission, verification, choice) appears, Swooplet stops before acting, explains it with the visible choices, waits for the person, learns the boundary as data, and resumes the remaining task after the answer. All platforms share the grid and harness loop.
 
 ## Folders
 

@@ -64,6 +64,17 @@ impl Stopper {
         self.go_on();
         self.hang_up();
     }
+    /// Monotonic control generation for the 3-lane coordinator: changes on every halt
+    /// (`stop`) and every new goal (`begin`), the same fence as the job token.
+    pub fn generation(&self) -> u64 {
+        self.job()
+    }
+    /// Explicitly bump the control generation for a new goal (also fences any running
+    /// job). Returns the new generation.
+    pub fn bump_generation(&self) -> u64 {
+        self.beat();
+        self.0.job.fetch_add(1, SeqCst) + 1
+    }
     /// The person went on talking: forget the answer, unless it is already being done.
     pub fn more_is_coming(&self) -> bool {
         if self.0.phase.compare_exchange(THINKING, IDLE, SeqCst, SeqCst).is_err() {
@@ -213,7 +224,12 @@ impl Model {
     }
     /// OpenAI-compatible chat completion, optionally with tool definitions.
     pub fn chat(&self, messages: &[Value], tools: Option<&[Value]>, stop: &Stopper) -> Result<Value, String> {
-        let mut body = json!({"messages": messages, "temperature": 0, "max_tokens": 220, "stream": false, "cache_prompt": true});
+        self.chat_limited(messages, tools, 220, stop)
+    }
+    /// As `chat`, with an explicit output budget: long-horizon tool loops need room for
+    /// reasoned tool calls rather than only a short action answer.
+    pub fn chat_limited(&self, messages: &[Value], tools: Option<&[Value]>, most: u32, stop: &Stopper) -> Result<Value, String> {
+        let mut body = json!({"messages": messages, "temperature": 0, "max_tokens": most, "stream": false, "cache_prompt": true});
         if let Some(t) = tools {
             body["tools"] = json!(t);
             body["tool_choice"] = json!("auto");
@@ -227,6 +243,52 @@ impl Model {
         let m = v["choices"][0]["message"].clone();
         if m.is_null() { return Err("The model gave no answer".into()); }
         Ok(m)
+    }
+    /// One constrained choice from the model: `choices` are the allowed
+    /// tool names, returned as the value of `{"tool": ...}`. The JSON
+    /// schema keeps the small model inside the choices, so a tool decision
+    /// never leaks screen-action syntax.
+    pub fn route_choice(&self, messages: &[Value], choices: &[&str], stop: &Stopper) -> Result<String, String> {
+        let allowed: Vec<&str> = choices.to_vec();
+        let schema = json!({
+            "type": "json_schema",
+            "json_schema": {"name": "route", "strict": true, "schema": {
+                "type": "object",
+                "properties": {"tool": {"type": "string", "enum": allowed}},
+                "required": ["tool"], "additionalProperties": false
+            }}
+        });
+        let body = json!({"messages": messages, "temperature": 0, "max_tokens": 24, "stream": false, "response_format": schema, "cache_prompt": true});
+        let mut t = String::new();
+        self.send("POST", "/v1/chat/completions", &body.to_string(), Some(stop), 60)?.read_to_string(&mut t).map_err(|e| e.to_string())?;
+        let v: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
+        if let Some(e) = v["error"]["message"].as_str() { return Err(format!("The model said no: {e}")); }
+        let content = v["choices"][0]["message"]["content"].as_str().unwrap_or("").trim();
+        let parsed: Value = serde_json::from_str(content).unwrap_or_default();
+        parsed["tool"].as_str().filter(|c| choices.contains(c)).map(str::to_string)
+            .ok_or_else(|| format!("The router answered: {}", content.chars().take(80).collect::<String>()))
+    }
+    /// One constrained JSON object from the model using a caller-provided
+    /// schema. Swooplet-Omni still decides the values; the schema only keeps
+    /// its answer valid.
+    pub fn schema_choice(&self, messages: &[Value], name: &str, schema: &Value, stop: &Stopper) -> Result<Value, String> {
+        self.schema_choice_limited(messages, name, schema, 220, stop)
+    }
+    /// As `schema_choice` with an explicit output budget, so small local
+    /// models have room to write a short sentence and option list without
+    /// the answer being cut off mid-JSON.
+    pub fn schema_choice_limited(&self, messages: &[Value], name: &str, schema: &Value, most: u32, stop: &Stopper) -> Result<Value, String> {
+        let response = json!({
+            "type": "json_schema",
+            "json_schema": {"name": name, "strict": true, "schema": schema}
+        });
+        let body = json!({"messages": messages, "temperature": 0, "max_tokens": most.max(16), "stream": false, "response_format": response, "cache_prompt": true});
+        let mut t = String::new();
+        self.send("POST", "/v1/chat/completions", &body.to_string(), Some(stop), 60)?.read_to_string(&mut t).map_err(|e| e.to_string())?;
+        let v: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
+        if let Some(e) = v["error"]["message"].as_str() { return Err(format!("The model said no: {e}")); }
+        let content = v["choices"][0]["message"]["content"].as_str().unwrap_or("").trim();
+        serde_json::from_str(content).map_err(|e| format!("The model's structured answer was not JSON ({e}): {}", content.chars().take(100).collect::<String>()))
     }
     pub fn ask(&self, prompt: &str, media: &[String], n: i32, stop: &Stopper) -> Result<String, String> {
         let mut t = String::new();
@@ -295,7 +357,9 @@ pub(crate) mod tests {
         let port = l.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
+        let (routes, answers): (Vec<_>, Vec<_>) = answers.into_iter().partition(|a| a.starts_with("ROUTE:") || a.starts_with("TABS:") || a.starts_with("JSON:"));
         std::thread::spawn(move || {
+            let mut routes = routes.into_iter();
             let mut answers = answers.into_iter();
             for s in l.incoming() {
                 let mut s = s.unwrap();
@@ -309,6 +373,31 @@ pub(crate) mod tests {
                 r.read_exact(&mut b).unwrap();
                 let v: Value = serde_json::from_slice(&b).unwrap_or_default();
                 log.lock().unwrap().push(v.clone());
+                if v.get("response_format").is_some() {
+                    let raw = routes.next().unwrap_or("ROUTE:computer");
+                    let content = if let Some(j) = raw.strip_prefix("JSON:") {
+                        j.to_string()
+                    } else if let Some(j) = raw.strip_prefix("TABS:") {
+                        j.to_string()
+                    } else {
+                        json!({"tool": raw.trim_start_matches("ROUTE:")}).to_string()
+                    };
+                    let d = json!({"choices": [{"message": {"role": "assistant", "content": content}}]}).to_string();
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{d}", d.len()).as_bytes());
+                    continue;
+                }
+                if v.get("messages").is_some() {
+                    let a = answers.next().unwrap_or("wait");
+                    let message = if let Some(rest) = a.strip_prefix("CALL:") {
+                        let (name, args) = rest.split_once(' ').unwrap_or((rest, "{}"));
+                        json!({"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": name, "arguments": args}}]})
+                    } else {
+                        json!({"role": "assistant", "content": a})
+                    };
+                    let d = json!({"choices": [{"message": message}]}).to_string();
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{d}", d.len()).as_bytes());
+                    continue;
+                }
                 if v["n_predict"] == 0 {
                     let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n{\"content\":\"\"}");
                     continue;
@@ -387,6 +476,19 @@ pub(crate) mod tests {
         s.beat();
         let _ = s.stalled_ms();
         assert!(!s.alive(job + 1));
+    }
+    #[test]
+    fn generation_bumps_on_halt_and_new_goal() {
+        let s = Stopper::default();
+        let g0 = s.generation();
+        let job = s.begin();
+        let g1 = s.generation();
+        assert!(g1 > g0 && g1 == job);
+        s.stop();
+        let g2 = s.generation();
+        assert!(g2 > g1);
+        let g3 = s.bump_generation();
+        assert!(g3 > g2 && g3 == s.generation());
     }
 
 }

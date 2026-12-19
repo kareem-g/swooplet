@@ -48,6 +48,7 @@ mod role {
     pub const MENU_BAR: u32 = 34;
     pub const MENU_ITEM: u32 = 35;
     pub const PAGE_TAB: u32 = 37;
+    pub const PANEL: u32 = 39;
     pub const PASSWORD: u32 = 40;
     pub const BUTTON: u32 = 43;
     pub const RADIO_BUTTON: u32 = 44;
@@ -123,6 +124,24 @@ pub struct Read {
     pub place: Option<Node>,
 }
 
+/// A window title made comparable across X11, AT-SPI and Chromium's profile
+/// suffix: no direction marks or control characters, single spaces, lowercase.
+fn title_key(s: &str) -> String {
+    let plain: String = s
+        .chars()
+        .filter_map(|c| {
+            if matches!(c as u32, 0x200e | 0x200f | 0x202a..=0x202e | 0x2066..=0x2069) {
+                None
+            } else if c.is_control() || c.is_whitespace() {
+                Some(' ')
+            } else {
+                Some(c)
+            }
+        })
+        .collect();
+    plain.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
 impl Ax {
     pub fn new() -> Result<Ax, String> {
         zbus::block_on(async {
@@ -171,13 +190,13 @@ impl Ax {
         m.ok().and_then(|m| m.body().deserialize().ok()).unwrap_or(0)
     }
     /// The app in front and its window; Swooplet itself does not count.
-    /// `owner`: the process of the X11 window in front, if known.
+    /// `owner`: the process of the window in front, if known.
     /// `title`: its window title, used to pick the right app when a sandbox
     /// wrapper or another display has a different AT-SPI process id.
     pub fn front(&self, owner: Option<u32>, title: Option<&str>) -> Option<(Node, Node)> {
         let root = Node { bus: "org.a11y.atspi.Registry".into(), path: "/org/a11y/atspi/accessible/root".into() };
         let me = std::process::id();
-        let want = title.map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty());
+        let want = title.map(title_key).filter(|t| !t.is_empty());
         zbus::block_on(async {
             let apps = self.kids(&root).await;
             let all = join_all(apps.into_iter().map(|a| {
@@ -190,12 +209,12 @@ impl Ax {
                     let windows = self.kids(&a).await;
                     let states = join_all(windows.iter().map(|w| self.state(w))).await;
                     let names = join_all(windows.iter().map(|w| self.name(w))).await;
-                    let mut best: Option<(u8, u32, Node, Node)> = None;
+                    let mut best: Option<(u8, u8, u32, Node, Node)> = None;
                     for ((w, st), wn) in windows.into_iter().zip(states).zip(names) {
                         let active = st & state::ACTIVE != 0;
-                        let wl = wn.trim().to_lowercase();
+                        let wl = title_key(&wn);
                         let title_match = want.as_deref().is_some_and(|t| {
-                            !wl.is_empty() && (wl == t || (t.len() >= 8 && wl.len() >= 8 && (wl.contains(t) || t.contains(wl.as_str()))))
+                            !wl.is_empty() && (wl == t || (t.chars().count() >= 8 && wl.chars().count() >= 8 && (wl.contains(t) || t.contains(&wl))))
                         });
                         let pid_match = owner.is_some_and(|o| o == pid);
                         if !active && !title_match && !pid_match {
@@ -204,8 +223,11 @@ impl Ax {
                         // title match beats process match, so a snap wrapper's
                         // different pid cannot send actions to the wrong window
                         let score = if title_match { 0 } else if active && pid_match { 1 } else if active { 2 } else { 3 };
-                        if best.as_ref().is_none_or(|b| score < b.0) {
-                            best = Some((score, pid, a.clone(), w));
+                        // a browser has tiny unnamed helper frames beside its
+                        // main window; the named one is the window to read
+                        let unnamed = u8::from(wl.is_empty());
+                        if best.as_ref().is_none_or(|b| (score, unnamed, pid) < (b.0, b.1, b.2)) {
+                            best = Some((score, unnamed, pid, a.clone(), w));
                         }
                     }
                     best
@@ -213,8 +235,14 @@ impl Ax {
             }))
             .await;
             let mut all: Vec<_> = all.into_iter().flatten().collect();
-            all.sort_by_key(|f| (f.0, f.1));
-            all.into_iter().next().map(|f| (f.2, f.3))
+            all.sort_by_key(|f| (f.0, f.1, f.2));
+            all.into_iter().next().map(|f| (f.3, f.4))
+        })
+    }
+    /// Is the accessibility bus connection still usable?
+    pub fn alive(&self) -> bool {
+        zbus::block_on(async {
+            self.c.call_method(Some("org.a11y.atspi.Registry"), "/org/a11y/atspi/accessible/root", Some(ACCESSIBLE), "GetRole", &()).await.is_ok()
         })
     }
     /// The app of this process and its window with this title, also when it is not in front.
@@ -310,7 +338,7 @@ impl Ax {
     /// Everything in a window from top to bottom, in the same words as in training, its menu bars and its table.
     pub fn read(&self, window: &Node, at: Option<(f64, f64)>, time: Duration) -> Read {
         let w = Walk { until: Instant::now() + time, left: AtomicI32::new(1600), places: at.map_or(0, |_| 1), at: at.unwrap_or_default(), bars: Mutex::default(), sheet: Mutex::default(), place: Mutex::default() };
-        let found = zbus::block_on(self.walk(window.clone(), &w, 0));
+        let found = zbus::block_on(self.walk(window.clone(), &w, 0, false));
         let (place, selected) = w.place.into_inner().unwrap().unzip();
         let sheet = w.sheet.into_inner().unwrap().map(|t| zbus::block_on(self.sheet(&t, selected.as_deref().unwrap_or(""))));
         Read { found, bars: w.bars.into_inner().unwrap(), place: place.filter(|_| sheet.is_some()), sheet }
@@ -341,7 +369,7 @@ impl Ax {
         let names: Vec<String> = heads.iter().enumerate().map(|(i, h)| format!("{} {h}", column(i))).collect();
         line + &format!(" | data A1:{}{} | {}", column(heads.len() - 1), last + 1, names.join(", "))
     }
-    fn walk<'a>(&'a self, n: Node, w: &'a Walk, deep: u32) -> BoxFuture<'a, Vec<Found>> {
+    fn walk<'a>(&'a self, n: Node, w: &'a Walk, deep: u32, caption_child: bool) -> BoxFuture<'a, Vec<Found>> {
         Box::pin(async move {
             if deep > 45 || w.left.fetch_sub(1, Relaxed) <= 0 || Instant::now() > w.until {
                 return vec![];
@@ -359,6 +387,12 @@ impl Ax {
             }
             // a tab holds its page, also when the row of tabs itself is hidden
             if (deep > 0 && !shown && kind != role::PAGE_TAB) || matches!(kind, role::SCROLL_BAR | role::SEPARATOR) {
+                return vec![];
+            }
+            // Window caption buttons (Minimize / Maximize / Restore / Close)
+            // belong to the desktop frame, not the app's content: listing
+            // them invites accidental window closing and bloats the list.
+            if caption_child && matches!(kind, role::BUTTON | role::MENU_BUTTON | role::TOGGLE_BUTTON | role::MENU) {
                 return vec![];
             }
             let editable = now & state::EDITABLE != 0;
@@ -380,9 +414,23 @@ impl Ax {
                 _ if editable && now & state::MULTI_LINE != 0 => "field",
                 _ => "",
             };
+            // Browser extension icon buttons add dozens of noisy entries
+            // ("… access to this site") to the browser toolbar, and browser
+            // ImageButton controls include window/dialog close buttons that
+            // must not be mistaken for page content by the safety checks.
+            if role == "button" {
+                let attrs: std::collections::HashMap<String, String> = self.call(&n, ACCESSIBLE, "GetAttributes", &()).await.unwrap_or_default();
+                if attrs.get("class").is_some_and(|c| c == "ToolbarActionView" || c == "ImageButton") {
+                    return vec![];
+                }
+            }
             let whole = matches!(role, "link" | "text" | "checkbox" | "slider" | "dropdown" | "field" | "password field" | "video") || (matches!(role, "button" | "menu item" | "icon") && !name.trim().is_empty());
+            let caption_panel = kind == role::PANEL && {
+                let attrs: std::collections::HashMap<String, String> = self.call(&n, ACCESSIBLE, "GetAttributes", &()).await.unwrap_or_default();
+                attrs.get("class").is_some_and(|c| c == "BrowserFrameViewLinuxNative")
+            };
             let kids = if whole { vec![] } else { self.kids(&n).await };
-            let mut inside: Vec<Found> = join_all(kids.into_iter().map(|k| self.walk(k, w, deep + 1))).await.into_iter().flatten().collect();
+            let mut inside: Vec<Found> = join_all(kids.into_iter().map(|k| self.walk(k, w, deep + 1, caption_panel))).await.into_iter().flatten().collect();
             if role.is_empty() || now & state::SENSITIVE == 0 {
                 if matches!(role, "field" | "password field" | "text" | "dropdown") {
                     // right after it has started, a spreadsheet program shows its boxes in grey
@@ -433,9 +481,13 @@ impl Ax {
                 _ => {}
             }
             if role == "tab" {
-                if inside.len() < 4 && inside.iter().all(|f| matches!(f.role, "button" | "icon" | "text")) {
-                    inside.clear(); // only its picture, name and close button
+                // Chrome appends hover-card memory stats to the accessible
+                // name; keep the tab's actual title so it stays short and clear.
+                if let Some(cut) = name.rfind(" - Memory usage - ") {
+                    name.truncate(cut);
                 }
+                // a tab is one thing: its close button and icons are not separate entries
+                inside.clear();
                 if !shown {
                     return inside;
                 }
@@ -755,7 +807,8 @@ impl Ax {
     /// The tabs of a window, in order.
     pub fn tabs(&self, window: &Node) -> Vec<Node> {
         zbus::block_on(async {
-            let all = self.below_all(window, 6).await;
+            // Chrome nests page tabs below several panels and the tab strip.
+            let all = self.below_all(window, 10).await;
             let kinds = join_all(all.iter().map(|n| self.call::<_, u32>(n, ACCESSIBLE, "GetRole", &()))).await;
             all.into_iter().zip(kinds).filter(|(_, k)| *k == Some(role::PAGE_TAB)).map(|(n, _)| n).collect()
         })
@@ -847,5 +900,13 @@ mod tests {
         assert!(["A1", "B12", "AA300", "A1:C10"].iter().all(|c| is_place(c)));
         assert!(["", "10 pt", "Sans", "A", "12", "A1:", "B2C", "H1N1"].iter().all(|c| !is_place(c)));
         assert_eq!([0, 25, 26, 27, 702].map(column), ["A", "Z", "AA", "AB", "AAA"]);
+    }
+    #[test]
+    fn titles_match_across_direction_marks_and_profile_suffix() {
+        let x11 = title_key("\u{200e}\u{202b}تكاليف - YouTube - Google Chrome\u{202c}\u{200e}");
+        let atspi = title_key("تكاليف - YouTube - Google Chrome - Kareem");
+        assert_eq!(x11, "تكاليف - youtube - google chrome");
+        assert!(atspi.contains(&x11));
+        assert_eq!(title_key("  A\n\tb  "), "a b");
     }
 }

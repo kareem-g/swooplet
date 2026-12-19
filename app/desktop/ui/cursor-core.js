@@ -151,71 +151,18 @@ const CursorCore = (() => {
     };
   }
 
-  // ---------- words: the label chip speaks the user's language ----------
+  // ---------- dynamic label: no built-in word/language table ----------
 
-  const WORDS = {
-    en: {
-      click: (n) => (n ? `Clicking ${n}` : "Clicking"),
-      double: (n) => (n ? `Double-clicking ${n}` : "Double-clicking"),
-      right: (n) => (n ? `Right-clicking ${n}` : "Right-clicking"),
-      drag: () => "Dragging",
-      type: () => "Typing", // never the typed text: it may be a password
-      key: (n) => (n ? `Pressing ${n}` : "Pressing a key"),
-      scroll: () => "Scrolling",
-      open: (n) => (n ? `Opening ${n}` : "Opening"),
-      guide: (n) => n || "Here",
-      menu: (n) => (n ? `Opening ${n}` : "Opening the menu"),
-      set: (n) => n || "Changing it",
-      window: () => "Window",
-      otherDisplay: () => "On the other display",
-    },
-    ar: {
-      click: (n) => (n ? `بيضغط على ${n}` : "بيضغط"),
-      double: (n) => (n ? `بيضغط مرتين على ${n}` : "بيضغط مرتين"),
-      right: (n) => (n ? `بيضغط يمين على ${n}` : "بيضغط يمين"),
-      drag: () => "بيسحب",
-      type: () => "بيكتب",
-      key: (n) => (n ? `بيضغط ${n}` : "بيضغط زرار"),
-      scroll: () => "بيمرّر",
-      open: (n) => (n ? `بيفتح ${n}` : "بيفتح"),
-      guide: (n) => n || "هنا",
-      menu: (n) => (n ? `بيفتح ${n}` : "بيفتح القائمة"),
-      set: (n) => n || "بيغيّرها",
-      window: () => "النافذة",
-      otherDisplay: () => "على الشاشة التانية",
-    },
-    tr: {
-      click: (n) => (n ? `${n} tıklanıyor` : "Tıklanıyor"),
-      double: (n) => (n ? `${n} çift tıklanıyor` : "Çift tıklanıyor"),
-      right: (n) => (n ? `${n} sağ tıklanıyor` : "Sağ tıklanıyor"),
-      drag: () => "Sürükleniyor",
-      type: () => "Yazılıyor",
-      key: (n) => (n ? `${n} basılıyor` : "Tuşa basılıyor"),
-      scroll: () => "Kaydırılıyor",
-      open: (n) => (n ? `${n} açılıyor` : "Açılıyor"),
-      guide: (n) => n || "Burada",
-      menu: (n) => (n ? `${n} açılıyor` : "Menü açılıyor"),
-      set: (n) => n || "Değiştiriliyor",
-      window: () => "Pencere",
-      otherDisplay: () => "Diğer ekranda",
-    },
-  };
-
-  /** Language of a command: Arabic script wins, else the settings language, else English. */
-  function langOf(text, settingsLang) {
-    if (text && /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/.test(text)) return "ar";
-    if (settingsLang && WORDS[settingsLang]) return settingsLang;
-    return "en";
-  }
-
-  /** Label for an event. An explicit executor label (already in the user's words) wins verbatim. */
+  /**
+   * Label for an event: an explicit harness label wins, else the target's own
+   * dynamic name. Empty events show no chip; no action words are generated.
+   */
   function labelFor(event) {
-    if (event.label) return { text: event.label, lang: event.lang || langOf(event.label), dir: (event.lang || langOf(event.label)) === "ar" ? "rtl" : "ltr" };
-    const lang = WORDS[event.lang] ? event.lang : "en";
-    const w = WORDS[lang];
-    const name = event.name || "";
-    const text = (w[event.kind] || w.guide)(name);
-    return { text, lang, dir: lang === "ar" ? "rtl" : "ltr" };
+    const text = String((event && (event.label || event.name)) || "").trim();
+    if (!text) return null;
+    const page = typeof document !== "undefined" && document.documentElement ? document.documentElement.dir : "";
+    const dir = event.dir === "rtl" || event.dir === "ltr" ? event.dir : page === "rtl" ? "rtl" : "ltr";
+    return { text, lang: (event && event.lang) || "", dir };
   }
 
   // ---------- the cursor itself ----------
@@ -413,7 +360,7 @@ const CursorCore = (() => {
     return { event, tick, get state() { return state; } };
   }
 
-  return { DESIGN, clamp, easeInOutCubic, moveDuration, segment, displayForPoint, toLocal, visibleIn, normalizedForChosen, aspectFitRect, pointInAspectFit, labelPlacement, langOf, labelFor, createCursor, WORDS };
+  return { DESIGN, clamp, easeInOutCubic, moveDuration, segment, displayForPoint, toLocal, visibleIn, normalizedForChosen, aspectFitRect, pointInAspectFit, labelPlacement, labelFor, createCursor };
 })();
 
 if (typeof module !== "undefined" && module.exports) module.exports = CursorCore;

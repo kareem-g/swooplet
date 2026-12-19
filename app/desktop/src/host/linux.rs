@@ -103,6 +103,9 @@ impl Native {
     pub fn cell(&self, keys: &str, cell: &str) -> Option<Result<(), String>> {
         self.linux.cell(keys, cell)
     }
+    pub fn media(&self, action: &str) -> Result<(), String> {
+        self.linux.media(action)
+    }
     pub fn act(&self, a: &Act) -> Result<(), String> {
         // a click on a place that the popup covers has to reach what is under it
         if let (Act::Click(_, s), false) = (a, self.linux.wayland) {

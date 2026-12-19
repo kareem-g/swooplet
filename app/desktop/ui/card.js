@@ -36,15 +36,11 @@
   }
   function fit(force = false) {
     if (!hasContent()) { high = 0; if (T) T.core.invoke("card_size", { height: 0 }); return; }
-    const h = Math.min(400, $("inside").offsetHeight); if (force || h !== high) { high = h; if (T) T.core.invoke("card_size", { height: h }); }
+    // Send the real content height; Rust gives the card all the room above
+    // the pill (up to its generous cap), so a blocker with many options is
+    // not clipped at an arbitrary 400px. Anything taller still scrolls.
+    const h = $("inside").offsetHeight; if (force || h !== high) { high = h; if (T) T.core.invoke("card_size", { height: h }); }
     $("card").scrollTop = $("card").scrollHeight;
-  }
-  // The same "remember ..." step, or the same Remembered check line,
-  // never shows twice.
-  const rememberKey = (t) => { const k = (t || "").trim().toLowerCase(); return /^(remembered:|remember that |remember |افتكر)/.test(k) ? k : null; };
-  function once(list, keyOf) {
-    const seen = new Set();
-    return list.filter((x) => { const k = keyOf(x); if (!k || !seen.has(k)) { if (k) seen.add(k); return true; } return false; });
   }
   function time() { const s = (performance.now() - from) / 1000; return s < 9.95 ? s.toFixed(1) : Math.round(s); }
   function worked(busy) {
@@ -53,16 +49,18 @@
   }
   function show(list) { open = list; $("steps").hidden = !list; $("worked").setAttribute("aria-expanded", list); fit(); }
   function paint() {
-    const shown = once(steps, (s) => (s.state === "done" ? rememberKey(s.text) : null));
-    $("steps").replaceChildren(...shown.map((s) => { const li = make("li", { className: s.state }); li.append(make("i"), make("span", { textContent: s.text })); if (ICON[s.state]) li.firstChild.innerHTML = `<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="${ICON[s.state]}"/></svg>`; return li; })); fit();
+    $("steps").replaceChildren(...steps.map((s) => { const li = make("li", { className: s.state }); li.append(make("i"), make("span", { textContent: s.text })); if (ICON[s.state]) li.firstChild.innerHTML = `<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="${ICON[s.state]}"/></svg>`; return li; })); fit();
   }
   /** c: {ask, steps} */
   /** u: {offers: [{kind, title, notes, size_text}]} — the glass update card */
   function update(u) {
     const box = $("update"), offers = (u && u.offers) || [];
+    // A waiting blocker owns the card: a background update offer must never
+    // replace its reason and option buttons.
+    if (!$("blocked").hidden && $("blocked").children.length) return;
     box.hidden = !offers.length;
     if (!offers.length) { fit(); return; }
-    $("asked").hidden = true; $("worked").hidden = true; $("steps").hidden = true; $("blocked").hidden = true; $("answer").replaceChildren(); $("sources").hidden = true;
+    $("asked").hidden = true; $("worked").hidden = true; $("steps").hidden = true; $("answer").replaceChildren(); $("sources").hidden = true;
     box.replaceChildren(...offers.map((o) => {
       const d = make("div", { className: "offer" });
       const notes = make("div", { className: "notes" }); notes.replaceChildren(...read(o.notes || "No notes with this update."));
@@ -81,14 +79,17 @@
   }
   function begin(c) {
     $("update").hidden = true; $("blocked").hidden = true; $("blocked").replaceChildren(); $("worked").hidden = false;
-    steps = once(c.steps, rememberKey).map((text) => ({ text, state: "later" })); from = performance.now(); high = 0;
+    steps = (c.steps || []).map((text) => ({ text, state: "later" })); from = performance.now(); high = 0;
     $("ask").textContent = c.ask; $("asked").hidden = !c.ask; $("seen").hidden = true; $("answer").replaceChildren(); $("answer").className = ""; $("sources").hidden = true; worked(true); show(true); paint();
   }
   /** s: {at, state: now | done | wrong, text} */
   function step(s) { const x = (steps[s.at] ||= { text: "" }); x.state = s.state; if (s.text) x.text = s.text; paint(); }
   /** More steps while the person is still talking. c: {ask, steps} */
-  function more(c) { if (!steps.length) return; $("ask").textContent = c.ask; once(c.steps, rememberKey).slice(steps.length).forEach((text) => steps.push({ text, state: "later" })); paint(); }
-  function end() { steps.forEach((s) => { if (s.state === "now") s.state = "later"; }); worked(false); paint(); fit(true); }
+  function more(c) { if (!steps.length) return; $("ask").textContent = c.ask; (c.steps || []).slice(steps.length).forEach((text) => steps.push({ text, state: "later" })); paint(); }
+  function end() {
+    $("blocked").hidden = true; $("blocked").replaceChildren();
+    steps.forEach((s) => { if (s.state === "now") s.state = "later"; }); worked(false); paint(); fit(true);
+  }
   function answer(a) {
     $("blocked").hidden = true; $("blocked").replaceChildren();
     $("answer").replaceChildren(...read(a.text)); $("answer").className = a.finished ? "" : "coming"; if (open && steps.length < 2) show(false); // the answer matters more than how it was found
@@ -98,29 +99,64 @@
       choices (tap sends the option label; "Continue" resumes the same task). */
   function blocked(b) {
     const box = $("blocked");
-    box.hidden = !(b && b.why);
-    if (box.hidden) { box.replaceChildren(); fit(); return; }
+    const why = b && typeof b.why === "string" ? b.why.trim() : "";
+    const options = b && Array.isArray(b.options) ? b.options.map((label) => String(label)) : [];
+    if (!why && !options.length) { box.hidden = true; box.replaceChildren(); fit(true); return; }
+    box.hidden = false;
     $("asked").hidden = true; $("worked").hidden = true; $("steps").hidden = true;
     $("answer").replaceChildren(); $("sources").hidden = true; $("update").hidden = true;
     const acts = make("div", { className: "acts" });
-    (b.options || []).forEach((label, i) => {
-      const btn = make("button", { textContent: label, className: i === 0 ? "go" : "" });
-      btn.onclick = () => T && T.core.invoke("submit", { text: label });
+    options.forEach((label, i) => {
+      const btn = make("button", { textContent: label });
+      btn.dataset.n = String(i + 1);
+      btn.setAttribute("aria-label", `${i + 1}. ${label}`);
+      if (i === 0) btn.className = "go";
+      btn.onclick = () => {
+        if (!T) return;
+        // One choice is sent at a time; a rejected invoke lets the person tap again.
+        const all = [...acts.querySelectorAll("button")];
+        all.forEach((b) => { b.disabled = true; });
+        const sent = T.core.invoke("submit", { text: label });
+        if (sent && typeof sent.catch === "function") sent.catch(() => all.forEach((b) => { b.disabled = false; }));
+      };
       acts.append(btn);
     });
-    box.replaceChildren(make("h2", { textContent: "Blocked" }), make("p", { textContent: b.why }), acts);
-    worked(false); fit();
+    const parts = [make("h2", { textContent: "Blocked" })];
+    parts.push(make("p", { textContent: why || "Waiting for your answer" }));
+    if (options.length) parts.push(acts);
+    box.replaceChildren(...parts);
+    worked(false);
+    // Force the height report: the card may have been hidden at this same
+    // height before, and this is what makes Rust show it above the pill.
+    fit(true);
+    // Read the reason and first choices from the top, not the end of a long scroll.
+    $("card").scrollTop = 0;
   }
   /** The pages that the answer comes from. list: [{title, url}] */
   function sources(list) {
     $("sources").replaceChildren(...list.map((p) => { const b = make("button", { textContent: p.title, title: p.url }); b.onclick = () => T && T.core.invoke("open_page", { url: p.url }); return b; }));
     $("sources").hidden = !list.length; fit();
   }
+  /** Rust hid the card: clear the old content and measured height so a
+      stale blocker or answer cannot resurface or report the old height. */
+  function reset() {
+    clearInterval(clock); high = 0; steps = []; from = 0; open = true;
+    $("card").classList.remove("busy");
+    $("asked").hidden = true; $("seen").hidden = true; $("seen").removeAttribute("src"); $("ask").textContent = "";
+    $("worked").hidden = true; $("worked").setAttribute("aria-expanded", "true"); $("worked").firstChild.textContent = "Worked for 0.0 s";
+    $("steps").hidden = false; $("steps").replaceChildren();
+    $("blocked").hidden = true; $("blocked").replaceChildren();
+    $("answer").replaceChildren(); $("answer").className = "";
+    $("sources").hidden = true; $("sources").replaceChildren();
+    $("update").hidden = true; $("update").replaceChildren();
+    $("card").scrollTop = 0;
+  }
   $("worked").onclick = () => { show(!open); $("card").scrollTop = 0; };
   addEventListener("keydown", (e) => { if (e.key === "Escape" && T) T.core.invoke("hide"); });
 
   if (T) {
     for (const [name, f] of Object.entries({ card: begin, more, step, blocked, answer, sources, end, update })) T.event.listen(name, (e) => f(e.payload));
+    T.event.listen("reset", reset);
     T.event.listen("seen", (e) => { $("seen").onload = fit; $("seen").src = e.payload; $("seen").hidden = false; });
     // Rust sends one picture of the biggest place the panel can take; the lower part of it is what is behind it now
     let back = null;
@@ -132,7 +168,7 @@
     const demo = () => {
       if (location.hash === "#update") {
         update({ offers: [
-          { kind: "model", title: "The model abcdef1", size_text: "1.3 GB", notes: "- Hears Arabic names better\n- Faster on small laptops" },
+          { kind: "model", title: "The model abcdef1", size_text: "1.3 GB", notes: "- Hears names better\n- Faster on small laptops" },
           { kind: "app", title: "Swooplet 0.2.0", size_text: "84 MB", notes: "- Updates itself from now on" }] });
         return;
       }

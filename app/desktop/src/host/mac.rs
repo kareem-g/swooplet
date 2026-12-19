@@ -332,7 +332,6 @@ fn installed() -> Vec<String> {
         .filter_map(|d| std::fs::read_dir(d).ok())
         .flat_map(|d| d.flatten().filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".app").map(str::to_string)))
         .collect();
-    all.push("Finder".into());
     all.sort();
     all.dedup();
     all
@@ -629,9 +628,11 @@ impl Native {
         let scale = d.display_mode().map(|m| m.pixel_width() as f64 / m.width().max(1) as f64).unwrap_or(1.0);
         let running = NSWorkspace::sharedWorkspace().runningApplications();
         let mut apps: Vec<String> = running.iter().filter(|a| a.activationPolicy() == NSApplicationActivationPolicy::Regular).filter_map(|a| a.localizedName()).map(|n| n.to_string()).collect();
-        for common in ["Finder", "Safari", "Notes", "Calendar", "Mail", "Music", "Messages", "Photos", "Reminders", "System Settings"] {
-            if !apps.iter().any(|a| a == common) && self.all.iter().any(|a| a == common) {
-                apps.push(common.into());
+        // Add what is really installed (discovered from disk), never a fixed
+        // app/site name list: closed apps can still be chosen by the model.
+        for app in &self.all {
+            if !apps.iter().any(|a| a == app) {
+                apps.push(app.clone());
             }
         }
         let mut s = Screen { apps, all_apps: self.all.clone(), size: (b.size.width, b.size.height), scale, ..Default::default() };
@@ -664,6 +665,9 @@ impl Native {
             Spot::At(x, y) => Ok((*x, *y)),
             Spot::Row(r) => self.element(r).map(|(_, r)| r.middle()),
         }
+    }
+    pub fn media(&self, _action: &str) -> Result<(), String> {
+        Err("Media control is not available on this Mac build yet".into())
     }
     pub fn act(&self, a: &Act) -> Result<(), String> {
         if !permissions().0 && !matches!(a, Act::Open(_)) {

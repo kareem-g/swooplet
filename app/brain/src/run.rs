@@ -1362,22 +1362,27 @@ impl<H: Host, T: Tell> Brain<H, T> {
             let Some(url) = self.resolve_url(said, &site, job)? else { return Ok(None); };
             if !self.can_act(job) { return Ok(Some(false)); }
             self.navigate_browser(&url, job)?;
-            let rest = self.remaining_after_step(said, &format!("opening the site {site}"), job)?;
+            let rest = self.remaining_after_step(said, &site, &format!("opening the site {site}"), job)?;
             let hint = if rest.is_empty() { None } else { Some(rest) };
             return Ok(Some(self.after_progress_with(said, deep, job, hint)?));
         }
         if let Some(query) = self.search_query(said, job)? {
             if !self.can_act(job) { return Ok(Some(false)); }
             self.page_search(&query, job)?;
-            let rest = self.remaining_after_step(said, &format!("searching for {query}"), job)?;
+            let rest = self.remaining_after_step(said, &query, &format!("searching for {query}"), job)?;
             let hint = if rest.is_empty() { None } else { Some(rest) };
             return Ok(Some(self.after_progress_with(said, deep, job, hint)?));
         }
         Ok(None)
     }
-    /// Ask the model to pick the exact suffix left after a completed step
-    /// from the word-boundary suffixes of the original request.
-    fn remaining_after_step(&self, said: &Said, step: &str, job: u64) -> Result<String, Stop> {
+    /// The remaining request after a completed step: first the exact suffix
+    /// after the completed site/query phrase when it appears in the request
+    /// (deterministic, punctuation/case tolerant), else ask the model to pick
+    /// one of the word-boundary suffixes of the original request.
+    fn remaining_after_step(&self, said: &Said, anchor: &str, step: &str, job: u64) -> Result<String, Stop> {
+        if let Some(rest) = suffix_after_phrase(said.words(), anchor) {
+            return Ok(rest);
+        }
         let words: Vec<&str> = said.words().split_whitespace().collect();
         if words.len() < 2 { return Ok(String::new()); }
         let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
@@ -3228,6 +3233,29 @@ fn surface_key(screen: &Screen) -> String {
     }
 }
 
+/// Lowercase alphanumeric word key for phrase matching (punctuation tolerant).
+fn phrase_key(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+/// Text after the first occurrence of `anchor` in `text`, word-aligned. None
+/// when the anchor is absent or empty.
+fn suffix_after_phrase(text: &str, anchor: &str) -> Option<String> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let keys: Vec<String> = tokens.iter().map(|t| phrase_key(t)).collect();
+    let a: Vec<String> = anchor.split_whitespace().map(phrase_key).filter(|s| !s.is_empty()).collect();
+    if a.is_empty() || tokens.len() < a.len() {
+        return None;
+    }
+    for i in 0..=tokens.len() - a.len() {
+        if keys[i..i + a.len()] == a[..] {
+            let rest = tokens[i + a.len()..].join(" ");
+            let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':'));
+            return Some(rest.trim().to_string());
+        }
+    }
+    None
+}
+
 /// The browser app used by the web-flow tools on this platform.
 fn browser_app(platform: Platform) -> &'static str {
     match platform {
@@ -4575,6 +4603,23 @@ mod tests {
         assert!(!b2.permissions.allows(&PermissionKey::new("App", "Other", "click", "button go"), now));
         assert_eq!(b2.permissions.session(), b2.context.session());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn suffix_after_phrase_keeps_all_remaining_steps() {
+        let req = "Okay, open the browser and go to Wikipedia, search for the Eiffel Tower, scroll down a little, and open the first article. Then open YouTube, search for a short piano lesson, and play the first video.";
+        assert_eq!(
+            suffix_after_phrase(req, "Wikipedia").as_deref(),
+            Some("search for the Eiffel Tower, scroll down a little, and open the first article. Then open YouTube, search for a short piano lesson, and play the first video.")
+        );
+        let req2 = "search for the Eiffel Tower, scroll down a little, and open the first article. Then open YouTube, search for a short piano lesson, and play the first video.";
+        assert_eq!(
+            suffix_after_phrase(req2, "Eiffel Tower").as_deref(),
+            Some("scroll down a little, and open the first article. Then open YouTube, search for a short piano lesson, and play the first video.")
+        );
+        let req3 = "Then open YouTube, search for a short piano lesson, and play the first video.";
+        assert_eq!(suffix_after_phrase(req3, "YouTube").as_deref(), Some("search for a short piano lesson, and play the first video."));
+        assert_eq!(suffix_after_phrase(req3, "missing"), None);
+        assert_eq!(suffix_after_phrase(req3, ""), None);
     }
     #[test]
     fn visual_crop_maps_full_region_corners_offsets_and_aspect() {

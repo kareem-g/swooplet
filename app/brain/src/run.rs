@@ -1663,7 +1663,10 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         let screen_changed = acted && screen_key(&self.screen) != before;
         let frame_changed = acted && frame_before.zip(self.host.frame_key()).is_some_and(|(a, b)| a != b);
-        let changed = screen_changed || frame_changed;
+        // Screen identity (app/window/accessibility rows) decides whether a
+        // visual instruction actually changed the page; a host frame counter
+        // alone can tick for any input event and must not fake success.
+        let changed = screen_changed;
         self.tell.trace("visual_action_done", json!({
             "instruction": instruction, "acted": acted, "screen_changed": screen_changed,
             "frame_changed": frame_changed, "changed": changed,
@@ -3144,7 +3147,12 @@ mod tests {
         }
         fn act(&self, a: &Act) -> Result<(), String> {
             self.did.borrow_mut().push(a.clone());
-            if let Some((_, items)) = self.after_act.borrow().iter().find(|(act, _)| act == a).cloned() {
+            let same = |x: &Act, y: &Act| match (x, y) {
+                (Act::Click(hx, Spot::At(x1, y1)), Act::Click(hy, Spot::At(x2, y2))) =>
+                    hx == hy && (x1 - x2).abs() < 0.1 && (y1 - y2).abs() < 0.1,
+                _ => x == y,
+            };
+            if let Some((_, items)) = self.after_act.borrow().iter().find(|(act, _)| same(act, a)).cloned() {
                 *self.override_items.borrow_mut() = Some(items);
             }
             if !self.frozen {
@@ -3286,8 +3294,16 @@ mod tests {
     }
     #[test]
     fn say_look_takes_a_screenshot_and_follows_the_vision_answer() {
+        let click = Act::Click(How::Click, Spot::At(500.5, 400.4));
+        let p = std::rc::Rc::new(Pretend {
+            yes: true,
+            after_act: RefCell::new(vec![(click, page_screen())]),
+            ..Default::default()
+        });
         let answers = script(&[SEEN, "look", "click 500 500", SEEN2, SEEN], &[NOT_BLOCKED, NOT_BLOCKED, DONE_TASK]);
-        let (o, p, _) = go("click the blue bird", answers, true);
+        let (m, _) = pretend(answers);
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        let o = b.run(&Said::Text("click the blue bird".into()));
         assert_eq!(o, Outcome::Done);
         assert!(p.shots.borrow().len() >= 2);
         assert!(matches!(&p.did.borrow()[0], Act::Click(_, Spot::At(_, _))), "{:?}", p.did.borrow());

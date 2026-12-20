@@ -33,7 +33,7 @@ SAY = {
     "mid": ["Open the calculator,", "then press one,", "then press two,", "then press times,", "then press eight,", "then press equals."],
     "late": ["Open the calculator,", "then press four,", "then press five,", 2.5, "then press times,", "then press two,", "then press equals."],
     "repeat": ["Open the calculator.", "Press five,", "press five,", "press equals."],
-    "cancel": ["Write a long story about a cat who lives on the moon.", 5.0, "Never mind."],
+    "cancel": ["Write a long story about a cat who lives on the moon.", 6.5, "Never mind."],
     "change": ["Open Chess.", 0.1, "Actually, open the calculator."],
     "long": ["Open TextEdit,", "then write a shopping list with rice, apples and milk,", "then save it,", "then put the window on the left,",
              "then open the calculator,", "then put the window on the right,", "then work out twelve times fifteen."],

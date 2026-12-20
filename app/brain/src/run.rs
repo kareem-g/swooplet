@@ -5720,12 +5720,19 @@ fn exact_name_matches(utterance: &str, entries: &[apps::AppEntry]) -> Vec<String
         let mut entry_best = 0usize;
         for name in entry.all_names() {
             let name_tokens = apps::tokenize(&name);
-            if name_tokens.is_empty() || name_tokens.len() > uttered.len() {
+            if name_tokens.is_empty() {
                 continue;
             }
-            if uttered
-                .windows(name_tokens.len())
-                .any(|window| window == name_tokens.as_slice())
+            // Spoken names come with other spaces: "text edit" for TextEdit.
+            // Very short names are only taken as written.
+            let whole = name_tokens.concat();
+            let spaced = whole.chars().count() >= 5
+                && (1..=(name_tokens.len() + 2).min(uttered.len()))
+                    .any(|n| uttered.windows(n).any(|window| window.concat() == whole));
+            if spaced
+                || uttered
+                    .windows(name_tokens.len())
+                    .any(|window| window == name_tokens.as_slice())
             {
                 entry_best = entry_best.max(name_tokens.len());
             }
@@ -7789,6 +7796,19 @@ mod tests {
             running,
             windows,
         }
+    }
+
+    #[test]
+    fn an_app_name_is_found_however_it_is_spaced() {
+        let entries = [
+            app_entry_fixture("org.example.quuxpad", "QuuxPad", "", false, 0),
+            app_entry_fixture("org.example.other", "Other Pad", "", false, 0),
+            app_entry_fixture("org.example.go", "GoTo", "", false, 0),
+        ];
+        assert_eq!(exact_name_matches("open quux pad", &entries), ["org.example.quuxpad"]);
+        assert_eq!(exact_name_matches("open otherpad please", &entries), ["org.example.other"]);
+        assert!(exact_name_matches("go to the top", &entries).is_empty());
+        assert!(exact_name_matches("open the pad", &entries).is_empty());
     }
 
     #[test]

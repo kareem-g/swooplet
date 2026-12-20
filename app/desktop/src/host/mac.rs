@@ -194,12 +194,14 @@ const ASK: [&str; 13] = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXV
 struct Found {
     items: Vec<Item>,
     places: Vec<(El, Rect)>,
+    /// a sheet or a modal dialog, in the window or in a web page
+    dialog: bool,
 }
 /// Reads one window from top to bottom, in the same words as in training.
 fn read_window(window: &El, until: Instant) -> Found {
     let names = CFArray::from_CFTypes(&ASK.map(CFString::new));
     let view = window.rect().unwrap_or(Rect { x: 0.0, y: 0.0, w: 1e5, h: 1e5 });
-    let mut f = Found { items: vec![], places: vec![] };
+    let mut f = Found { items: vec![], places: vec![], dialog: window.get("AXModal").as_ref().and_then(number) == Some(1.0) };
     walk(window, &names, &view, 0, "", false, until, &mut f);
     f
 }
@@ -219,6 +221,9 @@ fn walk(e: &El, names: &CFArray<CFString>, view: &Rect, deep: u32, inside: &str,
         if role != "AXWindow" && role != "AXApplication" && (r.w < 1.0 || r.h < 1.0 || !r.touches(view)) && !matches!(role.as_str(), "AXGroup" | "AXOutline" | "AXList" | "AXTable" | "AXWebArea") {
             return;
         }
+    }
+    if role == "AXSheet" || matches!(sub.as_str(), "AXDialog" | "AXSystemDialog" | "AXApplicationDialog" | "AXApplicationAlertDialog") {
+        f.dialog = true;
     }
     let on = v[10].as_ref().and_then(number) != Some(0.0);
     let named = |list: &[usize]| list.iter().map(|&i| t(i)).find(|s| !s.trim().is_empty()).unwrap_or_default();
@@ -1861,6 +1866,7 @@ impl Native {
             s.edited = w.get("AXDocumentEdited").as_ref().and_then(number) == Some(1.0);
             let found = read_window(&w, Instant::now() + Duration::from_millis(700));
             s.items = found.items;
+            s.dialog = found.dialog;
             *self.places.borrow_mut() = found.places;
         }
         Some(s)

@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use swooplet_brain::apps::levenshtein;
 use swooplet_brain::ears::{Heard, Speech, base64, wav};
 use swooplet_brain::flow::{Do, Line, Talk};
 use swooplet_brain::judge;
@@ -2111,6 +2112,21 @@ fn locate(words: &[String], phrase: &[String], from: usize) -> Option<Span> {
         .map(|start| Span { start, end: start + phrase.len() })
 }
 
+/// As `locate`, for words that were heard another way in the meantime ("text
+/// edit", "text at it"): the place that sounds most like it. At most one
+/// letter in four may be another one.
+fn locate_near(words: &[String], phrase: &[String], from: usize) -> Option<Span> {
+    let want = phrase.concat();
+    let long = want.chars().count();
+    (from..words.len())
+        .flat_map(|start| (phrase.len().saturating_sub(1).max(1)..=phrase.len() + 2).map(move |n| Span { start, end: start + n }))
+        .filter(|s| s.end <= words.len())
+        .map(|s| (levenshtein(&words[s.start..s.end].concat(), &want), s))
+        .filter(|(off, _)| off * 4 <= long)
+        .min_by_key(|(off, s)| (*off, s.start))
+        .map(|(_, s)| s)
+}
+
 /// How much of the live transcript is already running: the first `end`
 /// tokens (`words` holds them as they were when started).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -2123,12 +2139,19 @@ impl Cursor {
     fn advanced(words: &[String], end: usize) -> Cursor {
         Cursor { end, words: words[..end].to_vec() }
     }
-    /// Realigns against a newer transcript. The started region never moves
-    /// back or grows here, so revised words cannot make a step run twice; the
+    /// Realigns against a newer transcript. The started region moves only as
+    /// far as its words were heard as more or fewer words ("text edit", "text
+    /// at it"), so revised words cannot make a step run twice or lose one; the
     /// returned flag says whether already started words were changed.
     fn realign(&self, words: &[String]) -> (Cursor, bool) {
-        let end = self.end.min(words.len());
+        let mut end = self.end.min(words.len());
         let revised = end < self.end || words[..end] != self.words[..];
+        if revised && end == self.end {
+            let was = self.words.concat();
+            end = (end.saturating_sub(2).max(1)..=(end + 2).min(words.len()))
+                .min_by_key(|&e| (levenshtein(&words[..e].concat(), &was), e.abs_diff(self.end)))
+                .unwrap_or(end);
+        }
         (Cursor::advanced(words, end), revised)
     }
 }
@@ -2160,6 +2183,35 @@ fn steps_of(cursor: &Cursor, words: &[String], steps: &[String], least: usize) -
     out
 }
 
+/// The waiting steps in newer words, in order. One that was heard another way
+/// since is taken as it is heard now. One that is nowhere to be found ends the
+/// list, so that the steps after it never jump over it: the next look at the
+/// words finds them all again.
+fn waiting_steps(cursor: &Cursor, words: &[String], steps: &[String]) -> Vec<(String, Span)> {
+    let mut from = cursor.end;
+    let mut out = Vec::new();
+    for step in steps {
+        let phrase = speech_words(step);
+        if phrase.len() < MIN_STEP_WORDS {
+            continue;
+        }
+        if let Some(span) = locate(words, &phrase, from) {
+            from = span.end;
+            out.push((step.clone(), span));
+        } else if out.is_empty() && locate(&words[..cursor.end], &phrase, 0).is_some() {
+            continue; // started in the meantime
+        } else if let Some(span) = locate_near(words, &phrase, from) {
+            from = span.end;
+            out.push((words[span.start..span.end].join(" "), span));
+        } else if out.is_empty() && locate_near(&words[..cursor.end], &phrase, 0).is_some() {
+            continue;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// A step may start once the person went on past it, or the words held still.
 fn settled(span: Span, words: usize, still: Duration) -> bool {
     span.end < words || still >= SETTLE
@@ -2169,7 +2221,7 @@ fn settled(span: Span, words: usize, still: Duration) -> bool {
 /// very end may have been cut off ("type hello" of "type hello world"), so once
 /// more words arrive it has to be found again in the newer transcript.
 fn whole_steps(cursor: &Cursor, words: &[String], steps: &[String]) -> Vec<String> {
-    fresh_steps(cursor, words, steps).into_iter().filter(|(_, span)| span.end < words.len()).map(|(step, _)| step).collect()
+    waiting_steps(cursor, words, steps).into_iter().filter(|(_, span)| span.end < words.len()).map(|(step, _)| step).collect()
 }
 
 /// How many of the located steps, from the first, may start now.
@@ -2412,13 +2464,13 @@ fn advance(app: &AppHandle, p: &mut PartialRun, t: &mut Talk, settled_now: bool)
         trace::emit("partial_revised", json!({"heard": p.latest}));
     }
     p.cursor = cursor;
-    let located = fresh_steps(&p.cursor, &words, &p.waiting);
+    let located = waiting_steps(&p.cursor, &words, &p.waiting);
     let still = if settled_now { SETTLE } else { p.changed_at.elapsed() };
     let n = ready_count(&located, words.len(), still);
-    p.waiting = located.iter().skip(n).map(|(step, _)| step.clone()).collect();
     if n == 0 {
         return;
     }
+    p.waiting = located.iter().skip(n).map(|(step, _)| step.clone()).collect();
     let end = located[n - 1].1.end;
     let steps: Vec<String> = located.into_iter().take(n).map(|(step, _)| step).collect();
     p.cursor = Cursor::advanced(&words, end);
@@ -3718,6 +3770,30 @@ mod tests {
         assert_eq!(last_words("one two three", 8), "one two three");
         assert_eq!(last_words("one two three four five six seven eight nine ten", 8), "three four five six seven eight nine ten");
     }
+    #[test]
+    fn a_step_heard_another_way_since_is_neither_lost_nor_jumped_over() {
+        let steps = ["Open text edit".to_string(), "write a shopping list".to_string(), "save it".to_string()];
+        let now = speech_words("Open text at it, then write a shopping list, then save it, then");
+        let got: Vec<String> = waiting_steps(&Cursor::default(), &now, &steps).into_iter().map(|(s, _)| s).collect();
+        assert_eq!(got, ["open text at it", "write a shopping list", "save it"]);
+        // the newest words count: another number is not the old step
+        let other = waiting_steps(&Cursor::default(), &speech_words("press nine, then"), &["press five".to_string()]);
+        assert!(other.iter().all(|(s, _)| s == "press nine"));
+        // not there at all: what follows waits as well
+        let now = speech_words("Open the door, then write a shopping list, then");
+        assert!(waiting_steps(&Cursor::default(), &now, &["draw a circle".to_string(), steps[1].clone()]).is_empty());
+        // started already: left out, and the next one is found
+        let now = speech_words("Open text at it, then write a shopping list, then");
+        let cursor = Cursor::advanced(&now, 4);
+        let got: Vec<String> = waiting_steps(&cursor, &now, &steps[..2]).into_iter().map(|(s, _)| s).collect();
+        assert_eq!(got, ["write a shopping list"]);
+        // and the place moves along with the words that were started
+        let (moved, revised) = cursor.realign(&speech_words("Open text edit write a shopping list"));
+        assert_eq!((moved.end, revised), (3, true));
+        let (back, _) = moved.realign(&now);
+        assert_eq!(back.end, 4);
+    }
+
     #[test]
     fn a_step_is_found_where_it_is_said_so_a_repeat_is_a_second_step() {
         let steps = vec!["press one".to_string(), "press one".to_string()];

@@ -256,10 +256,14 @@ def check_change(c):
 def check_long(c):
     text = save_text(c.file).lower()
     words = all(w in text for w in ("rice", "apple", "milk"))
-    shown = has_num(see(), 180)
-    steps = len(acts_ok(c.ev))
+    # "work out" does not say where: in the Calculator, or told by Swooplet
+    shown = "in the app" if has_num(see(), 180) else "told" if re.search(r"^answer: .*(?<![\d.])180(?![\d.])", c.log, re.M) else ""
+    ends = [e for e in c.ev if e["event"] == "goal_end"]
+    did = ends[-1]["data"].get("did", []) if ends else []
+    opened = [x for x in did if x.startswith("Opened")]
     done = bool(c.end) and c.end[0] == "done"
-    return words and shown and steps >= 10 and done, f"list words: {words}; 180 on screen: {shown}; ok steps: {steps}; done: {done}"
+    ok = words and bool(shown) and len(did) >= 7 and len(opened) == 2 and done
+    return ok, f"list words: {words}; 180: {shown or 'nowhere'}; done: {done}; did {len(did)} of 7: {', '.join(did)}"
 
 
 def check_remark(c):

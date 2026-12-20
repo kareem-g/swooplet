@@ -23,7 +23,7 @@ from mac_try import EXE, APP, T, LOG, tell, log, until, see, paper
 
 VOICE = "af_heart"
 RATE = 24000  # Kokoro's rate; the clips are written at 16 kHz
-KOKORO = Path(os.environ.get("SWOOPLET_KOKORO", "models/kokoro"))
+KOKORO = Path(os.environ.get("SWOOPLET_KOKORO", Path(__file__).resolve().parents[2] / "models/kokoro"))
 CLIPS = Path(os.environ.get("SWOOPLET_CLIPS", T / "clips"))
 TRACE = Path(os.environ.get("SWOOPLET_TRACE", T / "voice-trace.jsonl"))
 MANIFEST = CLIPS / "manifest.json"

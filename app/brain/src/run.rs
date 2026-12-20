@@ -3663,12 +3663,34 @@ impl<H: Host, T: Tell> Brain<H, T> {
         let button = self.pick_row(&m, &list, "press play", |r| r.role == "button")
             .filter(|r| crate::judge::starts_playing(&m, &r.name, &self.stopper) == Some(true));
         self.tell.trace("resume_video", json!({"said": said.words(), "button": button.as_ref().map(|r| &r.name)}));
-        let Some(button) = button else { return Ok(false) };
+        let Some(mut button) = button else { return Ok(false) };
         if !self.can_act(job) || self.gate(GateAction::Click(&button), said).is_none() { return Ok(false); }
-        self.act(Act::Click(How::Click, Spot::Row(button)))?;
-        for _ in 0..3 {
-            self.sleep_alive(500, job)?;
-            if self.frame_motion(job)?.0 { return Ok(true); }
+        for again in [false, true] {
+            self.act(Act::Click(How::Click, Spot::Row(button)))?;
+            for _ in 0..3 {
+                self.sleep_alive(500, job)?;
+                if self.frame_motion(job)?.0 { return Ok(true); }
+            }
+            if again { break; }
+            // Look again, as a person would: hidden player controls can take
+            // the first click only to show themselves, and a video that is
+            // loading starts a moment later.
+            self.see_screen();
+            let list = make_list_for(&self.screen, "");
+            let still = self.pick_row(&m, &list, "press play", |r| r.role == "button")
+                .filter(|r| crate::judge::starts_playing(&m, &r.name, &self.stopper) == Some(true));
+            self.tell.trace("resume_video_again", json!({"button": still.as_ref().map(|r| &r.name)}));
+            match still {
+                Some(b) if self.can_act(job) => button = b,
+                Some(_) => return Ok(false),
+                None => {
+                    for _ in 0..4 {
+                        self.sleep_alive(500, job)?;
+                        if self.frame_motion(job)?.0 { return Ok(true); }
+                    }
+                    break;
+                }
+            }
         }
         Err(Stop("I pressed play, but the video is not visibly playing".into()))
     }

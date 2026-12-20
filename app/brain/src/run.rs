@@ -1500,7 +1500,14 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 ordered.push(entry);
             }
         }
-        screen.app_entries = ordered;
+        // The list has room for some of the apps only. One that is named, in
+        // whatever spelling it was heard, has to be among them.
+        let named = exact_name_matches(&self.goal, &ordered);
+        let (mut first, rest): (Vec<_>, Vec<_>) = ordered
+            .into_iter()
+            .partition(|e| named.iter().any(|id| id == e.stable_id()) || apps::named_in_another_form(&self.goal, e.display_name()));
+        first.extend(rest);
+        screen.app_entries = first;
     }
 
     fn decide_app_candidates(
@@ -7833,6 +7840,18 @@ mod tests {
         *p.override_items.borrow_mut() = Some(vec![Item { id: 1, role: "button", name: "About Quuxpad".into(), value: String::new() }]);
         assert_eq!(b.run(&Said::Text("open quux pad".into())), Outcome::Done, "{:?}", p.events.borrow());
         assert_eq!(p.did.borrow().clone(), vec![Act::Open("org.example.quuxpad".into())]);
+    }
+
+    #[test]
+    fn an_app_that_is_named_is_in_the_list_whatever_the_spelling() {
+        for said in ["open quux pad", "open quux bad"] {
+            let (_, mut b) = live(&[], &[]);
+            let mut screen = Screen { app_entries: (0..60).map(|i| app_entry_fixture(&format!("org.example.open{i}"), &format!("Open Pad {i}"), "open pad", true, 1)).collect(), ..Default::default() };
+            screen.app_entries.push(app_entry_fixture("org.example.quuxpad", "QuuxPad", "", false, 0));
+            b.goal = said.into();
+            b.rank_screen_apps(&mut screen);
+            assert_eq!(screen.app_entries[0].stable_id(), "org.example.quuxpad", "{said}");
+        }
     }
 
     #[test]

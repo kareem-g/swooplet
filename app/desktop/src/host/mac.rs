@@ -1719,6 +1719,10 @@ impl Native {
         let entries = merge_entries(&registry, &running);
         resolve_entry(&entries, query).cloned()
     }
+    /// What people call the app with this id.
+    pub fn app_name(&self, id: &str) -> Option<String> {
+        self.resolve_target(id).map(|e| primary_name(&e))
+    }
     fn resolve_target(&self, query: &str) -> Option<AppEntry> {
         if let Some(entry) = self.resolve_query(query) {
             return Some(entry);

@@ -2133,11 +2133,26 @@ fn locate_near(words: &[String], phrase: &[String], from: usize) -> Option<Span>
 struct Cursor {
     end: usize,
     words: Vec<String>,
+    /// what followed them then
+    after: Vec<String>,
+}
+
+/// How many words have to be put in, left out or changed to get from one to the other.
+fn words_apart(a: &[String], b: &[String]) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut corner = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.iter().enumerate() {
+            let best = (corner + usize::from(x != y)).min(row[j] + 1).min(row[j + 1] + 1);
+            corner = std::mem::replace(&mut row[j + 1], best);
+        }
+    }
+    row[b.len()]
 }
 
 impl Cursor {
     fn advanced(words: &[String], end: usize) -> Cursor {
-        Cursor { end, words: words[..end].to_vec() }
+        Cursor { end, words: words[..end].to_vec(), after: words[end..].to_vec() }
     }
     /// Realigns against a newer transcript. The started region moves only as
     /// far as its words were heard as more or fewer words ("text edit", "text
@@ -2149,7 +2164,11 @@ impl Cursor {
         if revised && end == self.end {
             let was = self.words.concat();
             end = (end.saturating_sub(2).max(1)..=(end + 2).min(words.len()))
-                .min_by_key(|&e| (levenshtein(&words[..e].concat(), &was), e.abs_diff(self.end)))
+                .min_by_key(|&e| {
+                    let apart = words_apart(&self.words, &words[..e]) + words_apart(&self.after, &words[e..]);
+                    // in doubt not back: that would do a step a second time
+                    (apart, e < self.end, levenshtein(&words[..e].concat(), &was), e.abs_diff(self.end))
+                })
                 .unwrap_or(end);
         }
         (Cursor::advanced(words, end), revised)
@@ -3619,10 +3638,10 @@ fn main() {
                     // playback window began: a real utterance cancels it too.
                     hush_voice(&pill);
                 }
-                // Fence a running job at the same moment, so a stale answer
-                // can never race the new utterance.
-                if takeover && s.stopper.active() {
-                    s.stop_all();
+                // Hold a running job at the same moment, so that it can never
+                // race the new words. `follow` ends it or goes on from it.
+                if takeover {
+                    s.stopper.hold();
                 }
                 let _ = s.talk.send(Talking::Words(key, w.text.clone()));
             });
@@ -3859,6 +3878,12 @@ mod tests {
         assert_eq!((moved.end, revised), (3, true));
         let (back, _) = moved.realign(&now);
         assert_eq!(back.end, 4);
+        // a number written out is still the same word
+        let digits = speech_words("Open the calculator, then press 4, then");
+        for later in ["Open the calculator, then press four, then press five.", "Open the calculator, then press four"] {
+            assert_eq!(Cursor::advanced(&digits, 6).realign(&speech_words(later)).0.end, 6, "{later}");
+        }
+        assert_eq!(Cursor::advanced(&digits[..6], 6).realign(&speech_words("Open the calculator, then press four, then press five")).0.end, 6);
     }
 
     #[test]

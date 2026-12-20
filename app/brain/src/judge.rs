@@ -181,10 +181,12 @@ pub fn page_not_app(m: &crate::net::Model, said: &str, app: &str, stop: &Stopper
     let app = crate::words::safe(app);
     Some(rather_when(m, "A website is open.\n", said, &format!("Open the web page of {app}"), &format!("Start the program {app}"), false, stop)? > -0.3)
 }
+/// From here on it is the control for `opens_search`.
+pub const SEARCH_BY: f64 = 0.3;
 /// Is this the control that brings up the search box of a website? On seven
 /// pages the right ones had 0.49 or more, and all others 0.17 or less.
-pub fn opens_search(m: &crate::net::Model, role: &str, name: &str, stop: &Stopper) -> Option<bool> {
-    Some(own_yes(m, &format!("A website is open. One of its controls is the {role} \"{}\".\n\nIs this the control to press to search the website? Answer only yes or no.", crate::words::safe(name)), stop)? > 0.3)
+pub fn opens_search(m: &crate::net::Model, role: &str, name: &str, stop: &Stopper) -> Option<f64> {
+    own_yes(m, &format!("A website is open. One of its controls is the {role} \"{}\".\n\nIs this the control to press to search the website? Answer only yes or no.", crate::words::safe(name)), stop)
 }
 /// "Make it full screen", and not just larger: measured on 18 requests, which
 /// the limit was also set on: 16 right.

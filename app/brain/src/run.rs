@@ -1184,14 +1184,26 @@ impl<H: Host, T: Tell> Brain<H, T> {
         let a = m.ask_within(&prompt, &format!("root ::= \"click \" ({})\n", rows.join(" | ")), 12, &self.stopper).ok()?;
         let Some(Step::Click(_, To::Row(n))) = parse(&a).into_iter().next() else { return None };
         let r = self.row(n).ok()?;
-        let ask = format!(
-            "<|im_start|>system\nYou answer yes or no.<|im_end|>\n<|im_start|>user\nApp: {}\nThe person said: {what}\nButton: {}\n\nDoes clicking this button do what the person said? Answer only yes or no.<|im_end|>\n<|im_start|>assistant\n",
-            crate::words::safe(&self.screen.app),
-            crate::words::safe(&r.name)
-        );
-        let fits = crate::decide::yes_of(&m.first_logits(&ask, &self.stopper).ok()?)?;
+        let fit = |name: &str| {
+            let ask = format!(
+                "<|im_start|>system\nYou answer yes or no.<|im_end|>\n<|im_start|>user\nApp: {}\nThe person said: {what}\nButton: {}\n\nDoes clicking this button do what the person said? Answer only yes or no.<|im_end|>\n<|im_start|>assistant\n",
+                crate::words::safe(&self.screen.app),
+                crate::words::safe(name)
+            );
+            crate::decide::yes_of(&m.first_logits(&ask, &self.stopper).ok()?)
+        };
+        let mut fits = fit(&r.name)?;
+        let mut good = fits >= FITS;
+        // "Pause keyboard shortcut k": what comes after the word that was said
+        // makes the model doubt. Measured on 16: the limit keeps 6 of 7, and
+        // lets 1 of 9 wrong ones through.
+        let first = r.name.split_whitespace().next().unwrap_or("");
+        if !good && r.role == "button" && first != r.name && says_name(said.words(), first) {
+            fits = fit(first)?;
+            good = fits >= 0.41;
+        }
         self.tell.trace("named_otherwise", json!({"said": said.words(), "control": r.name, "fits": fits}));
-        (fits >= FITS).then_some(a)
+        good.then_some(a)
     }
 
     /// Does the steps of one request in order, the same way as steps that
@@ -3667,6 +3679,11 @@ impl<H: Host, T: Tell> Brain<H, T> {
     fn video_task_flow(&mut self, said: &Said, number: u32, _deep: u32, job: u64) -> Go {
         if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
         let goal = self.goal.clone();
+        // It was opened by an earlier part of this request and starts by itself.
+        if number == 0 && self.on_site() && self.frame_motion(job)?.0 {
+            self.tell.trace("video_verify", json!({"plays_already": true}));
+            return Ok(true);
+        }
         if number == 0 && self.resume_video(said, job)? { return Ok(true); }
         let mut opened = false;
         let mut play_clicks = 0u32;
@@ -3987,13 +4004,24 @@ impl<H: Host, T: Tell> Brain<H, T> {
         let address = |r: &Row| site.as_ref().is_some_and(|s| r.value.to_lowercase().contains(s.as_str()));
         let field = |r: &Row| is_entry_role(&r.role) && r.role != "password field" && !address(r);
         let what = "click the search box of the page";
-        let row = if list.rows.iter().any(field) {
-            self.pick_row(m, &list, what, field)
+        // Menus and other apps are no part of the website.
+        let mut shown = make_list_for(&self.screen, "");
+        let hidden: Vec<String> = shown.rows.iter().enumerate().filter(|(_, r)| matches!(r.role, "menu" | "app")).map(|(i, _)| format!("{:03} ", i + 1)).collect();
+        shown.text = shown.text.lines().filter(|l| !hidden.iter().any(|n| l.starts_with(n.as_str()))).collect::<Vec<_>>().join("\n");
+        let mut no: Vec<String> = Vec::new();
+        let mut row = None;
+        if list.rows.iter().any(field) {
+            row = self.pick_row(m, &shown, what, field);
         } else {
-            self.pick_row(m, &list, what, |r| matches!(r.role, "button" | "dropdown"))
-                .filter(|r| crate::judge::opens_search(m, &r.role, &r.name, &self.stopper) == Some(true))
-        };
-        self.tell.trace("site_search", json!({"query": query, "control": row.as_ref().map(|r| format!("{} {}", r.role, r.name))}));
+            for _ in 0..4 {
+                let Some(r) = self.pick_row(m, &shown, what, |r| matches!(r.role, "button" | "dropdown") && !no.contains(&r.name)) else { break };
+                let p = crate::judge::opens_search(m, r.role, &r.name, &self.stopper);
+                self.tell.trace("opens_search", json!({"role": r.role, "name": r.name, "p": p}));
+                if p.is_some_and(|p| p >= crate::judge::SEARCH_BY) { row = Some(r); break; }
+                no.push(r.name);
+            }
+        }
+        self.tell.trace("site_search", json!({"query": query, "control": row.as_ref().map(|r| format!("{} {}", r.role, r.name)), "rejected": no}));
         let n = row.and_then(|row| list.rows.iter().position(|r| r.role == row.role && r.name == row.name && r.value == row.value));
         let Some(n) = n else { return Err(Stop("I could not find the search box of this website".into())) };
         self.list = list;
@@ -4108,7 +4136,8 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// one types; when they are there, nothing has to be sent off.
     fn page_search_for(&mut self, query: &str, own: bool, peek: bool, job: u64) -> Result<(), Stop> {
         self.tell.status(Kind::Look, query);
-        let search_intent = self.search_intent_for(query, job)?;
+        // looking for something to open on the website: the search is sent off
+        let search_intent = if peek { SearchIntent::Submit } else { self.search_intent_for(query, job)? };
         if search_intent == SearchIntent::Review {
             self.tell.trace("search_review", json!({
                 "query": query, "reason": "intent_review", "goal": self.goal,
@@ -4697,26 +4726,40 @@ impl<H: Host, T: Tell> Brain<H, T> {
         // The whole window in full screen: the model only knows "window full",
         // which makes it larger, or takes the button of a video for it.
         if let (Some(full), true) = (self.host.full_screen(), quick) {
+            let app = name_words(&self.screen.app);
+            let heard = name_words(said.words());
+            let app_said = !app.is_empty() && app.iter().all(|w| heard.contains(w));
             let meant = match parse(&a).first() {
-                None | Some(Step::Look | Step::Wait) => full,
+                None | Some(Step::Look | Step::Wait) => full || app_said,
                 Some(Step::Key(k, _)) => { let p = self.host.platform(); shortcut(k, p) == shortcut("fullscreen", p) }
                 Some(Step::Window(w)) => w == "full",
-                Some(Step::Click(_, To::Row(n)) | Step::Set(n, _)) => self.row(*n).is_ok_and(|r| r.role == "button" && {
-                    let app = name_words(&self.screen.app);
-                    let (said, name) = (name_words(said.words()), name_words(&r.name));
-                    !app.is_empty() && app.iter().all(|w| said.contains(w) && !name.contains(w))
+                // in full screen: the button that puts only a video there does not leave it
+                Some(Step::Click(_, To::Row(n)) | Step::Set(n, _)) if full => self.row(*n).is_ok_and(|r| r.role == "button" && shares_words(&r.name, said.words())
+                    && matches!(self.mind(), Ok(Mind::Local(m)) if crate::judge::leaves_full_screen(m, &r.name, &self.stopper) == Some(false))),
+                Some(Step::Click(_, To::Row(n)) | Step::Set(n, _)) => app_said && self.row(*n).is_ok_and(|r| r.role == "button" && {
+                    let name = name_words(&r.name);
+                    !app.iter().any(|w| name.contains(w))
                 }),
                 _ => false,
             };
             if let (true, Ok(Mind::Local(m))) = (meant, self.mind()) {
                 let to = if full {
-                    (crate::judge::leaves_full_screen(m, said.words(), &self.stopper) == Some(true)).then_some("unscreen")
+                    let leaves = crate::judge::leaves_full_screen(m, said.words(), &self.stopper) == Some(true);
+                    // it is there already: nothing to make larger
+                    let stays = || a == "window full" && crate::judge::full_screen(m, said.words(), &self.stopper) == Some(true);
+                    if leaves { Some("unscreen") } else if stays() { Some("screen") } else { None }
                 } else {
                     (crate::judge::full_screen(m, said.words(), &self.stopper) == Some(true)).then_some("screen")
                 };
                 self.tell.trace("full_screen", json!({"said": said.words(), "now": full, "answer": a, "to": to}));
                 if let Some(to) = to { a = format!("window {to}"); }
             }
+        }
+        // "Go to ... and find me a lesson": to write something on a website, a
+        // field has to have the keyboard. Else it is something to look for.
+        if quick && matches!(parse(&a).first(), Some(Step::Write)) && self.on_site() && self.host.in_a_field() == Some(false) {
+            self.tell.trace("write_without_field", json!({"said": said.words()}));
+            a = "look".into();
         }
         // "Open text edit" is easily taken for the menu item "About TextEdit".
         if quick {
@@ -4757,7 +4800,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
             self.remark = true;
             return Ok(true);
         }
-        if unsure && !talk && matches!(parse(&a).first(), Some(Step::Look)) {
+        if unsure && !talk && matches!(parse(&a).first(), Some(Step::Look | Step::Wait)) {
             if let Some(found) = self.named_otherwise(said, &list_text, job) {
                 a = found;
             }
@@ -4775,7 +4818,8 @@ impl<H: Host, T: Tell> Brain<H, T> {
             let plain = match raw_parsed.first() {
                 None | Some(Step::Look | Step::Wait | Step::Unknown(_)) => false,
                 // going into a field and leaving it there is seldom all that was meant
-                Some(Step::Click(_, To::Row(n))) => self.row(*n).is_ok_and(|r| r.role != "text" && (raw_parsed.len() > 1 || !is_entry_role(&r.role))),
+                // a tab of the website that is named is only part of "find ... on it"
+                Some(Step::Click(_, To::Row(n))) => self.row(*n).is_ok_and(|r| r.role != "text" && !(browser && r.role == "tab") && (raw_parsed.len() > 1 || !is_entry_role(&r.role))),
                 Some(Step::Click(_, To::Point(..))) => false,
                 _ => true,
             };
@@ -4786,7 +4830,16 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 }
                 if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
             }
-            if browser
+            // "Keep playing" is easily taken for another button of the player.
+            let button = match raw_parsed.first() {
+                Some(Step::Click(_, To::Row(n)) | Step::Set(n, _)) => self.row(*n).ok().filter(|r| matches!(r.role, "button" | "checkbox")),
+                _ => None,
+            };
+            if browser && (button.is_some() || !plain) && self.resume_video(said, job)? { return Ok(true); }
+            // A button that they said the name of is that button, also when it
+            // belongs to a video ("make the video full screen").
+            let by_name = button.is_some_and(|r| says_name(said.words(), &r.name));
+            if browser && !by_name
                 && (!plain || matches!(raw_parsed.first(), Some(Step::Click(..))))
                 && self.video_task_classifier(said, job)? == Some(true)
             {
@@ -6090,6 +6143,12 @@ fn names_result(r: &Row, texts: bool) -> bool {
 fn shares_words(a: &str, b: &str) -> bool {
     let a = name_words(a);
     name_words(b).iter().any(|w| a.contains(w))
+}
+/// Are all words of the name said? Single letters are keys ("Mute (m)").
+fn says_name(said: &str, name: &str) -> bool {
+    let said = name_words(said);
+    let mut name = name_words(name).into_iter().filter(|w| w.chars().count() > 1).peekable();
+    name.peek().is_some() && name.all(|w| said.contains(&w))
 }
 /// Does the address of the page, without what was looked for, have the name in it?
 fn page_is_named(address: &str, name: &str) -> bool {
@@ -8251,6 +8310,7 @@ mod tests {
         assert_eq!(name_words("someone/Frob-Nitz-2B"), ["someone", "frob", "nitz", "2b"]);
         assert!(page_is_named("https://frob.org/someone/Zorp-Nitz-2B", "zorp nitz"));
         for not in ["https://zorp.org/", "https://frob.org/find?q=zorp", "https://frob.org/nitz#zorp", "zorp"] { assert!(!page_is_named(not, "zorp"), "{not}"); }
+        assert!(says_name("make the zorp frob now", "Zorp frob (z)") && !says_name("make the zorp", "Zorp frob") && !says_name("a b", "A (b)"));
         assert!(shares_words("Zorp, the film", "the zorp") && !shares_words("Frob", "zorp"));
         let row = |role, name: &str| Row { role, name: name.into(), ..Default::default() };
         assert!(names_result(&row("link", "Frob"), false) && names_result(&row("text", "Frob"), true) && !names_result(&row("text", "Frob"), false) && !names_result(&row("button", "Frob"), true));

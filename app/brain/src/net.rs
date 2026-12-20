@@ -667,7 +667,8 @@ impl Model {
     /// one token generated, nothing parsed from prose.
     pub fn first_logits(&self, prompt: &str, stop: &Stopper) -> Result<Vec<(String, f64)>, String> {
         let mut body = Self::body_value(prompt, &[], 1, false);
-        body["n_probs"] = json!(24);
+        // "yes" and "no" can both be far down; the limits in `judge` were measured with 60
+        body["n_probs"] = json!(60);
         let mut t = String::new();
         self.send("POST", "/completion", &body.to_string(), Some(stop), 30)?.read_to_string(&mut t).map_err(|e| e.to_string())?;
         let v: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;

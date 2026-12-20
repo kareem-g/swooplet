@@ -225,6 +225,10 @@ fn walk(e: &El, names: &CFArray<CFString>, view: &Rect, deep: u32, inside: &str,
             return;
         }
     }
+    // the green button of a window has a name that nobody says; `window` does what it does
+    if matches!(sub.as_str(), "AXZoomButton" | "AXFullScreenButton") {
+        return;
+    }
     if role == "AXSheet" || matches!(sub.as_str(), "AXDialog" | "AXSystemDialog" | "AXApplicationDialog" | "AXApplicationAlertDialog") {
         f.dialog = true;
     }

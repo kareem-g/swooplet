@@ -173,6 +173,8 @@ struct App {
     stopper: Stopper,
     /// waits for a yes or no, with an approval scope for safety confirmations
     asked: Mutex<Option<Sender<(bool, ApprovalScope)>>>,
+    /// the steps of the plan on the card, for the pill's "3/12 Press equals"
+    plan_steps: Mutex<Vec<String>>,
     /// a scoped risk approval selector is waiting on the card
     approval_waiting: AtomicBool,
     talking: AtomicBool,
@@ -1703,6 +1705,8 @@ impl Tell for Popup {
         s.blocker.clear();
         s.panel.store(true, SeqCst);
         let _ = self.0.emit_to("pill", "panel", true);
+        *s.plan_steps.lock().unwrap() = steps.to_vec();
+        let _ = self.0.emit_to("pill", "plan", json!({"clear": true}));
         show_all(&self.0, "card", "card", json!({"ask": ask, "steps": steps}));
         // A voice answer resumes the plan without going through submit's
         // "think" pill state; replace the old blocker question on the pill
@@ -1716,13 +1720,19 @@ impl Tell for Popup {
         if !self.live() {
             return;
         }
-        show_all(&self.0, "card", "more", json!({"ask": steps.join(", then "), "steps": steps}));
+        // always the whole plan so far, not only what is new
+        *self.0.state::<App>().plan_steps.lock().unwrap() = steps.to_vec();
+        show_all(&self.0, "card", "more", json!({"steps": steps}));
     }
     fn step(&self, at: usize, how: Progress, text: &str) {
         if !self.live() {
             return;
         }
         if how == Progress::Now {
+            let steps = self.0.state::<App>().plan_steps.lock().unwrap().clone();
+            if steps.len() > 1 && at < steps.len() {
+                let _ = self.0.emit_to("pill", "plan", json!({"at": at, "total": steps.len(), "label": steps[at]}));
+            }
             if let Some(t) = self.0.state::<App>().speech_at.lock().unwrap().take() {
                 log(format_args!("latency: speech-start->first-action {} ms", t.elapsed().as_millis()));
             }
@@ -3453,7 +3463,7 @@ fn main() {
                 }
                 let _ = s.talk.send(Talking::Words(key, w.text.clone()));
             });
-            app.manage(App { live, talk, round: AtomicU64::new(0), job_round: AtomicU64::new(0), halted: Mutex::default(), speech_at: Mutex::default(), speech_ends: Mutex::default(), spoken: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), memory, panel: AtomicBool::new(false), blocker: Blocker::default(), card_height: Mutex::new(120.0), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), approval_waiting: AtomicBool::new(false), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), talk_key: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, pasted: Mutex::default(), updates: Mutex::new(updates), update_file, updating: AtomicBool::new(false), mind: Mutex::new(Err("The model is starting".into())) });
+            app.manage(App { live, talk, round: AtomicU64::new(0), job_round: AtomicU64::new(0), halted: Mutex::default(), speech_at: Mutex::default(), speech_ends: Mutex::default(), spoken: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), memory, panel: AtomicBool::new(false), blocker: Blocker::default(), card_height: Mutex::new(120.0), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), plan_steps: Mutex::default(), approval_waiting: AtomicBool::new(false), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), talk_key: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, pasted: Mutex::default(), updates: Mutex::new(updates), update_file, updating: AtomicBool::new(false), mind: Mutex::new(Err("The model is starting".into())) });
             let h = app.handle().clone();
             // Default display is the MAIN one everywhere (agent vision,
             // phone stream, Settings, iOS). One-time migration: an old

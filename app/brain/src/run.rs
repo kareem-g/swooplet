@@ -4000,7 +4000,13 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         // Action decision: native model over the raw numbered screen list.
         let list_text = self.action_list_text(said);
-        let a = self.act_model(said, &list_text, job)?;
+        let mut a = self.act_model(said, &list_text, job)?;
+        // "wait" means that the sentence sounds unfinished ("type hello").
+        // Here it is finished, so say so the way writing does: with a full stop.
+        if quick && matches!(parse(&a).first(), None | Some(Step::Wait)) && said.words().trim_end().ends_with(char::is_alphanumeric) {
+            let ended = Said::Text(format!("{}.", said.words().trim_end()));
+            a = self.act_model(&ended, &list_text, job)?;
+        }
         if std::env::var_os("SWOOPLET_TRACE").is_some() {
             eprintln!("[model] list ({} rows):\n{}\n[model] answer: {:?}", self.list.rows.len(), list_text, a);
         }
@@ -4034,7 +4040,10 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 }));
                 return self.video_task_flow(said, number, deep, job);
             }
-            if !plain {
+            // Typing is also how the model starts a web search, whatever is in
+            // front, so that one is worth asking about as well.
+            let typing = matches!(raw_parsed.first(), Some(Step::Type(t)) if crate::sums::formula(t).is_none());
+            if !plain || typing {
                 if let Some(go) = self.try_task_tool(said, "", deep, job)? {
                     return Ok(go);
                 }
@@ -7670,15 +7679,24 @@ mod tests {
     #[test]
     fn a_live_desktop_asks_the_action_model_first_and_types_the_persons_own_words() {
         let p = std::rc::Rc::new(Pretend { responsive: true, ..Default::default() });
-        let (m, seen) = pretend(script(&["type 12 times 8"], &[]));
+        let (m, _) = pretend(script(&["type 12 times 8"], &[r#"{"tool":"computer"}"#]));
         let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
         b.classifier = Some(AutoDecider::review_arc("content", "unknown"));
         let _ = b.run(&Said::Text("type 12 times 8".into()));
         assert_eq!(p.did.borrow().clone(), vec![Act::Type("12 times 8".into(), false)], "{:?}", p.events.borrow());
-        let _ = seen;
-        for asked in ["tool_route", "decision", "interruption"] {
+        for asked in ["decision", "interruption"] {
             assert!(!p.events.borrow().iter().any(|(e, _)| e == asked), "no extra question: {asked}");
         }
+    }
+
+    #[test]
+    fn a_finished_sentence_that_sounds_unfinished_is_asked_again_with_a_full_stop() {
+        let p = std::rc::Rc::new(Pretend { responsive: true, ..Default::default() });
+        let (m, _) = pretend(script(&["wait", "type hello"], &[r#"{"tool":"computer"}"#]));
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        b.classifier = Some(AutoDecider::arc("content", "plain_text"));
+        let _ = b.run(&Said::Text("type hello".into()));
+        assert_eq!(p.did.borrow().clone(), vec![Act::Type("hello".into(), false)], "{:?}", p.events.borrow());
     }
 
     #[test]

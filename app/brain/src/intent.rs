@@ -626,9 +626,6 @@ fn typing_allowed_view(
     if kind == UtteranceIntent::Instruction {
         return TypingDecision::Deny;
     }
-    if kind == UtteranceIntent::Review {
-        return TypingDecision::Review;
-    }
 
     let explicit_content = intent
         .explicit_content()
@@ -668,32 +665,26 @@ fn typing_allowed_view(
         return TypingDecision::Deny;
     }
 
-    match focused_field {
-        FieldKind::SearchAddress | FieldKind::Composer | FieldKind::PlainText => {
-            TypingDecision::Allow
-        }
-        FieldKind::Unknown => {
-            if explicit_content.is_some()
-                && matches!(kind, UtteranceIntent::Content | UtteranceIntent::Both)
-            {
-                TypingDecision::Allow
-            } else {
-                TypingDecision::Review
-            }
-        }
-        FieldKind::PasswordPayment => TypingDecision::Deny,
+    // Uncertain wording or an unrecognised field is no reason to stop when the
+    // text is only a part of the person's own words: the rest of the sentence is
+    // the command around it. The whole sentence may be the command itself.
+    let uncertain = kind == UtteranceIntent::Review || focused_field == FieldKind::Unknown;
+    if uncertain && explicit_content.is_none() && typed.len() >= match_tokens(goal).len() {
+        return TypingDecision::Review;
     }
+    TypingDecision::Allow
 }
 
 /// Verify that `text_to_type` is content from the current goal, not leaked
 /// instruction text, before any model-proposed typing action.
 ///
-/// - Instruction-only or Review intent never auto-types.
+/// - Instruction-only intent never auto-types.
 /// - A sensitive field is always denied.
 /// - Explicit extracted content must match the typed text exactly after
 ///   normalization; otherwise the text must be a contained token sequence in
 ///   the goal (and not the whole mixed utterance).
-/// - Unknown fields stay on Review unless provenance is explicit content.
+/// - With uncertain intent or an unknown field, only a proper part of the
+///   person's own words is typed, never the whole sentence.
 pub fn typing_allowed<I: TypingIntentView>(
     goal: &str,
     text_to_type: &str,
@@ -726,7 +717,7 @@ pub enum FocusedPlanDecision {
 
 /// Evaluate a focused model action plan. Instruction-only intent always
 /// blocks typing and routes the action; content intent uses the provenance
-/// check; ambiguous intent asks. No keyword table is consulted.
+/// check, and so does ambiguous intent. No keyword table is consulted.
 pub fn evaluate_focused_plan<I: TypingIntentView>(
     goal: &str,
     intent: I,
@@ -745,8 +736,7 @@ pub fn evaluate_focused_plan<I: TypingIntentView>(
     }
     match intent.intent() {
         UtteranceIntent::Instruction => FocusedPlanDecision::BlockTypingRoute,
-        UtteranceIntent::Review => FocusedPlanDecision::Review,
-        UtteranceIntent::Content | UtteranceIntent::Both => {
+        UtteranceIntent::Content | UtteranceIntent::Both | UtteranceIntent::Review => {
             let mut decision = FocusedPlanDecision::Allow;
             for action in plan {
                 if let PlannedAction::Type { text } = action {
@@ -1791,8 +1781,15 @@ mod tests {
                 UtteranceIntent::Content,
                 FieldKind::Unknown
             ),
-            TypingDecision::Review
+            TypingDecision::Allow,
+            "a part of the person's own words"
         );
+        for (kind, field) in [(UtteranceIntent::Review, FieldKind::PlainText), (UtteranceIntent::Content, FieldKind::Unknown)] {
+            assert_eq!(typing_allowed("type hello", "type hello", kind, field), TypingDecision::Review, "never the whole sentence in doubt");
+            assert_eq!(typing_allowed("type hello", "delete it", kind, field), TypingDecision::Deny, "never words the person did not say");
+        }
+        assert_eq!(typing_allowed("type hello", "hello", UtteranceIntent::Review, FieldKind::PasswordPayment), TypingDecision::Deny);
+        assert_eq!(typing_allowed("type hello", "hello", UtteranceIntent::Instruction, FieldKind::PlainText), TypingDecision::Deny);
         let explicit = IntentJudgment {
             intent: UtteranceIntent::Content,
             proposed: Some(UtteranceIntent::Content),
@@ -1808,7 +1805,7 @@ mod tests {
         );
         assert_eq!(
             typing_allowed("type hello", "hello", UtteranceIntent::Review, FieldKind::PlainText),
-            TypingDecision::Review
+            TypingDecision::Allow
         );
         assert_eq!(
             typing_allowed("type hello", "   ", UtteranceIntent::Content, FieldKind::PlainText),
@@ -2204,7 +2201,7 @@ mod tests {
     }
 
     #[test]
-    fn focused_plan_uses_provenance_and_review() {
+    fn focused_plan_uses_provenance_even_in_doubt() {
         let typed = vec![PlannedAction::Type {
             text: "hello".into(),
         }];
@@ -2236,7 +2233,7 @@ mod tests {
                 FieldKind::PlainText,
                 &typed
             ),
-            FocusedPlanDecision::Review
+            FocusedPlanDecision::Allow
         );
         let unknown = vec![PlannedAction::Type {
             text: "hello".into(),
@@ -2248,7 +2245,7 @@ mod tests {
                 FieldKind::Unknown,
                 &unknown
             ),
-            FocusedPlanDecision::Review
+            FocusedPlanDecision::Allow
         );
     }
 }

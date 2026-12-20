@@ -74,6 +74,9 @@ pub struct Screen {
     /// unsaved changes in the front window, as the host reports them
     /// (AXDocumentEdited on the Mac); wording is never consulted for this
     pub edited: bool,
+    /// a sheet or a modal dialog is in front, as the host reports it; never
+    /// guessed from wording
+    pub dialog: bool,
     pub items: Vec<Item>,
     /// "File > New Window"
     pub menus: Vec<String>,

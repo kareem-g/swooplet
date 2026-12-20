@@ -2295,6 +2295,16 @@ fn partial_steps(mind: &Mind, rest: &str, started: &[String], system: &str, name
     }
 }
 
+/// The steps in the words not started yet. The model on this computer splits
+/// them in the person's own words; a model elsewhere is asked for a list.
+fn heard_steps(mind: &Mind, rest: &str, started: &[String], system: &str, name: &str, most: u32) -> Vec<String> {
+    let t = Instant::now();
+    let steps = swooplet_brain::planner::split_words(mind, rest, !started.is_empty(), &Stopper::default())
+        .unwrap_or_else(|| partial_steps(mind, rest, started, system, name, most));
+    trace::emit("heard_steps", json!({"words": rest, "steps": steps, "ms": t.elapsed().as_millis() as u64}));
+    steps
+}
+
 /// Runs off the listening loop. Mid-sentence: the steps spoken so far that
 /// the judge calls whole. Final: the steps left after the started ones, and
 /// after a cancel only when the words ask for something.
@@ -2315,10 +2325,10 @@ fn extract(app: &AppHandle, job: &Extract) -> Vec<String> {
                 return vec![];
             }
         }
-        let steps = partial_steps(&mind, &rest, &job.started, PARTIAL_REMAIN_SYSTEM, "partial_remain", 96);
+        let steps = heard_steps(&mind, &rest, &job.started, PARTIAL_REMAIN_SYSTEM, "partial_remain", 96);
         return last_steps(&job.cursor, &words, &steps).into_iter().map(|(step, _)| step).collect();
     }
-    let steps = partial_steps(&mind, &rest, &job.started, PARTIAL_START_SYSTEM, "partial_start", 64);
+    let steps = heard_steps(&mind, &rest, &job.started, PARTIAL_START_SYSTEM, "partial_start", 64);
     let located = fresh_steps(&job.cursor, &words, &steps);
     // A step the person went on from is whole. Only one at the very end may be
     // cut off, so that one is judged; if it is held back, the next words or the

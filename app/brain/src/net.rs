@@ -579,6 +579,16 @@ impl Model {
         });
         Ok((v["content"].as_str().unwrap_or("").trim().to_string(), hint))
     }
+    /// An answer that has to follow a grammar, so that it can only be one of
+    /// the things that make sense here.
+    pub fn ask_within(&self, prompt: &str, grammar: &str, n: i32, stop: &Stopper) -> Result<String, String> {
+        let mut body = Self::body_value(prompt, &[], n, false);
+        body["grammar"] = json!(grammar);
+        let mut t = String::new();
+        self.send("POST", "/completion", &body.to_string(), Some(stop), 30)?.read_to_string(&mut t).map_err(|e| e.to_string())?;
+        let v: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
+        Ok(v["content"].as_str().unwrap_or("").trim().to_string())
+    }
     /// The first token's top logprobs, for judging by logits (decide.rs):
     /// one token generated, nothing parsed from prose.
     pub fn first_logits(&self, prompt: &str, stop: &Stopper) -> Result<Vec<(String, f64)>, String> {
@@ -624,6 +634,8 @@ pub(crate) mod tests {
         let port = l.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
+        let (only, answers): (Vec<_>, Vec<_>) = answers.into_iter().partition(|a| a.starts_with("ONLY:"));
+        let only = Mutex::new(only);
         let (routes, answers): (Vec<_>, Vec<_>) = answers.into_iter().partition(|a| a.starts_with("ROUTE:") || a.starts_with("TABS:") || a.starts_with("JSON:"));
         std::thread::spawn(move || {
             let mut routes = routes.into_iter();
@@ -665,6 +677,14 @@ pub(crate) mod tests {
                     let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{d}", d.len()).as_bytes());
                     continue;
                 }
+                if v.get("grammar").is_some() {
+                    // answered only where a test says so, with "ONLY:..."
+                    let mut rest = only.lock().unwrap();
+                    let a = if rest.is_empty() { "" } else { rest.remove(0) };
+                    let d = json!({"content": a.trim_start_matches("ONLY:")}).to_string();
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{d}", d.len()).as_bytes());
+                    continue;
+                }
                 if v["n_predict"] == 0 {
                     let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n{\"content\":\"\"}");
                     continue;
@@ -682,7 +702,7 @@ pub(crate) mod tests {
                     }
                     let _ = s.write_all(b"0\r\n\r\n");
                 } else {
-                    let probs: Vec<Value> = other.map(|o| a.split(' ').map(|w| json!({"token": w, "logprob": if w.starts_with(|c: char| c.is_ascii_digit()) { -3.0 } else { (1.0 - o).ln() }, "top_logprobs": [{"token": "click", "logprob": (1.0 - o).ln()}, {"token": "wait", "logprob": o.ln()}]})).collect()).unwrap_or_default();
+                    let probs: Vec<Value> = other.map(|o| a.split(' ').map(|w| json!({"token": w, "logprob": if w.starts_with(|c: char| c.is_ascii_digit()) { -3.0 } else { (1.0 - o).ln() }, "top_logprobs": [{"token": a.split(' ').next(), "logprob": (1.0 - o).ln()}, {"token": "wait", "logprob": o.ln()}]})).collect()).unwrap_or_default();
                     let d = json!({"content": a, "completion_probabilities": probs}).to_string();
                     let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{d}", d.len()).as_bytes());
                 }

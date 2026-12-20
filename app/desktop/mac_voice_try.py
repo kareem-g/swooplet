@@ -278,6 +278,8 @@ def run_one(sc, man):
     f = sc.setup() if sc.setup else None
     tell("--clear")
     time.sleep(0.8)
+    tell("--talk")  # it only hears while it listens, as after a press of the key
+    time.sleep(0.6)
     n = len(log())
     t0 = time.time() * 1000
     speech_end = t0 + m["seconds"] * 1000
@@ -295,6 +297,8 @@ def run_one(sc, man):
         if (x := re.search(r"^(done|sorry): (.*)$", L, re.M)) and time.time() * 1000 >= speech_end:
             end = (x[1], x[2])
             break
+        if time.time() * 1000 > speech_end + 8000 and not any(e["t"] >= t0 and e["event"] != "test_speech" for e in read_trace()):
+            break  # nothing was heard: no use in waiting
         time.sleep(0.2)
     took = (time.time() * 1000 - t0) / 1000
     time.sleep(1.0)

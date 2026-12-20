@@ -363,6 +363,14 @@ impl Decider for LocalDecider {
     }
 }
 
+/// How likely "yes" is against "no", from the first word's probabilities.
+/// None when the model thinks of neither.
+pub fn yes_of(top: &[(String, f64)]) -> Option<f64> {
+    let sum = |want: &str| top.iter().filter(|(t, _)| t.trim().eq_ignore_ascii_case(want)).map(|(_, p)| p.exp()).sum::<f64>();
+    let (yes, no) = (sum("yes"), sum("no"));
+    (yes + no > 0.0).then(|| yes / (yes + no))
+}
+
 // ---------- self-hosted open models (OpenAI-compatible), off by default ----------
 
 /// Any open model served by a local OpenAI-compatible endpoint (Ollama,

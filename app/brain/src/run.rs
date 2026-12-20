@@ -435,6 +435,10 @@ const URL_TOOL_SYSTEM: &str = "Return JSON {url:string}. Give only the website's
 /// Model call limits inside the controller: a stalled call ends the phase with
 /// a clear report instead of holding the task open until the desktop watchdog.
 const ACT_TIMEOUT: Duration = Duration::from_secs(45);
+/// How sure the model has to be that a control with another name is the one
+/// the person means. Measured on 26 requests: right ones 0.11 and up (but for
+/// two), wrong ones up to 0.05 (but for one).
+const FITS: f64 = 0.1;
 const SCHEMA_TIMEOUT: Duration = Duration::from_secs(20);
 const DECISION_TIMEOUT: Duration = Duration::from_secs(6);
 const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1022,6 +1026,12 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// every word of the request in order; one retry explains the rejection,
     /// then None (the caller uses the deterministic plan).
     fn split_request(&mut self, goal: &str, job: u64) -> Result<Option<Vec<String>>, Stop> {
+        if let Some(steps) = self.mind().ok().and_then(|m| planner::split_words(m, goal, false, &self.stopper)) {
+            if let Ok(steps) = plan::validate_split(goal, &steps) {
+                return Ok(Some(steps));
+            }
+        }
+        if !self.stopper.alive(job) { return Err(Stop("Stopped".into())); }
         let mut note: Option<String> = None;
         for _ in 0..2 {
             let messages = planner::build_split_messages(goal, note.as_deref());
@@ -1044,6 +1054,36 @@ impl<H: Host, T: Tell> Brain<H, T> {
             }
         }
         Ok(None)
+    }
+
+    /// The control that does what the person said under another name, as the
+    /// click on it. The model has to name one, and then say whether it fits.
+    fn named_otherwise(&self, said: &Said, list: &str, job: u64) -> Option<String> {
+        let Ok(Mind::Local(m)) = self.mind() else { return None };
+        let rows: Vec<String> = self
+            .list
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !matches!(r.role, "text" | "app" | "menu"))
+            .map(|(i, _)| format!("\"{:03}\"", i + 1))
+            .collect();
+        if rows.is_empty() || !self.stopper.alive(job) {
+            return None;
+        }
+        let what = crate::words::safe(said.words());
+        let prompt = format!("{} {what}{}", crate::words::list_prompt(list), crate::words::ANSWER);
+        let a = m.ask_within(&prompt, &format!("root ::= \"click \" ({})\n", rows.join(" | ")), 12, &self.stopper).ok()?;
+        let Some(Step::Click(_, To::Row(n))) = parse(&a).into_iter().next() else { return None };
+        let r = self.row(n).ok()?;
+        let ask = format!(
+            "<|im_start|>system\nYou answer yes or no.<|im_end|>\n<|im_start|>user\nApp: {}\nThe person said: {what}\nButton: {}\n\nDoes clicking this button do what the person said? Answer only yes or no.<|im_end|>\n<|im_start|>assistant\n",
+            crate::words::safe(&self.screen.app),
+            crate::words::safe(&r.name)
+        );
+        let fits = crate::decide::yes_of(&m.first_logits(&ask, &self.stopper).ok()?)?;
+        self.tell.trace("named_otherwise", json!({"said": said.words(), "control": r.name, "fits": fits}));
+        (fits >= FITS).then_some(a)
     }
 
     /// Does the steps of one request in order, the same way as steps that
@@ -2679,6 +2719,11 @@ impl<H: Host, T: Tell> Brain<H, T> {
         if self.host.responsive_actions() && self.plan.is_none() && known_blank && known.is_none() {
             return Ok(true);
         }
+        // One plain step on a live desktop: the action just taken is the
+        // request, and the next step reads the screen for itself.
+        if self.host.responsive_actions() && self.plan.is_none() && known.is_none() && plan::objective_clauses(&self.goal).len() <= 1 {
+            return Ok(true);
+        }
         self.host.settle(&|| self.stopper.job() == job);
         if !self.stopper.alive(job) { return Ok(false); }
         self.see_screen();
@@ -4069,6 +4114,15 @@ impl<H: Host, T: Tell> Brain<H, T> {
         if quick && matches!(parse(&a).first(), None | Some(Step::Wait)) && said.words().trim_end().ends_with(char::is_alphanumeric) {
             let ended = Said::Text(format!("{}.", said.words().trim_end()));
             a = self.act_model(&ended, &list_text, job)?;
+        }
+        // "look" means that no name on the screen is what the person said. The
+        // control can have another name ("times" for Multiply), so ask which
+        // one it would be before searching the picture.
+        if quick && matches!(parse(&a).first(), Some(Step::Look)) {
+            if let Some(found) = self.named_otherwise(said, &list_text, job) {
+                a = found;
+            }
+            if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
         }
         if std::env::var_os("SWOOPLET_TRACE").is_some() {
             eprintln!("[model] list ({} rows):\n{}\n[model] answer: {:?}", self.list.rows.len(), list_text, a);
@@ -7827,6 +7881,20 @@ mod tests {
         assert_eq!(b.run(&Said::Text(request.into())), Outcome::Failed);
         let did = p.did.borrow().clone();
         assert_eq!(did.len(), 1, "{did:?}");
+    }
+
+    #[test]
+    fn a_button_with_another_name_is_found_before_the_picture_is_searched() {
+        let split = r#"ONLY:{"steps":["keep this"]}"#;
+        let (p, mut b) = live(&["look", "yes ~ 0.1", split, "ONLY:click 003"], &[]);
+        assert_eq!(b.run(&Said::Text("keep this".into())), Outcome::Done, "{:?}", p.events.borrow());
+        let did = p.did.borrow().clone();
+        assert!(matches!(&did[..], [Act::Click(How::Click, Spot::Row(_))]), "{did:?}");
+        // Named, but it does not do what was said: nothing is pressed for it.
+        let (p, mut b) = live(&["look", "no ~ 0.1", split, "ONLY:click 003"], &[]);
+        let _ = b.run(&Said::Text("keep this".into()));
+        assert!(!p.did.borrow().iter().any(|a| matches!(a, Act::Click(_, Spot::Row(_)))), "{:?}", p.did.borrow());
+        assert!(p.events.borrow().iter().any(|(e, d)| e == "named_otherwise" && d["fits"] == 0.0));
     }
 
     #[test]

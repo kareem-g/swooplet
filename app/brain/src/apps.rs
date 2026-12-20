@@ -438,7 +438,8 @@ fn token_eq_or_prefix(a: &str, b: &str) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
-fn levenshtein(a: &str, b: &str) -> usize {
+/// How many letters have to change to get from one to the other.
+pub fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     if a.is_empty() {

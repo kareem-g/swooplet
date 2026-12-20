@@ -104,16 +104,34 @@ pub fn only_called_off(m: &crate::net::Model, words: &str, stop: &Stopper) -> Op
 /// 47 right, and all of the 24 that the limit was not set on.
 pub fn rather_app(m: &crate::net::Model, said: &str, app: &str, control: &str, stop: &Stopper) -> Option<bool> {
     let safe = crate::words::safe;
-    let (open, click) = (format!("Open the app {}", safe(app)), format!("Click the {}", safe(control)));
+    Some(rather(m, said, &format!("Open the app {}", safe(app)), &format!("Click the {}", safe(control)), stop)? > APP_BY)
+}
+/// How much more the first of two actions fits what the person said than the
+/// second one, asked once in each order.
+fn rather(m: &crate::net::Model, said: &str, one: &str, other: &str, stop: &Stopper) -> Option<f64> {
     let first = |a: &str, b: &str| {
-        let question = format!("The person said: {}\n\nA: {a}\nB: {b}\n\nWhich one does what the person said? Answer only A or B.", safe(said));
+        let question = format!("The person said: {}\n\nA: {a}\nB: {b}\n\nWhich one does what the person said? Answer only A or B.", crate::words::safe(said));
         let ask = format!("<|im_start|>system\nYou answer A or B.<|im_end|>\n<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n");
         crate::decide::lean(&m.first_logits(&ask, stop).ok()?, "a", "b")
     };
-    Some((first(&open, &click)? - first(&click, &open)?) / 2.0 > APP_BY)
+    Some((first(one, other)? - first(other, one)?) / 2.0)
 }
 /// Above this it is the app for `rather_app`: the model leans to the control.
 const APP_BY: f64 = -2.1;
+/// Is `name`, a piece of this request, one particular website ("YouTube"), or
+/// only a word like "search" or "the web"? Measured on 16, which the limit was
+/// also set on: all right. Without the empty thinking part only 12 are.
+pub fn names_site(m: &crate::net::Model, said: &str, name: &str, stop: &Stopper) -> Option<bool> {
+    let safe = crate::words::safe;
+    let question = format!("The person said: {}\nIs “{}” the name of one particular website? Answer only yes or no.", safe(said), safe(name));
+    let ask = format!("<|im_start|>system\nYou answer yes or no.<|im_end|>\n<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n<think></think>");
+    Some(crate::decide::yes_of(&m.first_logits(&ask, stop).ok()?)? >= 0.3)
+}
+/// Does the person want a video to start, or a control that has to do with
+/// videos? Measured on 19 requests, which the limit was also set on: 18 right.
+pub fn starts_video(m: &crate::net::Model, said: &str, stop: &Stopper) -> Option<bool> {
+    Some(rather(m, said, "Start playing a video", "Click a button or a menu", stop)? > 0.6)
+}
 fn own_yes(m: &crate::net::Model, question: &str, stop: &Stopper) -> Option<f64> {
     let ask = format!("<|im_start|>system\nYou answer yes or no.<|im_end|>\n<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n");
     crate::decide::yes_of(&m.first_logits(&ask, stop).ok()?)

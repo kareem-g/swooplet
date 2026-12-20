@@ -238,6 +238,14 @@ impl Host for Computer {
         true
     }
     #[cfg(target_os = "macos")]
+    fn page(&self) -> Option<(String, bool)> {
+        self.native.page()
+    }
+    #[cfg(target_os = "macos")]
+    fn reads_pages(&self) -> bool {
+        true
+    }
+    #[cfg(target_os = "macos")]
     fn digits(&self, words: &str) -> Option<String> {
         native::digits(words)
     }

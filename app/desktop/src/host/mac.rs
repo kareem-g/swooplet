@@ -2051,6 +2051,22 @@ impl Native {
     fn focused_field(&self) -> bool {
         self.target().and_then(|a| El::app(a.processIdentifier()).el("AXFocusedUIElement")).is_some_and(|e| matches!(e.text("AXRole").as_str(), "AXTextArea" | "AXTextField" | "AXComboBox" | "AXSearchField"))
     }
+    /// The address of the web page in front, and whether it has loaded.
+    pub fn page(&self) -> Option<(String, bool)> {
+        let until = Instant::now() + Duration::from_millis(300);
+        let mut next = std::collections::VecDeque::from([self.front_window().ok()?]);
+        while let Some(e) = next.pop_front() {
+            if Instant::now() > until {
+                return None;
+            }
+            if e.text("AXRole") == "AXWebArea" {
+                let address = e.get("AXURL").and_then(|u| u.downcast::<CFURL>()).map(|u| u.get_string().to_string()).unwrap_or_default();
+                return Some((address, e.get("AXLoaded").as_ref().and_then(number) != Some(0.0)));
+            }
+            next.extend(e.els("AXChildren"));
+        }
+        None
+    }
     fn front_window(&self) -> Result<El, String> {
         self.target().map(|f| El::app(f.processIdentifier())).and_then(|a| window_of(&a)).ok_or_else(|| "No window is open".to_string())
     }

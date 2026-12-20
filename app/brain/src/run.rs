@@ -1071,6 +1071,19 @@ impl<H: Host, T: Tell> Brain<H, T> {
         Ok(None)
     }
 
+    /// The answer picks a control that has the name of an app in it, and the
+    /// person said that name in another form: their words with it spelled right.
+    fn with_app_spelled(&self, said: &Said, answer: &str) -> Option<String> {
+        let Some(Step::Click(_, To::Row(n))) = parse(answer).into_iter().next() else { return None };
+        let row = self.row(n).ok().filter(|r| r.role != "app")?;
+        let on_it = phrase_key(&row.name);
+        self.screen
+            .app_entries
+            .iter()
+            .map(|e| e.display_name())
+            .filter(|name| !phrase_key(name).is_empty() && on_it.contains(&phrase_key(name)))
+            .find_map(|name| apps::spelled_as(said.words(), name))
+    }
     /// Is this a remark, with nothing in it for the computer to do?
     fn only_talk(&self, said: &Said) -> bool {
         let Ok(Mind::Local(m)) = self.mind() else { return false };
@@ -4159,6 +4172,13 @@ impl<H: Host, T: Tell> Brain<H, T> {
         if quick && matches!(parse(&a).first(), None | Some(Step::Wait)) && said.words().trim_end().ends_with(char::is_alphanumeric) {
             let ended = Said::Text(format!("{}.", said.words().trim_end()));
             a = self.act_model(&ended, &list_text, job)?;
+        }
+        // "Open text edit" is easily taken for the menu item "About TextEdit".
+        // With the name spelled as the app has it, the choice is clear.
+        if let Some(again) = self.with_app_spelled(said, &a).filter(|_| quick) {
+            self.tell.trace("app_spelled", json!({"said": said.words(), "as": again}));
+            a = self.act_model(&Said::Text(again), &list_text, job)?;
+            if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
         }
         // "look" means that no name on the screen is what the person said. The
         // control can have another name ("times" for Multiply), so ask which
@@ -7796,6 +7816,18 @@ mod tests {
             running,
             windows,
         }
+    }
+
+    #[test]
+    fn an_app_named_in_another_spelling_is_not_taken_for_a_control_with_its_name() {
+        assert_eq!(apps::spelled_as("Open text at it.", "TextEdit").as_deref(), Some("Open TextEdit."));
+        assert_eq!(apps::spelled_as("open text edit now", "TextEdit").as_deref(), Some("open TextEdit now"));
+        assert_eq!(apps::spelled_as("Open TextEdit", "TextEdit"), None);
+        assert_eq!(apps::spelled_as("make the text bold", "TextEdit"), None);
+        let (p, mut b) = live(&["click 001", "click 002"], &[]);
+        *p.override_items.borrow_mut() = Some(vec![Item { id: 1, role: "button", name: "About Quuxpad".into(), value: String::new() }]);
+        assert_eq!(b.run(&Said::Text("open quux pad".into())), Outcome::Done, "{:?}", p.events.borrow());
+        assert_eq!(p.did.borrow().clone(), vec![Act::Open("org.example.quuxpad".into())]);
     }
 
     #[test]

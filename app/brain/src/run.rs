@@ -267,7 +267,7 @@ impl Default for Options {
 }
 
 /// What the model chose for the next step from the list it had just read. Asking
-/// again about the same list takes a tenth of a second, reading a new one most
+/// again about the same list takes a sixth of a second, reading a new one most
 /// of one. It counts only if the controls are still the same afterwards.
 struct Ahead {
     said: String,
@@ -2721,12 +2721,16 @@ impl<H: Host, T: Tell> Brain<H, T> {
         let mind = self.mind()?.clone();
         let list = list.to_string();
         let words = said.words().to_string();
+        let known = self.read == list;
         let sound = match said {
             Said::Sound { wav, .. } => Some(wav.clone()),
             Said::Text(_) => None,
         };
         self.run_bounded("choose what to do on the screen", job, ACT_TIMEOUT, move |stop| {
             let ask = Ask { words: &words, sound: sound.as_deref() };
+            if !known && sound.is_none() {
+                mind.read(&list, &stop)?;
+            }
             mind.act(&list, &ask, &stop)
         })
     }
@@ -4263,6 +4267,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
             Some(a) => a,
             None => {
                 let a = self.act_model(said, &list_text, job)?;
+                self.read = list_text.clone();
                 self.choose_ahead(list_text.clone(), self.list.rows.clone());
                 a
             }

@@ -4500,7 +4500,14 @@ impl<H: Host, T: Tell> Brain<H, T> {
         Ok(true)
     }
     fn act(&mut self, a: Act) -> Result<(), String> {
-        let label = in_words(&a);
+        let label = match &a {
+            // people know an app by its name, not by its id
+            Act::Open(id) => {
+                let name = self.screen.app_entries.iter().find(|e| e.stable_id() == id).map(|e| e.display_name().to_string());
+                in_words(&Act::Open(name.unwrap_or_else(|| id.clone())))
+            }
+            _ => in_words(&a),
+        };
         if self.takeover() {
             return Err("Stopped".into());
         }

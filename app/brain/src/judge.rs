@@ -98,6 +98,11 @@ pub fn only_called_off(m: &crate::net::Model, words: &str, stop: &Stopper) -> Op
     let new = own_yes(m, &format!("The person stopped the computer and said: {}\n\nIs there something new the computer has to do now? Answer only yes or no.", crate::words::safe(words)), stop)?;
     Some(new <= 0.08 && asks_by(m, words, stop)? < 0.6)
 }
+/// Would this do what the person said? `what` says what it is: "Opening the app".
+pub fn does_it(m: &crate::net::Model, front: &str, said: &str, what: &str, name: &str, stop: &Stopper) -> Option<f64> {
+    let safe = crate::words::safe;
+    own_yes(m, &format!("App in front: {}\nThe person said: {}\n{what}: {}\n\nDoes this do what the person said? Answer only yes or no.", safe(front), safe(said), safe(name)), stop)
+}
 fn own_yes(m: &crate::net::Model, question: &str, stop: &Stopper) -> Option<f64> {
     let ask = format!("<|im_start|>system\nYou answer yes or no.<|im_end|>\n<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n");
     crate::decide::yes_of(&m.first_logits(&ask, stop).ok()?)

@@ -129,7 +129,7 @@ def start():
     TRACE.unlink(missing_ok=True)
     TRACE.touch()
     LOG.write_text("")
-    sp.run(["open", "--env", "SWOOPLET_LOG=1", "--env", "SWOOPLET_EAR=1", "--env", f"SWOOPLET_TRACE_JSON={TRACE}",
+    sp.run(["open", "--env", "SWOOPLET_LOG=1", "--env", "SWOOPLET_EAR=1", *(["--env", "SWOOPLET_CALLS=1"] if os.environ.get("SWOOPLET_CALLS") else []), "--env", f"SWOOPLET_TRACE_JSON={TRACE}",
             "--stdout", str(LOG), "--stderr", str(LOG), str(APP)], check=True)
     if not until(lambda: "model: ready" in log(), 90):
         sys.exit(f"no 'model: ready' in the log: {LOG}")

@@ -1427,6 +1427,8 @@ fn activate_running(app: &NSRunningApplication, display: &str) -> Result<(), Str
                 || NSWorkspace::sharedWorkspace()
                     .frontmostApplication()
                     .is_some_and(|f| f.processIdentifier() == pid)
+                // what the system tells this thread about other apps can be old; the app itself knows
+                || there.get("AXFrontmost").and_then(|v| v.downcast::<CFBoolean>()).is_some_and(bool::from)
             {
                 return Ok(());
             }

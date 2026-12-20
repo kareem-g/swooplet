@@ -2298,9 +2298,11 @@ pub mod film {
         let id = main.id;
         let found = RcBlock::new(move |c: *mut SCShareableContent, _: *mut NSError| {
             let d = unsafe { c.as_ref().and_then(|c| c.displays().iter().find(|d| d.displayID() == id)) };
-            // a question from macOS itself is for the person, not for the film
+            // a question from macOS itself is for the person, not for the film;
+            // neither are the windows whose numbers are in SWOOPLET_NOT_FILMED
+            let not: Vec<u32> = std::env::var("SWOOPLET_NOT_FILMED").unwrap_or_default().split(',').filter_map(|n| n.trim().parse().ok()).collect();
             let alerts: Vec<_> = unsafe { c.as_ref() }
-                .map(|c| unsafe { c.windows() }.iter().filter(|w| unsafe { w.owningApplication().is_some_and(|a| a.bundleIdentifier().to_string() == "com.apple.UserNotificationCenter") }).collect())
+                .map(|c| unsafe { c.windows() }.iter().filter(|w| not.contains(&unsafe { w.windowID() }) || unsafe { w.owningApplication().is_some_and(|a| a.bundleIdentifier().to_string() == "com.apple.UserNotificationCenter") }).collect())
                 .unwrap_or_default();
             let _ = tx.send(d.map(|d| unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &d, &NSArray::from_retained_slice(&alerts)) }).ok_or("no screen to film".into()));
         });

@@ -2617,6 +2617,9 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
     // a sentence whose last steps are still being looked for while the next
     // one is already being said; that one waits for it, to keep the order
     let mut before: Option<PartialRun> = None;
+    // The sentence that ended last. On a busy computer the live words come
+    // late; its whole sound was read then, so they would start it once more.
+    let mut ended: Option<(u64, usize)> = None;
     let extract_slot: Latest<Extract> = Latest::default();
     // stops a look at half a sentence once the whole one is there: the model
     // does one thing at a time, and now it has the real work to do
@@ -2668,7 +2671,16 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
                 }
                 s.stopper.go_on();
             }
-            Talking::NotDone(key) => t.not_done(key),
+            Talking::NotDone(key) => {
+                ended = ended.filter(|e| *e != key);
+                t.not_done(key);
+            }
+            Talking::Words(key, words) if ended == Some(key) => {
+                trace::emit("late_words", json!({"text": words}));
+                if partial.as_ref().is_none_or(|p| !p.unsure) {
+                    s.stopper.go_on(); // they may have held what is being done
+                }
+            }
             Talking::Extracted { key, text, steps } => {
                 let Some(p) = partial.as_mut() else { continue };
                 if p.key != key || p.handled {
@@ -2797,6 +2809,9 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
             }
             Talking::Pause(h, seen) => {
                 let key = (h.turn, h.from);
+                if h.last {
+                    ended = Some(key);
+                }
                 let other = s.stopper.active() && !t.own(h.turn);
                 if let Some(p) = partial.as_mut() {
                     if p.key == key && p.streaming() {

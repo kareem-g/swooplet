@@ -365,6 +365,8 @@ pub struct Brain<H: Host, T: Tell> {
     /// this job came from speech that is still being streamed; a simple
     /// exact app-open request can run without the vision-analysis pass so the
     /// action starts while the person is still speaking
+    /// steps of a request that still wait behind a question to the person
+    later: Vec<String>,
     early_start: bool,
     /// the last screenshot saved by the screenshot action
     last_shot: Option<String>,
@@ -441,7 +443,7 @@ const VERIFY_TIMEOUT: Duration = Duration::from_secs(25);
 
 impl<H: Host, T: Tell> Brain<H, T> {
     pub fn new(host: H, tell: T, mind: Option<Mind>) -> Self {
-        Brain { host, tell, mind, coordinator: Coordinator::new(""), planner: None, planner_job: None, planner_hint: None, options: Options::default(), retry_policy: Some(RetryPolicy::default()), classifier: None, web: None, memory: None, last_failure: String::new(), context: Context::default(), context_tried: false, flushed: 0, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), last_analysis: String::new(), did: vec![], last_did: vec![], learned: None, drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0, pending: None, selected_all: false, blocked: None, goal: String::new(), ledger: ProgressLedger::new(), permissions: PermissionStore::new(), seen_tasks: Vec::new(), continuations: 0, next_remaining: None, early_start: false, last_shot: None, pasted: None, plan: None, obs_seq: 0, intent_cache: None, field_cache: None, last_focus: None, in_plan: false, typed_this_turn: false, default_ids: None, route_choice: None }
+        Brain { host, tell, mind, coordinator: Coordinator::new(""), planner: None, planner_job: None, planner_hint: None, options: Options::default(), retry_policy: Some(RetryPolicy::default()), classifier: None, web: None, memory: None, last_failure: String::new(), context: Context::default(), context_tried: false, flushed: 0, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), last_analysis: String::new(), did: vec![], last_did: vec![], learned: None, drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0, pending: None, selected_all: false, blocked: None, goal: String::new(), ledger: ProgressLedger::new(), permissions: PermissionStore::new(), seen_tasks: Vec::new(), continuations: 0, next_remaining: None, early_start: false, last_shot: None, pasted: None, plan: None, obs_seq: 0, intent_cache: None, field_cache: None, last_focus: None, in_plan: false, typed_this_turn: false, default_ids: None, route_choice: None, later: vec![] }
     }
     /// Start a fresh approval session: Session grants are dropped, while
     /// Surface/Always grants remain bound to their exact surface keys.
@@ -754,6 +756,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// the model decides the reply is a different request.
     fn start_task(&mut self, goal: &str) {
         self.drop_blocked();
+        self.later.clear();
         self.goal = goal.to_string();
         self.seen_tasks.clear();
         self.continuations = 0;
@@ -1013,6 +1016,45 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         plan.resume();
         Some(plan)
+    }
+
+    /// Ask the model for the ordered steps of a request. The split must carry
+    /// every word of the request in order; one retry explains the rejection,
+    /// then None (the caller uses the deterministic plan).
+    fn split_request(&mut self, goal: &str, job: u64) -> Result<Option<Vec<String>>, Stop> {
+        let mut note: Option<String> = None;
+        for _ in 0..2 {
+            let messages = planner::build_split_messages(goal, note.as_deref());
+            let schema = planner::split_schema();
+            let value = match self.schema_model_limited(&messages, "steps", &schema, 400, job) {
+                Ok(Some(value)) => value,
+                Ok(None) => return Ok(None),
+                Err(Stop(why)) if why == "Stopped" || !self.stopper.alive(job) => return Err(Stop(why)),
+                Err(Stop(why)) => {
+                    self.tell.trace("split_error", json!({"goal": goal, "error": why}));
+                    return Ok(None);
+                }
+            };
+            match planner::split_steps_from_json(&value).and_then(|steps| plan::validate_split(goal, &steps)) {
+                Ok(steps) => return Ok(Some(steps)),
+                Err(why) => {
+                    self.tell.trace("split_rejected", json!({"goal": goal, "reason": why}));
+                    note = Some(why);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Does the steps of one request in order, the same way as steps that
+    /// arrive while the person is still talking.
+    fn in_steps(&mut self, steps: Vec<String>, job: u64) -> Go {
+        let line = Line::default();
+        for step in steps {
+            line.push(step);
+        }
+        line.end();
+        self.along(&line, job)
     }
 
     /// Build the full-task plan for a non-trivial request before acting.
@@ -3923,6 +3965,10 @@ impl<H: Host, T: Tell> Brain<H, T> {
     fn one(&mut self, said: &Said, deep: u32, job: u64) -> Go {
         if deep == 0 && self.blocked.is_some() {
             if let Some(go) = self.resume(said, job)? {
+                let later = std::mem::take(&mut self.later);
+                if go && self.blocked.is_none() && !later.is_empty() {
+                    return self.in_steps(later, job);
+                }
                 return Ok(go);
             }
             self.blocked = None;
@@ -3947,12 +3993,30 @@ impl<H: Host, T: Tell> Brain<H, T> {
             // finished sentence is handed to the model once at the end.
             return Ok(false);
         }
-        // Fast path: an exact app name (with nothing left after it, or with a
-        // trailing clause chained into another fast turn) can be opened right
-        // now instead of waiting for the vision analysis, interruption model
-        // and native action model before the app appears. Live desktop hosts
-        // use it for typed/final commands too, not only streamed speech.
-        if (self.early_start || self.host.responsive_actions()) && deep == 0 && self.plan.is_none() {
+        let quick = self.host.responsive_actions();
+        let mut own_step = None;
+        if quick && deep == 0 && self.plan.is_none() {
+            // The action model does one thing at a time, so a request with
+            // several parts is first split into its steps, in the person's
+            // own words. They are the plan on the card.
+            if self.alone {
+                match self.split_request(said.words(), job)? {
+                    Some(steps) if steps.len() > 1 => {
+                        self.tell.trace("plan_steps", json!({"goal": said.words(), "steps": steps}));
+                        return self.in_steps(steps, job);
+                    }
+                    Some(steps) => own_step = steps.into_iter().next().filter(|one| phrase_key(one) != phrase_key(said.words())),
+                    None => {}
+                }
+                if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
+            }
+        }
+        // A remark around the one step is left out.
+        let own_step = own_step.map(Said::Text);
+        let said = own_step.as_ref().unwrap_or(said);
+        // A live desktop asks the action model instead: a sentence can name an
+        // app without wanting it opened ("close the calculator").
+        if self.early_start && !quick && self.plan.is_none() && deep == 0 {
             if let Some(go) = self.try_early_app_open(said, job)? {
                 return Ok(go);
             }
@@ -3960,7 +4024,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         // Full-task planning runs before acting for non-trivial requests.
         // Trivial single-clause commands bypass it and remain fast.
-        if deep == 0 && self.plan.is_none() {
+        if deep == 0 && self.plan.is_none() && !quick {
             self.ensure_task_plan(job)?;
         }
         if deep == 0 && self.plan.is_some() && !self.in_plan {
@@ -3978,7 +4042,6 @@ impl<H: Host, T: Tell> Brain<H, T> {
         // page/video flow instead of letting the native click guess a row in
         // the accessibility list. The model decides whether the request is a
         // video task and which video position it means.
-        let quick = self.host.responsive_actions();
         let browser = self.screen_is_browser();
         if browser && !quick {
             if self.video_task_classifier(said, job)? == Some(true) {
@@ -4888,7 +4951,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
             };
             if !std::mem::replace(&mut shown, true) {
                 let all = line.all();
-                self.tell.plan(&all.join(", then "), &all);
+                self.tell.plan(&self.goal.clone(), &all);
                 let goal = self.context.task().goal.clone();
                 self.context.plan_task_at(crate::context::now_secs(), &goal, &all);
                 let _ = self.context.save();
@@ -4903,7 +4966,12 @@ impl<H: Host, T: Tell> Brain<H, T> {
             if self.takeover() {
                 return Ok(false);
             }
-            if !self.part(i, &p, true, 0, job)? {
+            let done = self.part(i, &p, true, 0, job);
+            if self.blocked.is_some() {
+                // The steps after this one go on once the person has answered.
+                self.later = line.all().split_off(i + 1);
+            }
+            if !done? {
                 return Ok(false);
             }
             if self.coordinator.mode() == ControlMode::DoneQuiet {
@@ -4930,7 +4998,22 @@ impl<H: Host, T: Tell> Brain<H, T> {
             self.ledger.set_step(i);
             self.tell.step(i, Progress::Now, "");
         }
-        let ok = if self.stopper.alive(job) { self.one(&Said::Text(p.into()), deep + 1, job) } else { Ok(false) };
+        // While it is being done, this step is all that is asked for; the rest
+        // of the request has its own steps.
+        let goal = std::mem::replace(&mut self.goal, p.to_string());
+        let mut ok = Ok(false);
+        for attempt in 0..2 {
+            if !self.stopper.alive(job) { break; }
+            self.next_remaining = None;
+            ok = self.one(&Said::Text(p.into()), deep + 1, job);
+            // The app may still have been opening: look again once, but never
+            // repeat a step that already did something.
+            let nothing = self.did.len() == before && !matches!(&ok, Ok(false));
+            if !nothing || attempt > 0 || self.blocked.is_some() || !self.stopper.alive(job) { break; }
+            self.tell.trace("step_retry", json!({"step": p, "why": ok.as_ref().err().map(|Stop(why)| why.clone())}));
+            let _ = self.sleep_alive(700, job);
+        }
+        self.goal = goal;
         self.stopper.beat();
         self.flush_did();
         if top {
@@ -7641,11 +7724,10 @@ mod tests {
             ]),
             ..Default::default()
         });
-        let (m, _) = pretend(vec![]);
+        let (m, _) = pretend(vec!["click 006"]);
         let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
         assert_eq!(b.run(&Said::Text("Open Quuxpad.".into())), Outcome::Done);
         assert_eq!(p.did.borrow().clone(), vec![Act::Open("org.example.quuxpad".into())]);
-        assert!(p.events.borrow().iter().any(|(e, _)| e == "early_app_fast"));
         assert!(!p.events.borrow().iter().any(|(e, _)| e == "analysis"));
     }
 
@@ -7658,7 +7740,7 @@ mod tests {
         };
         let open = |entries: Vec<apps::AppEntry>| {
             let p = std::rc::Rc::new(Pretend { responsive: true, app_entries: RefCell::new(entries), ..Default::default() });
-            let (m, _) = pretend(vec![]);
+            let (m, _) = pretend(vec!["click 006"]);
             let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
             let o = b.run(&Said::Text("Open Quuxpad.".into()));
             let did = p.did.borrow().clone();
@@ -7679,7 +7761,7 @@ mod tests {
     #[test]
     fn a_live_desktop_asks_the_action_model_first_and_types_the_persons_own_words() {
         let p = std::rc::Rc::new(Pretend { responsive: true, ..Default::default() });
-        let (m, _) = pretend(script(&["type 12 times 8"], &[r#"{"tool":"computer"}"#]));
+        let (m, _) = pretend(script(&["type 12 times 8"], &[r#"JSON:{"steps":["type 12 times 8"]}"#, "ROUTE:computer"]));
         let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
         b.classifier = Some(AutoDecider::review_arc("content", "unknown"));
         let _ = b.run(&Said::Text("type 12 times 8".into()));
@@ -7692,11 +7774,66 @@ mod tests {
     #[test]
     fn a_finished_sentence_that_sounds_unfinished_is_asked_again_with_a_full_stop() {
         let p = std::rc::Rc::new(Pretend { responsive: true, ..Default::default() });
-        let (m, _) = pretend(script(&["wait", "type hello"], &[r#"{"tool":"computer"}"#]));
+        let (m, _) = pretend(script(&["wait", "type hello"], &[r#"JSON:{"steps":["type hello"]}"#, "ROUTE:computer"]));
         let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
         b.classifier = Some(AutoDecider::arc("content", "plain_text"));
         let _ = b.run(&Said::Text("type hello".into()));
         assert_eq!(p.did.borrow().clone(), vec![Act::Type("hello".into(), false)], "{:?}", p.events.borrow());
+    }
+
+    /// A live desktop with one app and a model that answers these in turn.
+    fn live(plain: &[&'static str], json: &[&'static str]) -> (std::rc::Rc<Pretend>, Brain<std::rc::Rc<Pretend>, std::rc::Rc<Pretend>>) {
+        let p = std::rc::Rc::new(Pretend {
+            responsive: true,
+            app_entries: RefCell::new(vec![app_entry_fixture("org.example.quuxpad", "Quuxpad", "note editor", false, 0)]),
+            ..Default::default()
+        });
+        let (m, _) = pretend(script(plain, json));
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        b.classifier = Some(AutoDecider::arc("content", "plain_text"));
+        (p, b)
+    }
+
+    #[test]
+    fn one_sentence_with_many_steps_is_planned_and_done_in_order() {
+        let (p, mut b) = live(
+            &["click 006", "click 001", "click 001", "window left", "type =12*15\nkey enter"],
+            &[r#"JSON:{"steps":["open Quuxpad","press save","press save","put the window on the left","work out twelve times fifteen"]}"#],
+        );
+        let o = b.run(&Said::Text("Open Quuxpad, then press save, press save, then put the window on the left, then work out twelve times fifteen.".into()));
+        assert_eq!(o, Outcome::Done, "{:?}", p.events.borrow());
+        let did = p.did.borrow().clone();
+        assert_eq!(did.len(), 4, "{did:?}");
+        assert_eq!(did[0], Act::Open("org.example.quuxpad".into()));
+        assert_eq!(did[1], did[2], "said twice, done twice: {did:?}");
+        assert!(matches!(&did[3], Act::Window(_)), "{did:?}");
+        assert!(p.told.borrow().contains("180"), "{:?}", p.told.borrow());
+        let events = p.events.borrow();
+        let plan = events.iter().find(|(e, _)| e == "plan_steps").expect("a plan");
+        assert_eq!(plan.1["steps"].as_array().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn a_step_that_does_nothing_is_tried_once_more_and_then_ends_the_plan() {
+        let steps = r#"JSON:{"steps":["press save","press the purple elephant","put the window on the left"]}"#;
+        let request = "press save, press the purple elephant, then put the window on the left";
+        // The second step finds nothing the first time, and its button the second time.
+        let (p, mut b) = live(&["click 001", "click 099", "click 004", "window left"], &[steps]);
+        let _ = b.run(&Said::Text(request.into()));
+        let retried = p.events.borrow().iter().filter(|(e, _)| e == "step_retry").count();
+        assert_eq!(retried, 1, "{:?}", p.events.borrow());
+        // Never found: what was done is not repeated, and what comes after is left alone.
+        let (p, mut b) = live(&["click 001", "click 099", "click 099", "window left"], &[steps]);
+        assert_eq!(b.run(&Said::Text(request.into())), Outcome::Failed);
+        let did = p.did.borrow().clone();
+        assert_eq!(did.len(), 1, "{did:?}");
+    }
+
+    #[test]
+    fn a_remark_after_the_one_step_is_left_out() {
+        let (p, mut b) = live(&["click 006"], &[r#"JSON:{"steps":["open Quuxpad"]}"#]);
+        assert_eq!(b.run(&Said::Text("Open Quuxpad. I really like it.".into())), Outcome::Done);
+        assert_eq!(p.did.borrow().clone(), vec![Act::Open("org.example.quuxpad".into())]);
     }
 
     #[test]

@@ -1190,7 +1190,7 @@ mod tests {
         );
         let sent = sent.recv().unwrap();
         assert!(
-            sent.contains("\"n_predict\":1") && sent.contains("\"n_probs\":24"),
+            sent.contains("\"n_predict\":1") && sent.contains("\"n_probs\":60"),
             "{sent}"
         );
     }

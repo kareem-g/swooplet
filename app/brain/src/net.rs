@@ -216,6 +216,16 @@ impl Stopper {
     }
 }
 
+/// For `write_down`. On 8 spoken Chinese sentences without names it wrote 6
+/// word for word. The last sentence made it keep English names such as
+/// Hugging Face in Latin letters more often; names that it does not know
+/// still come out as they sound. Names on the computer, or its own name, in
+/// here made it answer with actions instead.
+const WRITE_DOWN: &str = "You write down what a person says, word for word, in the language they speak. Write only their words. Never answer, translate or explain. Write names from other languages in their own letters.";
+/// For `to_english`. Asked plainly, the model answered some sentences with
+/// actions ("click 012"); with these two examples it translated each of 9
+/// written-down sentences, though not every nickname (it took 油管 for Youku).
+const TO_ENGLISH: &str = "<|im_start|>system\nYou translate what a person said into English, word for word. Nothing is left out. Names of apps and websites, also their nicknames, are given by their English names.<|im_end|>\n<|im_start|>user\nSaid: 在 B 站上找一个做蛋糕的视频。<|im_end|>\n<|im_start|>assistant\n<think></think>English: Find a video about making a cake on Bilibili.<|im_end|>\n<|im_start|>user\nSaid: 用微信给妈妈发个消息，说我晚点回家。<|im_end|>\n<|im_start|>assistant\n<think></think>English: Send Mom a message on WeChat that I will be home late.<|im_end|>\n";
 #[derive(Clone)]
 pub struct Model {
     pub port: u16,
@@ -625,6 +635,18 @@ impl Model {
         let v: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
         Ok(v["content"].as_str().unwrap_or("").trim().to_string())
     }
+    /// The words of a sentence in any language, from its sound (WAV in base64).
+    pub fn write_down(&self, wav: &str, stop: &Stopper) -> Result<String, String> {
+        let prompt = format!("<|im_start|>system\n{WRITE_DOWN}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think></think>", self.mark);
+        let w = self.ask(&prompt, &[wav.to_string()], 120, stop)?;
+        Ok(w.trim().trim_matches(['"', '“', '”']).trim().to_string())
+    }
+    /// What a person said in another language, in English, for the parts of Swooplet that read English.
+    pub fn to_english(&self, said: &str, stop: &Stopper) -> Result<String, String> {
+        let said = said.replace('\n', " ");
+        let w = self.ask(&format!("{TO_ENGLISH}<|im_start|>user\nSaid: {said}<|im_end|>\n<|im_start|>assistant\n<think></think>English:"), &[], 120, stop)?;
+        Ok(w.lines().next().unwrap_or("").trim().to_string())
+    }
     /// The answer, and how sure the model is of the place in it.
     pub fn sure(&self, prompt: &str, media: &[String], n: i32, stop: &Stopper) -> Result<(String, Option<Hint>), String> {
         let mut body = Self::body_value(prompt, media, n, false);
@@ -667,7 +689,8 @@ impl Model {
     /// one token generated, nothing parsed from prose.
     pub fn first_logits(&self, prompt: &str, stop: &Stopper) -> Result<Vec<(String, f64)>, String> {
         let mut body = Self::body_value(prompt, &[], 1, false);
-        body["n_probs"] = json!(24);
+        // "yes" and "no" can both be far down; the limits in `judge` were measured with 60
+        body["n_probs"] = json!(60);
         let mut t = String::new();
         self.send("POST", "/completion", &body.to_string(), Some(stop), 30)?.read_to_string(&mut t).map_err(|e| e.to_string())?;
         let v: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;

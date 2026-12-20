@@ -201,7 +201,10 @@ struct Found {
 fn read_window(window: &El, until: Instant) -> Found {
     let names = CFArray::from_CFTypes(&ASK.map(CFString::new));
     let view = window.rect().unwrap_or(Rect { x: 0.0, y: 0.0, w: 1e5, h: 1e5 });
-    let mut f = Found { items: vec![], places: vec![], dialog: window.get("AXModal").as_ref().and_then(number) == Some(1.0) };
+    // A video that fills the screen says that it is modal. No dialog is that large.
+    let b = CGDisplay::main().bounds();
+    let fills = view.w >= b.size.width && view.h >= b.size.height;
+    let mut f = Found { items: vec![], places: vec![], dialog: !fills && window.get("AXModal").as_ref().and_then(number) == Some(1.0) };
     walk(window, &names, &view, 0, "", false, until, &mut f);
     f
 }
@@ -221,6 +224,10 @@ fn walk(e: &El, names: &CFArray<CFString>, view: &Rect, deep: u32, inside: &str,
         if role != "AXWindow" && role != "AXApplication" && (r.w < 1.0 || r.h < 1.0 || !r.touches(view)) && !matches!(role.as_str(), "AXGroup" | "AXOutline" | "AXList" | "AXTable" | "AXWebArea") {
             return;
         }
+    }
+    // the green button of a window has a name that nobody says; `window` does what it does
+    if matches!(sub.as_str(), "AXZoomButton" | "AXFullScreenButton") {
+        return;
     }
     if role == "AXSheet" || matches!(sub.as_str(), "AXDialog" | "AXSystemDialog" | "AXApplicationDialog" | "AXApplicationAlertDialog") {
         f.dialog = true;
@@ -330,22 +337,33 @@ fn front() -> Option<Retained<NSRunningApplication>> {
 fn window_of(app: &El) -> Option<El> {
     app.el("AXFocusedWindow").or_else(|| app.el("AXMainWindow")).or_else(|| app.els("AXWindows").into_iter().next())
 }
-fn menu_items(app: &El, until: Instant) -> Vec<(String, El)> {
-    let mut all = vec![];
-    let Some(bar) = app.el("AXMenuBar") else { return all };
-    for top in bar.els("AXChildren").into_iter().skip(1) {
+/// The menu items of an app, as far as they were read.
+#[derive(Default)]
+struct Menus {
+    /// when the reading began; None: not read yet
+    read: Option<Instant>,
+    /// the front window, by title and size, when they were read
+    window: String,
+    items: Vec<(String, El)>,
+    /// where the reading stopped for lack of time: menu, item
+    unread: Option<(usize, usize)>,
+}
+fn menu_items(app: &El, until: Instant, m: &mut Menus) {
+    let Some(bar) = app.el("AXMenuBar") else { return m.unread = None };
+    let (from_top, from_item) = m.unread.take().unwrap_or((0, 0));
+    for (t, top) in bar.els("AXChildren").into_iter().skip(1).enumerate().skip(from_top) {
         let title = top.text("AXTitle");
-        for item in top.els("AXChildren").first().map(|m| m.els("AXChildren")).unwrap_or_default() {
+        let skip = if t == from_top { from_item } else { 0 };
+        for (i, item) in top.els("AXChildren").first().map(|m| m.els("AXChildren")).unwrap_or_default().into_iter().enumerate().skip(skip) {
             if Instant::now() > until {
-                return all;
+                return m.unread = Some((t, i));
             }
             let name = item.text("AXTitle");
             if !name.is_empty() && item.get("AXEnabled").as_ref().and_then(number) != Some(0.0) {
-                all.push((format!("{title} > {name}"), item));
+                m.items.push((format!("{title} > {name}"), item));
             }
         }
     }
-    all
 }
 // ---------- installed apps ----------
 
@@ -1497,6 +1515,10 @@ fn press(keys: &str) -> Result<(), String> {
     }
     Ok(())
 }
+/// Does this keyboard have the key?
+pub fn knows_key(keys: &str) -> bool {
+    keys.split('+').all(|k| matches!(k, "cmd" | "ctrl" | "alt" | "shift") || code(k).is_some())
+}
 /// Types any letters in any language, a few at a time.
 /// `by`: how many letters at once. Apps without a text field only take the first letter of each piece.
 fn type_text(t: &str, soft: bool, by: usize) -> Result<(), String> {
@@ -1557,7 +1579,7 @@ fn pointer() -> (f64, f64) {
 pub struct Native {
     app: AppHandle,
     places: RefCell<Vec<(El, Rect)>>,
-    menus: RefCell<HashMap<i32, (Instant, Vec<(String, El)>)>>,
+    menus: RefCell<HashMap<i32, Menus>>,
     apps: Arc<Mutex<RegistryCache>>,
     scanning: Arc<AtomicBool>,
     beside: Cell<bool>,
@@ -1908,12 +1930,20 @@ impl Native {
     pub fn mouse(&self) -> (f64, f64) {
         pointer()
     }
-    fn menus_of(&self, pid: i32, app: &El) -> Vec<String> {
+    /// The front app's menu items. They are kept for a while, as reading them
+    /// is slow, but read again when the window changes (another page, full
+    /// screen), and a reading that ran out of time goes on at the next look.
+    fn menus_of(&self, pid: i32, app: &El, window: &str) -> Vec<String> {
         let mut all = self.menus.borrow_mut();
-        if all.get(&pid).is_none_or(|m| m.0.elapsed() > Duration::from_secs(20)) {
-            all.insert(pid, (Instant::now(), menu_items(app, Instant::now() + Duration::from_millis(400))));
+        let m = all.entry(pid).or_default();
+        if m.read.is_none_or(|at| at.elapsed() > Duration::from_secs(20)) || m.window != window {
+            *m = Menus { window: window.to_string(), ..Menus::default() };
         }
-        all[&pid].1.iter().map(|m| m.0.clone()).collect()
+        if m.read.is_none() || m.unread.is_some() {
+            menu_items(app, Instant::now() + Duration::from_millis(400), m);
+            m.read.get_or_insert_with(Instant::now);
+        }
+        m.items.iter().map(|m| m.0.clone()).collect()
     }
     pub fn screen(&self) -> Option<Screen> {
         let d = CGDisplay::main();
@@ -1931,8 +1961,10 @@ impl Native {
         let pid = f.processIdentifier();
         let e = El::app(pid);
         e.set("AXManualAccessibility", &CFBoolean::true_value().as_CFType()); // Electron apps only show their content when asked
-        s.menus = self.menus_of(pid, &e);
-        if let Some(w) = window_of(&e) {
+        let window = window_of(&e);
+        let which = window.as_ref().map(|w| format!("{} {:?}", w.text("AXTitle"), w.rect().map(|r| (r.w as i64, r.h as i64)))).unwrap_or_default();
+        s.menus = self.menus_of(pid, &e, &which);
+        if let Some(w) = window {
             s.title = w.text("AXTitle");
             s.edited = w.get("AXDocumentEdited").as_ref().and_then(number) == Some(1.0);
             let found = read_window(&w, Instant::now() + Duration::from_millis(700));
@@ -1981,7 +2013,7 @@ impl Native {
             Act::Open(name) => self.open_app(name, false),
             Act::Menu(path) => {
                 let pid = self.target().ok_or("No app is open")?.processIdentifier();
-                let item = self.menus.borrow().get(&pid).and_then(|m| m.1.iter().find(|x| swooplet_brain::words::tidy(&x.0) == *path).map(|x| x.1.clone()));
+                let item = self.menus.borrow().get(&pid).and_then(|m| m.items.iter().find(|x| swooplet_brain::words::tidy(&x.0) == *path).map(|x| x.1.clone()));
                 let ok = item.ok_or("That menu is gone")?.do_it("AXPress");
                 self.menus.borrow_mut().remove(&pid); // its names and what is greyed out may change
                 if ok { Ok(()) } else { Err("The menu did not open".into()) }
@@ -2048,8 +2080,24 @@ impl Native {
     }
     /// Is a text field verified to hold the keyboard right now? Only
     /// then may a select-all chord be sent.
-    fn focused_field(&self) -> bool {
+    pub fn focused_field(&self) -> bool {
         self.target().and_then(|a| El::app(a.processIdentifier()).el("AXFocusedUIElement")).is_some_and(|e| matches!(e.text("AXRole").as_str(), "AXTextArea" | "AXTextField" | "AXComboBox" | "AXSearchField"))
+    }
+    /// The address of the web page in front, and whether it has loaded.
+    pub fn page(&self) -> Option<(String, bool)> {
+        let until = Instant::now() + Duration::from_millis(300);
+        let mut next = std::collections::VecDeque::from([self.front_window().ok()?]);
+        while let Some(e) = next.pop_front() {
+            if Instant::now() > until {
+                return None;
+            }
+            if e.text("AXRole") == "AXWebArea" {
+                let address = e.get("AXURL").and_then(|u| u.downcast::<CFURL>()).map(|u| u.get_string().to_string()).unwrap_or_default();
+                return Some((address, e.get("AXLoaded").as_ref().and_then(number) != Some(0.0)));
+            }
+            next.extend(e.els("AXChildren"));
+        }
+        None
     }
     fn front_window(&self) -> Result<El, String> {
         self.target().map(|f| El::app(f.processIdentifier())).and_then(|a| window_of(&a)).ok_or_else(|| "No window is open".to_string())
@@ -2165,12 +2213,35 @@ impl Native {
             }
         }
     }
+    /// Is the window in front in full screen?
+    pub fn full_screen(&self) -> Option<bool> {
+        self.front_window().ok()?.get("AXFullScreen").as_ref().and_then(number).map(|n| n != 0.0)
+    }
+    /// Into full screen or out of it. It takes about a second to get there.
+    fn set_full_screen(&self, w: &El, on: bool) -> Result<(), String> {
+        let is = || w.get("AXFullScreen").as_ref().and_then(number).map(|n| n != 0.0);
+        if is() == Some(on) { return Ok(()); }
+        w.set("AXFullScreen", &if on { CFBoolean::true_value() } else { CFBoolean::false_value() }.as_CFType());
+        let until = Instant::now() + Duration::from_millis(2500);
+        while Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+            if is() == Some(on) {
+                std::thread::sleep(Duration::from_millis(700)); // it still moves
+                return Ok(());
+            }
+        }
+        Err(if on { "This window has no full screen" } else { "This window stays in full screen" }.into())
+    }
     fn window(&self, what: &str) -> Result<(), String> {
         if what == "next" {
             return press("cmd+`");
         }
         let w = self.front_window()?;
+        if matches!(what, "left" | "right" | "full") && self.full_screen() == Some(true) {
+            self.set_full_screen(&w, false)?;
+        }
         match what {
+            "screen" | "unscreen" => self.set_full_screen(&w, what == "screen"),
             "close" | "minimize" => {
                 let b = w.el(if what == "close" { "AXCloseButton" } else { "AXMinimizeButton" });
                 if b.is_some_and(|b| b.do_it("AXPress")) { Ok(()) } else { press(if what == "close" { "cmd+w" } else { "cmd+m" }) }
@@ -2186,7 +2257,9 @@ impl Native {
                 // a window that keeps its size goes to that side as it is
                 let left = if what == "right" { x + wide - w.rect().map_or(half, |r| r.w.min(wide)) } else { left };
                 let moved = w.set("AXPosition", &point_value(left, y)); // some apps move when they change size
-                if sized || (moved && what != "full") { Ok(()) } else { Err("This window does not change its size".into()) }
+                // some windows say no and do it all the same
+                let wide_now = w.rect().is_some_and(|r| (r.w - half).abs() < 40.0);
+                if sized || wide_now || (moved && what != "full") { Ok(()) } else { Err("This window does not change its size".into()) }
             }
         }
     }

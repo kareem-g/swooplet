@@ -19,18 +19,39 @@ struct Now {
     from: usize,
     to: usize,
     words: Words,
+    /// sum of how sure the words were each time they changed, and how often
+    sure: f32,
+    changes: u32,
 }
+/// Below this Earlybird does not know the language: its words while a sentence
+/// is spoken were on average at least 0.38 sure on 30 English sentences and at
+/// most 0.28 on 22 Chinese ones. The least sure word alone does not tell them
+/// apart: an English sentence went down to 0.08 on the way.
+pub const FOREIGN: f32 = 0.33;
+/// Louder than this is no silence (of 32768).
+const QUIET: u16 = 600;
+/// How many times the words must have changed before their average counts.
+const SURE_AFTER: u32 = 3;
+/// Is the sentence in another language, by the average sureness of its words so far?
+pub fn foreign(sure: f32, changes: u32) -> bool {
+    changes >= SURE_AFTER && sure / (changes as f32) < FOREIGN
+}
+/// Writes down a sentence in any language, from its sound.
+pub type Writer = Arc<dyn Fn(&[i16]) -> Option<String> + Send + Sync>;
 #[derive(Clone)]
 pub struct Live {
     bird: Arc<Mutex<Option<Arc<Bird>>>>,
     now: Arc<Mutex<Now>>,
     parts: Sender<Part>,
+    writer: Arc<Mutex<Option<Writer>>>,
+    /// the sentence that was written down last, by its turn, first piece and length
+    written: Arc<Mutex<Option<((u64, usize, usize), String)>>>,
 }
 impl Live {
-    /// `folders`: where its files may be. `tell` gets the sentence, the words so far, and whether they changed, every 80 ms.
-    pub fn start(folders: Vec<PathBuf>, tell: impl Fn((u64, usize), &Words, bool) + Send + 'static) -> Live {
+    /// `folders`: where its files may be. `tell` gets the sentence, the words so far, whether they changed, and whether the sentence is in another language, every 80 ms.
+    pub fn start(folders: Vec<PathBuf>, tell: impl Fn((u64, usize), &Words, bool, Option<bool>) + Send + 'static) -> Live {
         let (parts, rx) = channel();
-        let live = Live { bird: Arc::default(), now: Arc::default(), parts };
+        let live = Live { bird: Arc::default(), now: Arc::default(), parts, writer: Arc::default(), written: Arc::default() };
         let (bird, now) = (live.bird.clone(), live.now.clone());
         std::thread::spawn(move || {
             let b = folders.iter().find_map(|f| Bird::load(f).ok()).map(Arc::new);
@@ -55,20 +76,74 @@ impl Live {
     pub fn feed(&self, p: Part) {
         let _ = self.parts.send(p);
     }
+    /// What is used when Earlybird does not know the language.
+    pub fn set_writer(&self, w: impl Fn(&[i16]) -> Option<String> + Send + Sync + 'static) {
+        *self.writer.lock().unwrap() = Some(Arc::new(w));
+    }
+    /// Were the words of this sentence written down from its sound (another language)?
+    pub fn written(&self, s: &Speech) -> bool {
+        matches!(&*self.written.lock().unwrap(), Some(((turn, from, _), _)) if (*turn, *from) == (s.turn, s.from))
+    }
     /// What was said. None: the speech part is missing.
     pub fn words(&self, s: &Speech) -> Option<String> {
         let b = self.bird.lock().unwrap().clone()?;
-        {
-            // speech ends with at least three quiet pieces, so the last two can't change the words
+        let (words, sure, changes) = {
             let n = self.now.lock().unwrap();
-            if (n.turn, n.from) == (s.turn, s.from) && n.to + 2 >= s.to() {
-                return Some(n.words.text.clone());
+            let same = (n.turn, n.from) == (s.turn, s.from);
+            // speech ends with at least three quiet pieces, so the last two can't change the words
+            let words = (same && n.to + 2 >= s.to()).then(|| n.words.clone());
+            // On a busy computer the live words lag behind: how sure they were
+            // so far still tells the language, without reading it all again.
+            (words, same.then_some(n.sure), n.changes)
+        };
+        let (heard, sure, changes) = match (words, sure) {
+            (Some(w), Some(sure)) => (w, sure, changes),
+            (None, Some(sure)) if foreign(sure, changes) => (Words::default(), sure, changes),
+            (None, Some(_)) => return Some(Stream::all(b, &s.sound).text),
+            _ => piece_by_piece(b, &s.sound),
+        };
+        if !foreign(sure, changes) {
+            return Some(heard.text);
+        }
+        // Part of a sentence in another language: nothing is done on a part,
+        // and the whole of it is written down when it is over.
+        if !s.last {
+            return Some(heard.text);
+        }
+        // Held while writing: another call for the same sentence waits for it.
+        let mut written = self.written.lock().unwrap();
+        if let Some(((turn, from, len), w)) = &*written {
+            // the same sentence, with at most some silence after it
+            if (*turn, *from) == (s.turn, s.from) && s.sound.len() >= *len && s.sound[*len..].iter().all(|x| x.unsigned_abs() < QUIET) {
+                return Some(w.clone());
             }
         }
-        Some(Stream::all(b, &s.sound).text)
+        let key = (s.turn, s.from, s.sound.len());
+        let writer = self.writer.lock().unwrap().clone();
+        match writer.and_then(|w| w(&s.sound)) {
+            Some(w) => {
+                *written = Some((key, w.clone()));
+                Some(w)
+            }
+            None => Some(heard.text),
+        }
     }
 }
-fn listen(b: Arc<Bird>, rx: Receiver<Part>, now: &Mutex<Now>, tell: impl Fn((u64, usize), &Words, bool)) {
+/// The words of a whole sentence as they come live, with how sure they were each time they changed.
+fn piece_by_piece(b: Arc<Bird>, sound: &[i16]) -> (Words, f32, u32) {
+    let (mut s, mut last, mut sure, mut changes) = (Stream::new(b), Words::default(), 0f32, 0u32);
+    for p in sound.chunks(PIECE) {
+        if let Some(w) = s.feed(p) {
+            if w.text != last.text {
+                sure += w.sure;
+                changes += 1;
+            }
+            last = w;
+        }
+    }
+    (s.words(), sure, changes)
+}
+fn listen(b: Arc<Bird>, rx: Receiver<Part>, now: &Mutex<Now>, tell: impl Fn((u64, usize), &Words, bool, Option<bool>)) {
     let mut s = Stream::new(b.clone());
     let mut n = Now::default();
     while let Ok(mut p) = rx.recv() {
@@ -89,10 +164,15 @@ fn listen(b: Arc<Bird>, rx: Receiver<Part>, now: &Mutex<Now>, tell: impl Fn((u64
         }
         let Some(w) = s.feed(&sound) else { continue };
         let new = w != n.words;
+        if w.text != n.words.text {
+            n.sure += w.sure;
+            n.changes += 1;
+        }
         n.words = w.clone();
         *now.lock().unwrap() = Now { words: w.clone(), ..n };
         if !w.text.is_empty() {
-            tell((n.turn, n.from), &w, new);
+            // the language: None while it is too early to tell
+            tell((n.turn, n.from), &w, new, (n.changes >= SURE_AFTER).then(|| foreign(n.sure, n.changes)));
         }
     }
 }
@@ -101,6 +181,16 @@ fn listen(b: Arc<Bird>, rx: Receiver<Part>, now: &Mutex<Now>, tell: impl Fn((u64
 mod tests {
     use super::*;
     use std::time::Duration;
+    #[test]
+    fn another_language_by_the_average() {
+        // measured: English sentences averaged 0.38 or more, Chinese 0.28 or less
+        assert!(!foreign(0.38 * 10.0, 10));
+        assert!(foreign(0.28 * 10.0, 10));
+        // one word that is not sure is no other language
+        assert!(!foreign(0.08 + 0.5 * 9.0, 10));
+        // too early to tell
+        assert!(!foreign(0.0, 2));
+    }
     /// SWOOPLET_BIRD_TEST: a file made by train/bird_check.py
     #[test]
     fn words_of_a_sentence() {
@@ -108,7 +198,7 @@ mod tests {
         let all: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
         let sound = |i: usize| -> Vec<i16> { all[i]["sound"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap() as i16).collect() };
         let (tx, rx) = channel();
-        let live = Live::start(vec!["/nowhere".into(), concat!(env!("CARGO_MANIFEST_DIR"), "/voice").into()], move |_, w, new| if new { drop(tx.send(w.clone())) });
+        let live = Live::start(vec!["/nowhere".into(), concat!(env!("CARGO_MANIFEST_DIR"), "/voice").into()], move |_, w, new, _| if new { drop(tx.send(w.clone())) });
         for (turn, i) in [(1, 3), (2, 8)] {
             let x = sound(i);
             let x = &x[..x.len() / PIECE * PIECE];

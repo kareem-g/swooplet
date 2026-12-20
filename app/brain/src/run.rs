@@ -127,6 +127,18 @@ pub trait Host {
     /// scheme (for example the user's default browser or mail app). Generic:
     /// the platform resolves it at runtime from system APIs.
     fn default_handler(&self, _scheme: &str) -> Option<String> { None }
+    /// The web page in front: its address, and whether it has loaded. None when
+    /// there is no page, or when this computer can't tell.
+    fn page(&self) -> Option<(String, bool)> { None }
+    /// Whether this computer can tell about web pages at all.
+    fn reads_pages(&self) -> bool { false }
+    /// Does a text field have the keyboard? None when this computer can't tell.
+    fn in_a_field(&self) -> Option<bool> { None }
+    /// Is the window in front in full screen? None when this computer can't tell.
+    fn full_screen(&self) -> Option<bool> { None }
+    /// Can this key be pressed here? The model also knows names of keys that
+    /// a computer does not have ("pause").
+    fn knows_key(&self, _keys: &str) -> bool { true }
     /// Opens a URL with the system default handler, reusing an existing window
     /// or instance rather than forcing a new profile/window/session.
     fn open_url(&self, url: &str) -> Result<(), String> {
@@ -466,10 +478,25 @@ const SEARCH_QUERY_SYSTEM: &str = "Extract only the searched topic. Everything d
 const REMAINING_AFTER_SYSTEM: &str = "A step is being done for the person's request. Return JSON {remaining:string}. Choose from the allowed values the exact later part of the original request that remains after this step, or the empty string if nothing remains. Do not repeat the completed step.";
 const VIDEO_TASK_SYSTEM: &str = "Decide whether this request is asking to play a video on a web page. Return JSON {\"video\": boolean}. Answer true only when the whole request is just to start playback of a video on the page already open: a particular one, a numbered one, or an unspecified one. If the request also asks to open a site, search, scroll, open an article or do anything else as well, answer false.";
 const VIDEO_NUMBER_SYSTEM: &str = "Return JSON {video_number:int}. If the request explicitly specifies an ordinal position for the target item, convert that ordinal to a 1-based integer position. Otherwise, including any, random, selected, or unspecified, return 0.";
+const SITE_TOPIC_SYSTEM: &str = "A person asks for something on the web. Return JSON {site:string, topic:string}. site: the website or online service the request names, copied from the request, or empty when it names none. topic: what to look for, copied from the request without the site, or empty when the request only opens a site.";
+const NAME_WANTED_SYSTEM: &str = "Return JSON {name:string}: what to type into the search box of the website to find the thing the person wants. Copy it from the request. Only its own name, without verbs and without words for the kind of page.";
+/// Shown to the model as examples of its task; nothing is compared with them.
+const NAME_WANTED_SHOWN: [(&str, &str); 5] = [
+    ("pull up the page of the Falcon heavy rocket", "Falcon heavy"),
+    ("can you get me to the profile of Ada Lovelace", "Ada Lovelace"),
+    ("show me the Firefox project", "Firefox"),
+    ("geh zum Artikel über Photosynthese", "Photosynthese"),
+    ("open the chocolate cake recipe", "chocolate cake"),
+];
 const URL_TOOL_SYSTEM: &str = "Return JSON {url:string}. Give only the website's home address: its scheme and domain name with a public suffix such as .com or .org. Do not include any path, query, fragment, search words, or other actions from the request. Never return an email address or prose.";
 /// Model call limits inside the controller: a stalled call ends the phase with
 /// a clear report instead of holding the task open until the desktop watchdog.
 const ACT_TIMEOUT: Duration = Duration::from_secs(45);
+/// The part of the picture that changes while a video plays. In a piano
+/// tutorial only the keys move: 0.0046. A still page measured 0.00001.
+const MOVES: f64 = 0.002;
+/// So long at most for a web page to load.
+const PAGE_TIMEOUT: Duration = Duration::from_secs(9);
 /// How sure the model has to be that a control with another name is the one
 /// the person means. Measured on 26 requests: right ones 0.11 and up (but for
 /// two), wrong ones up to 0.05 (but for one).
@@ -621,6 +648,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
     }
     /// Attach a pasted image (data URL) to the next request.
     pub fn set_pasted(&mut self, image: Option<String>) { self.pasted = image; }
+    /// What was cut off was begun on words that were not said (a guess at
+    /// another language): what comes next is no reply to it.
+    pub fn forget_cut(&mut self) { self.cut = None; }
     /// Where screenshots are saved: ~/Pictures/Swooplet (or the temp folder).
     fn shot_folder() -> PathBuf {
         let home = std::env::var_os("HOME").map(PathBuf::from).or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
@@ -1157,14 +1187,26 @@ impl<H: Host, T: Tell> Brain<H, T> {
         let a = m.ask_within(&prompt, &format!("root ::= \"click \" ({})\n", rows.join(" | ")), 12, &self.stopper).ok()?;
         let Some(Step::Click(_, To::Row(n))) = parse(&a).into_iter().next() else { return None };
         let r = self.row(n).ok()?;
-        let ask = format!(
-            "<|im_start|>system\nYou answer yes or no.<|im_end|>\n<|im_start|>user\nApp: {}\nThe person said: {what}\nButton: {}\n\nDoes clicking this button do what the person said? Answer only yes or no.<|im_end|>\n<|im_start|>assistant\n",
-            crate::words::safe(&self.screen.app),
-            crate::words::safe(&r.name)
-        );
-        let fits = crate::decide::yes_of(&m.first_logits(&ask, &self.stopper).ok()?)?;
+        let fit = |name: &str| {
+            let ask = format!(
+                "<|im_start|>system\nYou answer yes or no.<|im_end|>\n<|im_start|>user\nApp: {}\nThe person said: {what}\nButton: {}\n\nDoes clicking this button do what the person said? Answer only yes or no.<|im_end|>\n<|im_start|>assistant\n",
+                crate::words::safe(&self.screen.app),
+                crate::words::safe(name)
+            );
+            crate::decide::yes_of(&m.first_logits(&ask, &self.stopper).ok()?)
+        };
+        let mut fits = fit(&r.name)?;
+        let mut good = fits >= FITS;
+        // "Pause keyboard shortcut k": what comes after the word that was said
+        // makes the model doubt. Measured on 16: the limit keeps 6 of 7, and
+        // lets 1 of 9 wrong ones through.
+        let first = r.name.split_whitespace().next().unwrap_or("");
+        if !good && r.role == "button" && first != r.name && says_name(said.words(), first) {
+            fits = fit(first)?;
+            good = fits >= 0.41;
+        }
         self.tell.trace("named_otherwise", json!({"said": said.words(), "control": r.name, "fits": fits}));
-        (fits >= FITS).then_some(a)
+        good.then_some(a)
     }
 
     /// Does the steps of one request in order, the same way as steps that
@@ -2169,11 +2211,44 @@ impl<H: Host, T: Tell> Brain<H, T> {
         false
     }
 
+    /// Waits until the browser shows another page than `before`, until that one
+    /// has loaded, and until what is on it stays the same for a moment. A
+    /// screen that merely changed is not enough: the next step would look for
+    /// its control on a page that is still empty.
+    fn page_ready(&mut self, before: Option<(String, bool)>, job: u64) -> Result<(), Stop> {
+        let began = Instant::now();
+        let address = before.map(|(a, _)| a);
+        while began.elapsed() < PAGE_TIMEOUT {
+            match self.host.page() {
+                Some((a, loaded)) if !a.is_empty() && Some(&a) != address.as_ref() => if loaded { break },
+                // a page that searches without another address
+                Some((_, true)) if began.elapsed() > Duration::from_secs(4) => break,
+                _ => {}
+            }
+            self.sleep_alive(120, job)?;
+        }
+        let mut seen = 0;
+        for _ in 0..8 {
+            self.see_screen();
+            let now = self.screen.items.len();
+            if now == seen { break; }
+            seen = now;
+            self.sleep_alive(250, job)?;
+        }
+        self.tell.trace("page_ready", json!({"ms": began.elapsed().as_millis() as u64, "page": self.host.page(), "things": seen}));
+        Ok(())
+    }
+    /// Has this request already done something, and is a website in front now?
+    /// What comes next can then be meant there.
+    fn on_site(&self) -> bool {
+        !self.did.is_empty() && self.host.page().is_some_and(|(a, _)| a.starts_with("http"))
+    }
     /// Generic browser-navigation tool chosen by the model: opens the URL in
     /// the system default handler, reusing the existing window/instance.
     fn navigate_browser(&mut self, url: &str, job: u64) -> Result<(), Stop> {
         let before = screen_key(&self.screen);
         let frame_before = self.host.frame_key();
+        let page_before = self.host.page();
         self.tell.trace("open_url", json!({"url": url}));
         if let Err(e) = self.host.open_url(url) {
             let label = format!("Opened {url}");
@@ -2200,6 +2275,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 break;
             }
         }
+        if self.host.reads_pages() { self.page_ready(page_before, job)?; }
         let after = screen_key(&self.screen);
         let label = format!("Opened {url}");
         self.did.push(label.clone());
@@ -2446,7 +2522,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// description. If the model reports an interruption, the controller stops
     /// before ANY action and hands the choice to the person.
     fn decide_interruption(&self, analysis: &str, request: &str, job: u64) -> Result<Option<Interruption>, Stop> {
-        let schema = json!({
+        let mut schema = json!({
             "type": "object",
             "properties": {
                 "needs_person": {"type": "boolean"},
@@ -2455,6 +2531,11 @@ impl<H: Host, T: Tell> Brain<H, T> {
             },
             "required": ["needs_person", "reply", "options"], "additionalProperties": false
         });
+        if matches!(self.mind(), Ok(Mind::Local(_))) {
+            // one short question; without an end it can go on for a minute
+            schema["properties"]["reply"]["maxLength"] = json!(240);
+            schema["properties"]["options"]["items"]["maxLength"] = json!(80);
+        }
         let mut user = format!(
             "Screen app: {}\nWindow title: {}\n\nScreen description:\n{}",
             self.screen.app,
@@ -3136,7 +3217,172 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         Ok(Some(query))
     }
+    /// A website that the request names, and what to look for there ("a piano
+    /// lesson on YouTube"), in the person's own words. Without the second one
+    /// the site itself is all that is asked for.
+    fn site_and_topic(&self, said: &Said, job: u64) -> Result<Option<(String, Option<String>)>, Stop> {
+        let Ok(Mind::Local(m)) = self.mind() else { return Ok(None) };
+        let schema = json!({
+            "type": "object",
+            "properties": {"site": {"type": "string"}, "topic": {"type": "string"}},
+            "required": ["site", "topic"], "additionalProperties": false
+        });
+        let messages = vec![
+            json!({"role": "system", "content": SITE_TOPIC_SYSTEM}),
+            json!({"role": "user", "content": format!("Request: {}", said.words())}),
+        ];
+        let v = match self.schema_model_limited(&messages, "site_topic", &schema, 64, job) {
+            Ok(Some(v)) => v,
+            Ok(None) => return Ok(None),
+            Err(Stop(e)) if e.contains("not JSON") => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let piece = |name: &str| v[name].as_str().unwrap_or("").trim().to_string();
+        let (site, topic) = (piece("site"), piece("topic"));
+        let (said_key, site_key, topic_key) = (task_key(said.words()), task_key(&site), task_key(&topic));
+        let ours = |k: &str| !k.is_empty() && said_key.contains(k);
+        let good = ours(&site_key) && site.len() <= 80
+            && crate::judge::names_site(m, said.words(), &site, &self.stopper) == Some(true);
+        let topic = Some(topic).filter(|t| ours(&topic_key) && t.len() <= 120 && !topic_key.contains(&site_key) && topic_key != said_key);
+        self.tell.trace("site_topic", json!({"said": said.words(), "site": site, "topic": topic, "good": good}));
+        Ok(good.then_some((site, topic)))
+    }
+    /// The name of what the person wants to see on a website, as one types it
+    /// into the search box there: "Swooplet" for "open the Swooplet model page".
+    fn name_wanted(&self, said: &Said, job: u64) -> Result<Option<String>, Stop> {
+        let Ok(Mind::Local(m)) = self.mind() else { return Ok(None) };
+        let schema = json!({
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"], "additionalProperties": false
+        });
+        let mut messages = vec![json!({"role": "system", "content": NAME_WANTED_SYSTEM})];
+        for (request, name) in NAME_WANTED_SHOWN {
+            messages.push(json!({"role": "user", "content": format!("Request: {request}")}));
+            messages.push(json!({"role": "assistant", "content": json!({"name": name}).to_string()}));
+        }
+        messages.push(json!({"role": "user", "content": format!("Request: {}", said.words())}));
+        let v = match self.schema_model_limited(&messages, "name_wanted", &schema, 48, job) {
+            Ok(Some(v)) => v,
+            Ok(None) => return Ok(None),
+            Err(Stop(e)) if e.contains("not JSON") => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let full = v["name"].as_str().unwrap_or("").trim().to_string();
+        let mut name = full.clone();
+        let heard = name_words(said.words());
+        if name.is_empty() || name.len() > 120 || !name_words(&name).iter().all(|w| heard.contains(w)) { return Ok(None); }
+        for _ in 0..3 {
+            if crate::judge::last_word_is_kind(m, &name, &self.stopper) != Some(true) { break; }
+            let Some((short, _)) = name.rsplit_once(char::is_whitespace) else { break };
+            name = short.trim().to_string();
+        }
+        self.tell.trace("name_wanted", json!({"said": said.words(), "full": full, "name": name}));
+        Ok(Some(name))
+    }
+    /// Opens the one result that is meant, after a search for `name`. Only a
+    /// link that has words of the name in it counts; with several the model
+    /// picks. Without any the search is done again with a word less.
+    fn open_result(&mut self, said: &Said, name: &str, job: u64) -> Result<(), Stop> {
+        let Ok(Mind::Local(m)) = self.mind().cloned() else { return Err(Stop("The model is still starting".into())) };
+        let mut name = name.to_string();
+        let mut opened = false;
+        'search: for _ in 0..3 {
+            let wanted = name_words(&name);
+            for _ in 0..5 {
+                self.see_screen();
+                self.list = make_list_for(&self.screen, "");
+                // Enter opens the page itself on many sites when there is just one.
+                let in_box = self.list.rows.iter().any(|r| is_entry_role(&r.role) && intent::normalize_query(&r.value) == intent::normalize_query(&name));
+                if !in_box && self.host.page().is_some_and(|(a, _)| page_is_named(&a, &name)) {
+                    self.tell.trace("page_is_open", json!({"name": name}));
+                    return Ok(());
+                }
+                // results below the box that has the keyboard are often no links
+                let below = self.host.in_a_field() == Some(true);
+                let linked = self.list.rows.iter().any(|r| names_result(r, false) && shares_words(&r.name, &name));
+                let fits = |r: &Row| if names_result(r, below && !linked) { let w = name_words(&r.name); wanted.iter().filter(|x| w.contains(x)).count() } else { 0 };
+                let most = self.list.rows.iter().map(&fits).max().unwrap_or(0);
+                if most > 0 {
+                    let picked = self.pick_row(&m, &self.list, said.words(), |r| fits(r) == most);
+                    self.tell.trace("open_result", json!({"name": name, "words": most, "picked": picked.as_ref().map(|r| &r.name)}));
+                    let Some(row) = picked else { break };
+                    if !self.can_act(job) || self.gate(GateAction::Click(&row), said).is_none() { return Ok(()); }
+                    let page_before = self.host.page();
+                    self.act(Act::Click(How::Click, Spot::Row(row)))?;
+                    if page_before.is_some() { self.page_ready(page_before, job)?; } else { self.sleep_alive(1200, job)?; }
+                    // It may only have been a suggestion of what to look for.
+                    self.see_screen();
+                    let list = make_list_for(&self.screen, "");
+                    let results = list.rows.iter().any(|r| is_entry_role(&r.role) && shares_words(&r.value, &name) && name_words(&r.value).len() <= wanted.len() + 2 && !r.value.contains("://"));
+                    if opened || !results { return Ok(()); }
+                    opened = true;
+                    continue;
+                }
+                self.sleep_alive(600, job)?;
+            }
+            let Some((short, _)) = name.rsplit_once(char::is_whitespace) else { break };
+            if opened { break 'search; }
+            name = short.trim().to_string();
+            self.page_search_for(&name, true, true, job)?;
+        }
+        Err(Stop(format!("I searched for {name}, but I do not see it in the results")))
+    }
+    /// Looks for what the person wants on the website that is open, and opens
+    /// it if they want that page and not a list. None: it is not clear what.
+    fn find_on_site(&mut self, said: &Said, topic: Option<String>, deep: u32, job: u64) -> Result<Option<bool>, Stop> {
+        let open = matches!(self.mind(), Ok(Mind::Local(m)) if crate::judge::opens_page(m, said.words(), &self.stopper) == Some(true));
+        let wanted = if open {
+            let about = topic.clone().map(Said::Text);
+            // "a piano lesson for beginners" has no name: then what to search for
+            match self.name_wanted(about.as_ref().unwrap_or(said), job)?.or(topic) {
+                Some(name) => Some(name),
+                None => self.search_query(said, job)?,
+            }
+        } else {
+            match topic { Some(t) => Some(t), None => self.search_query(said, job)? }
+        };
+        let Some(name) = wanted else { return Ok(None) };
+        if !self.can_act(job) { return Ok(Some(false)); }
+        self.page_search_for(&name, true, open, job)?;
+        if open { self.open_result(said, &name, job)?; }
+        let rest = if open { String::new() } else { suffix_after_phrase(said.words(), &name).unwrap_or_default() };
+        Ok(Some(self.after_progress_with(said, deep, job, Some(rest))?))
+    }
     fn web_flow(&mut self, said: &Said, deep: u32, job: u64) -> Result<Option<bool>, Stop> {
+        let named = self.site_and_topic(said, job)?;
+        // An earlier part of this request opened a website ("go to ... and open
+        // the piano page"): this part is meant there, unless it names another.
+        if self.on_site() {
+            let goal = self.goal.clone();
+            let site = named.as_ref().map(|(s, _)| s.as_str());
+            let stays = matches!(self.mind(), Ok(Mind::Local(m)) if crate::judge::stays_on_site(m, &goal, said.words(), site, &self.stopper) == Some(true));
+            self.tell.trace("stays_on_site", json!({"said": said.words(), "other": site, "stays": stays}));
+            if stays {
+                if let Some(go) = self.find_on_site(said, None, deep, job)? { return Ok(Some(go)); }
+            }
+        }
+        // A site that is named: go there first, and use its own search box.
+        if let Some((site, topic)) = named {
+            if let Some(url) = self.resolve_url(said, &site, job)? {
+                if !self.can_act(job) { return Ok(Some(false)); }
+                self.navigate_browser(&url, job)?;
+                let after = |p: &str| suffix_after_phrase(said.words(), p);
+                let Some(topic) = topic else {
+                    let rest = after(&site).unwrap_or_default();
+                    return Ok(Some(self.after_progress_with(said, deep, job, Some(rest))?));
+                };
+                let open = matches!(self.mind(), Ok(Mind::Local(m)) if crate::judge::opens_page(m, said.words(), &self.stopper) == Some(true));
+                if open {
+                    if let Some(go) = self.find_on_site(said, Some(topic), deep, job)? { return Ok(Some(go)); }
+                    return Ok(Some(false));
+                }
+                self.page_search(&topic, true, job)?;
+                // whichever of the two was said last ends this step
+                let rest = [&site, &topic].into_iter().filter_map(|p| after(p)).min_by_key(|r| r.len()).unwrap_or_default();
+                return Ok(Some(self.after_progress_with(said, deep, job, Some(rest))?));
+            }
+        }
         if self.open_task(said, job)? == Some(true) {
             let site = self.site_to_open(said, job)?;
             let url = match site.as_deref() {
@@ -3155,7 +3401,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         if let Some(query) = self.search_query(said, job)? {
             if !self.can_act(job) { return Ok(Some(false)); }
-            self.page_search(&query, job)?;
+            // on a website that is open, only its own search box is used
+            let own = self.on_site();
+            self.page_search(&query, own, job)?;
             let rest = self.remaining_after_step(said, &query, &format!("searching for {query}"), job)?;
             return Ok(Some(self.after_progress_with(said, deep, job, Some(rest))?));
         }
@@ -3223,7 +3471,14 @@ impl<H: Host, T: Tell> Brain<H, T> {
             for criteria in checks {
                 match crate::decide::classify(d, &state, instruction, criteria, &self.stopper) {
                     Ok(answer) => {
-                        let p = answer.prob("video");
+                        let mut p = answer.prob("video");
+                        // Undecided ("play it for me"): its answer turned with the
+                        // order of the options. The model on this computer decides.
+                        if (0.35..0.80).contains(&p) {
+                            if let Ok(Mind::Local(m)) = self.mind() {
+                                if let Some(yes) = crate::judge::starts_video(m, said.words(), &self.stopper) { p = if yes { 0.80 } else { 0.0 }; }
+                            }
+                        }
                         p_video = p_video.min(p);
                         parts.push(p);
                     }
@@ -3328,7 +3583,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
         let (measured, region) = match crate::perception::diff_base64(&a, &b, crate::perception::DiffOptions::default()) {
             Ok(diff) if !diff.dimensions_match => ((true, 1.0), None),
             Ok(diff) => (
-                (diff.changed_at_least(0.015), diff.changed_fraction),
+                (diff.changed_at_least(MOVES), diff.changed_fraction),
                 diff.changed_region.map(|r| json!({"x": r.x, "y": r.y, "w": r.width, "h": r.height})),
             ),
             Err(_) => ((false, 0.0), None),
@@ -3371,7 +3626,12 @@ impl<H: Host, T: Tell> Brain<H, T> {
             }));
             if let Some(row) = target {
                 let Some(_approved) = self.gate(GateAction::Click(&row), said) else { return Ok(false); };
+                let page_before = self.host.page();
                 self.act(Act::Click(How::Click, Spot::Row(row)))?;
+                if self.host.reads_pages() && page_before.is_some() {
+                    self.page_ready(page_before, job)?;
+                    return Ok(true);
+                }
                 self.host.settle(&|| self.stopper.job() == job);
                 self.sleep_alive(1700, job)?;
                 self.see_screen();
@@ -3393,18 +3653,80 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         Ok(false)
     }
+    /// "Keep playing": the video that is open goes on. False when another one is
+    /// meant, or when there is none with a button that starts it.
+    fn resume_video(&mut self, said: &Said, job: u64) -> Result<bool, Stop> {
+        let Ok(Mind::Local(m)) = self.mind().cloned() else { return Ok(false) };
+        if !self.host.responsive_actions() || crate::judge::resumes_video(&m, said.words(), &self.stopper) != Some(true) { return Ok(false); }
+        self.see_screen();
+        let list = make_list_for(&self.screen, "");
+        let button = self.pick_row(&m, &list, "press play", |r| r.role == "button")
+            .filter(|r| crate::judge::starts_playing(&m, &r.name, &self.stopper) == Some(true));
+        self.tell.trace("resume_video", json!({"said": said.words(), "button": button.as_ref().map(|r| &r.name)}));
+        let Some(mut button) = button else { return Ok(false) };
+        if !self.can_act(job) || self.gate(GateAction::Click(&button), said).is_none() { return Ok(false); }
+        for again in [false, true] {
+            self.act(Act::Click(How::Click, Spot::Row(button)))?;
+            for _ in 0..3 {
+                self.sleep_alive(500, job)?;
+                if self.frame_motion(job)?.0 { return Ok(true); }
+            }
+            if again { break; }
+            // Look again, as a person would: hidden player controls can take
+            // the first click only to show themselves, and a video that is
+            // loading starts a moment later.
+            self.see_screen();
+            let list = make_list_for(&self.screen, "");
+            let still = self.pick_row(&m, &list, "press play", |r| r.role == "button")
+                .filter(|r| crate::judge::starts_playing(&m, &r.name, &self.stopper) == Some(true));
+            self.tell.trace("resume_video_again", json!({"button": still.as_ref().map(|r| &r.name)}));
+            match still {
+                Some(b) if self.can_act(job) => button = b,
+                Some(_) => return Ok(false),
+                None => {
+                    for _ in 0..4 {
+                        self.sleep_alive(500, job)?;
+                        if self.frame_motion(job)?.0 { return Ok(true); }
+                    }
+                    break;
+                }
+            }
+        }
+        Err(Stop("I pressed play, but the video is not visibly playing".into()))
+    }
+    /// The row that fits these words best, out of the ones that `of` allows.
+    fn pick_row(&self, m: &crate::net::Model, list: &List, words: &str, of: impl Fn(&Row) -> bool) -> Option<Row> {
+        let rows: Vec<usize> = list.rows.iter().enumerate().filter(|(_, r)| of(r)).map(|(i, _)| i + 1).collect();
+        if rows.len() < 2 { return rows.first().map(|n| list.rows[n - 1].clone()); }
+        let names: Vec<String> = rows.iter().map(|n| format!("\"{n:03}\"")).collect();
+        let prompt = format!("{} {}{}", crate::words::list_prompt(&list.text), crate::words::safe(words), crate::words::ANSWER);
+        let a = m.ask_within(&prompt, &format!("root ::= \"click \" ({})\n", names.join(" | ")), 12, &self.stopper).ok()?;
+        let Some(Step::Click(_, To::Row(n))) = parse(&a).into_iter().next() else { return None };
+        list.rows.get(n.checked_sub(1)?).cloned()
+    }
     /// Controller for a model-selected video request: open/select the target
     /// video, click play when the player is paused, and require observable
     /// screen motion before calling it done.
     fn video_task_flow(&mut self, said: &Said, number: u32, _deep: u32, job: u64) -> Go {
         if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
         let goal = self.goal.clone();
+        // It was opened by an earlier part of this request and starts by itself.
+        if number == 0 && self.on_site() && self.frame_motion(job)?.0 {
+            self.tell.trace("video_verify", json!({"plays_already": true}));
+            return Ok(true);
+        }
+        if number == 0 && self.resume_video(said, job)? { return Ok(true); }
         let mut opened = false;
         let mut play_clicks = 0u32;
         let mut open_clicks = 0u32;
         let mut idle_checks = 0u32;
         loop {
             if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
+            // it plays already: nothing to look for
+            if opened && self.frame_motion(job)?.0 {
+                self.tell.trace("video_verify", json!({"after_open": true, "motion": true}));
+                return Ok(true);
+            }
             self.see_screen();
             let analysis = if self.host.responsive_actions() {
                 let brief = self.fast_screen_brief();
@@ -3417,7 +3739,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 self.analyze(job)?
             };
             if !self.stopper.alive(job) { return Ok(false); }
-            if let Some(block) = self.decide_interruption(&analysis, said.words(), job)? {
+            // On a live desktop this request was just looked at for a dialog.
+            let fresh = self.host.responsive_actions() && !opened && open_clicks + play_clicks == 0;
+            if let Some(block) = if fresh { None } else { self.decide_interruption(&analysis, said.words(), job)? } {
                 return Err(self.block_interruption(said.words(), &goal, block, Some(said.words().to_string())));
             }
             if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
@@ -3703,16 +4027,50 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         Ok(None)
     }
+    /// Searching on the website that is open: only a field of the page, or the
+    /// button that brings one up (all that a small window shows), by its name.
+    /// Never a place in the picture: a wrong one can be "Like" or "Buy".
+    fn site_search_plan(&mut self, m: &crate::net::Model, query: &str, list: List) -> Result<(Vec<Step>, &'static str, String), Stop> {
+        let site = self.host.page().and_then(|(a, _)| host_of(&a));
+        let address = |r: &Row| site.as_ref().is_some_and(|s| r.value.to_lowercase().contains(s.as_str()));
+        let field = |r: &Row| is_entry_role(&r.role) && r.role != "password field" && !address(r);
+        let what = "click the search box of the page";
+        // Menus and other apps are no part of the website.
+        let mut shown = make_list_for(&self.screen, "");
+        let hidden: Vec<String> = shown.rows.iter().enumerate().filter(|(_, r)| matches!(r.role, "menu" | "app")).map(|(i, _)| format!("{:03} ", i + 1)).collect();
+        shown.text = shown.text.lines().filter(|l| !hidden.iter().any(|n| l.starts_with(n.as_str()))).collect::<Vec<_>>().join("\n");
+        let mut no: Vec<String> = Vec::new();
+        let mut row = None;
+        if list.rows.iter().any(field) {
+            row = self.pick_row(m, &shown, what, field);
+        } else {
+            for _ in 0..4 {
+                let Some(r) = self.pick_row(m, &shown, what, |r| matches!(r.role, "button" | "dropdown") && !no.contains(&r.name)) else { break };
+                let p = crate::judge::opens_search(m, r.role, &r.name, &self.stopper);
+                self.tell.trace("opens_search", json!({"role": r.role, "name": r.name, "p": p}));
+                if p.is_some_and(|p| p >= crate::judge::SEARCH_BY) { row = Some(r); break; }
+                no.push(r.name);
+            }
+        }
+        self.tell.trace("site_search", json!({"query": query, "control": row.as_ref().map(|r| format!("{} {}", r.role, r.name)), "rejected": no}));
+        let n = row.and_then(|row| list.rows.iter().position(|r| r.role == row.role && r.name == row.name && r.value == row.value));
+        let Some(n) = n else { return Err(Stop("I could not find the search box of this website".into())) };
+        self.list = list;
+        Ok((vec![Step::Click(How::Click, To::Row(n + 1)), Step::Type(query.to_string()), Step::Key("enter".into(), 1)], "site", String::new()))
+    }
     /// Generic page-search tool chosen by the model: the visual action model
     /// grounds the page's search box on a fresh screenshot, then clicks it,
     /// types the model-chosen query and submits.
-    fn search_plan(&mut self, query: &str, instruction: &str, job: u64) -> Result<(Vec<Step>, &'static str, String), Stop> {
+    fn search_plan(&mut self, query: &str, instruction: &str, own: bool, job: u64) -> Result<(Vec<Step>, &'static str, String), Stop> {
         // Prefer the native list model over the page's own controls (with the
         // browser chrome rows before the page content removed so it cannot
         // pick the address bar as the search field). Fall back to the
         // grid-grounded visual action model if that gives no concrete
         // click+type plan.
         let list = make_list_for(&self.screen, "");
+        if own {
+            if let Ok(Mind::Local(m)) = self.mind().cloned() { return self.site_search_plan(&m, query, list); }
+        }
         let page_text = page_list(&list);
         let native_text = self.act_model(&Said::Text(instruction.to_string()), &page_text, job)?;
         let mut native_steps = parse(&native_text);
@@ -3738,6 +4096,14 @@ impl<H: Host, T: Tell> Brain<H, T> {
                         *n = i + 1;
                     }
                 }
+            }
+        }
+        // It says what to type but not where: the first field of the page.
+        // What it is gets checked before anything is typed.
+        if matches!(native_steps.first(), Some(Step::Type(_))) {
+            if let Some(i) = self.list.rows.iter().enumerate().find(|(_, r)| is_entry_role(&r.role)).map(|(i, _)| i) {
+                remaps.push(json!({"to": i + 1, "entry_role": self.list.rows[i].role, "why": "no field named"}));
+                native_steps.insert(0, Step::Click(How::Click, To::Row(i + 1)));
             }
         }
         let click_entry = native_steps.iter().any(|s| match s {
@@ -3793,9 +4159,16 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
     }
 
-    fn page_search(&mut self, query: &str, job: u64) -> Result<(), Stop> {
+    /// `own`: only the search box of the website counts, never the address field.
+    fn page_search(&mut self, query: &str, own: bool, job: u64) -> Result<(), Stop> {
+        self.page_search_for(query, own, false, job)
+    }
+    /// `peek`: one result is wanted. Many sites show results below the box as
+    /// one types; when they are there, nothing has to be sent off.
+    fn page_search_for(&mut self, query: &str, own: bool, peek: bool, job: u64) -> Result<(), Stop> {
         self.tell.status(Kind::Look, query);
-        let search_intent = self.search_intent_for(query, job)?;
+        // looking for something to open on the website: the search is sent off
+        let search_intent = if peek { SearchIntent::Submit } else { self.search_intent_for(query, job)? };
         if search_intent == SearchIntent::Review {
             self.tell.trace("search_review", json!({
                 "query": query, "reason": "intent_review", "goal": self.goal,
@@ -3807,6 +4180,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         self.focus_default_url_app(job)?;
         self.see_screen();
+        let texts_before: Vec<String> = make_list_for(&self.screen, "").rows.into_iter().map(|r| r.name).collect();
         let contract = SearchContract::new(query, search_intent);
         let said = Said::Text(query.to_string());
         for phase in 0..2u32 {
@@ -3818,7 +4192,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
             } else {
                 format!("click the search box on the page and type {query}, without submitting")
             };
-            let (steps, source, plan_text) = self.search_plan(query, &instruction, job)?;
+            let (steps, source, plan_text) = self.search_plan(query, &instruction, own, job)?;
             self.tell.trace("page_search", json!({
                 "query": query, "intent": search_intent.id(), "source": source,
                 "phase": phase, "plan": plan_text, "steps": format!("{steps:?}"),
@@ -3876,6 +4250,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                             );
                             focused_field = Some(kind);
                             saw_focus = true;
+                            prefilled_field = own && self.box_has_text();
                             if phase == 0 && screen_key(&self.screen) != before {
                                 replan = true;
                             }
@@ -3885,7 +4260,33 @@ impl<H: Host, T: Tell> Brain<H, T> {
                     }
                     Step::Click(how, To::Row(n)) => {
                         let r = self.row(n)?;
-                        if !typed_ok {
+                        // The button that brings up the search box: press it, and
+                        // type if a field has the keyboard then; else look again.
+                        let opener = own && !typed_ok && !saw_focus && matches!(r.role, "button" | "dropdown");
+                        if opener {
+                            if self.gate(GateAction::Click(&r), &said).is_none() { return Ok(()); }
+                            self.last_focus = Some(r.clone());
+                            self.act(Act::Click(how, Spot::Row(r.clone())))?;
+                            let mut field = false;
+                            for _ in 0..8 {
+                                self.sleep_alive(200, job)?;
+                                field = self.host.in_a_field() == Some(true);
+                                if field { break; }
+                            }
+                            self.see_screen();
+                            self.tell.trace("search_opener", json!({"query": query, "button": r.name, "field": field}));
+                            if !field {
+                                if phase > 0 { return Err(Stop("I could not find the page's search box".into())); }
+                                replan = true;
+                            } else {
+                                let kind = self.field_kind(job)?;
+                                if !kind.is_search_entry() { return Err(Stop("That control is not a safe search field, so I did not type or submit anything.".into())); }
+                                let _ = contract.apply_step(&mut state, &SearchStep::Focus { field: kind, target: r.name.clone() }, |_| true);
+                                focused_field = Some(kind);
+                                saw_focus = true;
+                                prefilled_field = self.box_has_text();
+                            }
+                        } else if !typed_ok {
                             if !is_entry_role(&r.role) {
                                 self.tell.trace("search_field_rejected", json!({
                                     "query": query, "role": r.role, "row": r.name, "how": "row",
@@ -3896,7 +4297,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                                 ));
                             }
                             self.last_focus = Some(r.clone());
-                            prefilled_field = !r.value.trim().is_empty();
+                            prefilled_field = !matches!(r.value.trim(), "" | "empty");
                             let before = screen_key(&self.screen);
                             if self.gate(GateAction::Click(&r), &said).is_none() {
                                 return Ok(());
@@ -3985,7 +4386,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                     _ => {}
                 }
                 if replan {
-                    if single_focus_plan && phase == 0 && focused_field.is_some_and(|f| f.is_search_entry()) {
+                    if single_focus_plan && phase == 0 && saw_focus && focused_field.is_some_and(|f| f.is_search_entry()) {
                         self.tell.trace("search_replan_skipped", json!({
                             "query": query, "phase": phase,
                         }));
@@ -4034,6 +4435,19 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 }));
                 return Ok(());
             }
+            if peek {
+                for _ in 0..6 {
+                    self.sleep_alive(250, job)?;
+                    self.see_screen();
+                    let rows = make_list_for(&self.screen, "").rows;
+                    let shown = self.host.in_a_field() == Some(true)
+                        && rows.iter().any(|r| names_result(r, true) && shares_words(&r.name, query) && !texts_before.contains(&r.name));
+                    if shown {
+                        self.tell.trace("results_shown", json!({"query": query}));
+                        return Ok(());
+                    }
+                }
+            }
             if submit_actions.is_empty() {
                 submit_actions.push(SubmitAction::Key("enter".into()));
             }
@@ -4070,7 +4484,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                     break;
                 }
                 let allowed = match &action {
-                    SubmitAction::Key(k) => self.gate(GateAction::Key(k.as_str()), &said).is_some(),
+                    SubmitAction::Key(k) => self.only_a_search(query) || self.gate(GateAction::Key(k.as_str()), &said).is_some(),
                     SubmitAction::Row(_, r) => self.gate(GateAction::Click(r), &said).is_some(),
                     SubmitAction::Point(_, _) => self.gate(GateAction::Point, &said).is_some(),
                 };
@@ -4100,6 +4514,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                     continue;
                 }
                 attempts += 1;
+                let page_before = self.host.page();
                 let exec: Result<(), String> = match &action {
                     SubmitAction::Key(k) => self.act(Act::Key(k.clone(), 1)),
                     SubmitAction::Row(how, r) => self.act(Act::Click(*how, Spot::Row(r.clone()))),
@@ -4130,6 +4545,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                     "entered": state.entered, "changed": changed, "report": state.report(),
                 }));
                 if state.entered {
+                    if page_before.is_some() { self.page_ready(page_before, job)?; }
                     self.tell.trace("search_complete", json!({
                         "query": query, "entered": state.entered, "report": state.report(),
                     }));
@@ -4307,12 +4723,96 @@ impl<H: Host, T: Tell> Brain<H, T> {
             let ended = Said::Text(format!("{}.", said.words().trim_end()));
             a = self.act_model(&ended, &list_text, job)?;
         }
+        // "Hang on, can you pause it?": it waits because of how that begins.
+        let mut without_opening = None;
+        if quick && matches!(parse(&a).first(), None | Some(Step::Wait)) {
+            if let Some(rest) = after_opening(said.words()) {
+                let rest = Said::Text(rest);
+                let b = self.act_model(&rest, &list_text, job)?;
+                if !matches!(parse(&b).first(), None | Some(Step::Wait | Step::Unknown(_))) {
+                    a = b;
+                    without_opening = Some(rest);
+                }
+            }
+            if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
+        }
+        let said = without_opening.as_ref().unwrap_or(said);
+        // A key that there is not ("pause"): the button with that name, or the
+        // control that does it is looked for.
+        if let (Some(Step::Key(k, _)), true) = (parse(&a).first(), quick) {
+            if !self.host.knows_key(&shortcut(k, self.host.platform())) {
+                let named = button_named(&self.list.rows, k);
+                self.tell.trace("no_such_key", json!({"said": said.words(), "key": k, "button": named.map(|i| &self.list.rows[i].name)}));
+                a = named.map_or("look".into(), |i| format!("click {:03}", i + 1));
+            }
+        }
+        // "Move it over to the left" can also mean the window.
+        if let ([Step::Scroll(way, _)], true) = (parse(&a).as_slice(), quick) {
+            if matches!(way.as_str(), "left" | "right") {
+                let window = matches!(self.mind(), Ok(Mind::Local(m)) if crate::judge::moves_window(m, said.words(), &self.stopper) == Some(true));
+                self.tell.trace("moves_window", json!({"said": said.words(), "window": window}));
+                if window { a = format!("window {way}"); }
+            }
+        }
+        // The whole window in full screen: the model only knows "window full",
+        // which makes it larger, or takes the button of a video for it.
+        if let (Some(full), true) = (self.host.full_screen(), quick) {
+            let app = name_words(&self.screen.app);
+            let heard = name_words(said.words());
+            let app_said = !app.is_empty() && app.iter().all(|w| heard.contains(w));
+            let meant = match parse(&a).first() {
+                None | Some(Step::Look | Step::Wait) => full || app_said,
+                Some(Step::Key(k, _)) => { let p = self.host.platform(); shortcut(k, p) == shortcut("fullscreen", p) }
+                Some(Step::Window(w)) => w == "full",
+                // in full screen: the button that puts only a video there does not leave it
+                Some(Step::Click(_, To::Row(n)) | Step::Set(n, _)) if full => self.row(*n).is_ok_and(|r| r.role == "button" && shares_words(&r.name, said.words())
+                    && matches!(self.mind(), Ok(Mind::Local(m)) if crate::judge::leaves_full_screen(m, &r.name, &self.stopper) == Some(false))),
+                Some(Step::Click(_, To::Row(n)) | Step::Set(n, _)) => app_said && self.row(*n).is_ok_and(|r| r.role == "button" && {
+                    let name = name_words(&r.name);
+                    !app.iter().any(|w| name.contains(w))
+                }),
+                _ => false,
+            };
+            if let (true, Ok(Mind::Local(m))) = (meant, self.mind()) {
+                let to = if full {
+                    let leaves = crate::judge::leaves_full_screen(m, said.words(), &self.stopper) == Some(true);
+                    // it is there already: nothing to make larger
+                    let stays = || a == "window full" && crate::judge::full_screen(m, said.words(), &self.stopper) == Some(true);
+                    if leaves { Some("unscreen") } else if stays() { Some("screen") } else { None }
+                } else {
+                    (crate::judge::full_screen(m, said.words(), &self.stopper) == Some(true)).then_some("screen")
+                };
+                self.tell.trace("full_screen", json!({"said": said.words(), "now": full, "answer": a, "to": to}));
+                if let Some(to) = to { a = format!("window {to}"); }
+            }
+        }
+        // "Go to ... and find me a lesson": to write something on a website, a
+        // field has to have the keyboard. Else it is something to look for.
+        if quick && matches!(parse(&a).first(), Some(Step::Write)) && self.on_site() && self.host.in_a_field() == Some(false) {
+            self.tell.trace("write_without_field", json!({"said": said.words()}));
+            a = "look".into();
+        }
         // "Open text edit" is easily taken for the menu item "About TextEdit".
         if quick {
             if let Some(app) = self.app_instead(said, &a) {
                 a = app;
             }
             if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
+        }
+        // "Go to ... and open the Notes dataset": on a website that was opened
+        // for this request, the name of an app can be the name of a page.
+        if let (Some(Step::Click(_, To::Row(n))), true) = (parse(&a).first(), quick && self.on_site()) {
+            if let (Ok(app), Ok(Mind::Local(m))) = (self.row(*n), self.mind()) {
+                if app.role == "app" {
+                    let page = crate::judge::page_not_app(m, said.words(), &app.name, &self.stopper) == Some(true);
+                    self.tell.trace("page_not_app", json!({"said": said.words(), "app": app.name, "page": page}));
+                    if page {
+                        drop(choosing);
+                        if let Some(go) = self.find_on_site(said, None, deep, job)? { return Ok(go); }
+                        return Err(Stop(format!("I could not tell what to look for on this website for: {}", said.words())));
+                    }
+                }
+            }
         }
         // "look" means that no name on the screen is what the person said. The
         // control can have another name ("times" for Multiply), so ask which
@@ -4331,7 +4831,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
             self.remark = true;
             return Ok(true);
         }
-        if unsure && !talk && matches!(parse(&a).first(), Some(Step::Look)) {
+        if unsure && !talk && matches!(parse(&a).first(), Some(Step::Look | Step::Wait)) {
             if let Some(found) = self.named_otherwise(said, &list_text, job) {
                 a = found;
             }
@@ -4348,7 +4848,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
         if quick {
             let plain = match raw_parsed.first() {
                 None | Some(Step::Look | Step::Wait | Step::Unknown(_)) => false,
-                Some(Step::Click(_, To::Row(n))) => self.row(*n).is_ok_and(|r| r.role != "text"),
+                // going into a field and leaving it there is seldom all that was meant
+                // a tab of the website that is named is only part of "find ... on it"
+                Some(Step::Click(_, To::Row(n))) => self.row(*n).is_ok_and(|r| r.role != "text" && !(browser && r.role == "tab") && (raw_parsed.len() > 1 || !is_entry_role(&r.role))),
                 Some(Step::Click(_, To::Point(..))) => false,
                 _ => true,
             };
@@ -4359,7 +4861,16 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 }
                 if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
             }
-            if browser
+            // "Keep playing" is easily taken for another button of the player.
+            let button = match raw_parsed.first() {
+                Some(Step::Click(_, To::Row(n)) | Step::Set(n, _)) => self.row(*n).ok().filter(|r| matches!(r.role, "button" | "checkbox")),
+                _ => None,
+            };
+            if browser && (button.is_some() || !plain) && self.resume_video(said, job)? { return Ok(true); }
+            // A button that they said the name of is that button, also when it
+            // belongs to a video ("make the video full screen").
+            let by_name = button.is_some_and(|r| says_name(said.words(), &r.name));
+            if browser && !by_name
                 && (!plain || matches!(raw_parsed.first(), Some(Step::Click(..))))
                 && self.video_task_classifier(said, job)? == Some(true)
             {
@@ -4606,6 +5117,26 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// The universal gate (guard.rs): structural executor semantics + live UI
     /// target/read-back + the model's declared typed intent. No keyword word
     /// lists decide anything here; the gate asks through scoped approval.
+    /// Is there old text in a field of the page that is open?
+    fn box_has_text(&self) -> bool {
+        let site = self.host.page().and_then(|(a, _)| host_of(&a));
+        make_list_for(&self.screen, "").rows.iter().any(|r| is_entry_role(&r.role) && !matches!(r.value.trim(), "" | "empty")
+            && !site.as_ref().is_some_and(|s| r.value.to_lowercase().contains(s.as_str())))
+    }
+    /// Enter in a field that was found to be a search box and holds just the
+    /// words to look for sends nothing to anybody. Any other field with text
+    /// in it, a password or a payment form still makes it ask.
+    fn only_a_search(&mut self, query: &str) -> bool {
+        self.see_screen();
+        if self.pending.is_some() { return false; }
+        let query = intent::normalize_query(query);
+        let mut rows = self.list.rows.clone();
+        let mut of = rows.iter_mut().filter(|r| is_entry_role(&r.role) && r.role != "password field" && intent::normalize_query(&r.value) == query);
+        let Some(field) = of.next() else { return false };
+        field.role = "search field";
+        let ctx = GateContext { app: &self.screen.app, title: &self.screen.title, edited: self.screen.edited, rows: &rows, said: "", selected_all: self.selected_all, planner: None, locale: "en" };
+        guard::assess(GateAction::Key("enter"), &ctx).is_none()
+    }
     fn gate(&mut self, action: GateAction, said: &Said) -> Option<Option<Risk>> {
         // Read the live UI again before a committing key/window/point click,
         // so the read-back is the recipient/amount as they are now.
@@ -4725,6 +5256,10 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 let Some(_approved) = self.gate(GateAction::Key(&k.clone()), said) else { return Ok(false) };
                 self.act(Act::Key(k.clone(), *n))?;
                 self.selected_all = k == "cmd+a" || k == "ctrl+a";
+            }
+            // "Turn on full screen": a button has no value, it is pressed
+            Step::Set(n, _) if self.row(*n).is_ok_and(|r| matches!(r.role, "button" | "link" | "title" | "tab" | "menu item")) => {
+                return self.step(&Step::Click(How::Click, To::Row(*n)), said, deep, job);
             }
             Step::Set(n, v) => {
                 let r = self.row(*n)?;
@@ -5618,7 +6153,51 @@ fn task_key(s: &str) -> String {
     let joined = s.split_whitespace().collect::<Vec<_>>().join(" ");
     joined.trim_matches(|c: char| c.is_ascii_punctuation()).to_lowercase()
 }
-/// Cheap screen identity to know whether an action changed what is visible.
+/// What comes after the first few words of a sentence, up to a comma or a full
+/// stop ("Hang on, can you pause it?"). None when that is hardly anything.
+fn after_opening(said: &str) -> Option<String> {
+    let cut = said.char_indices().find(|&(i, c)| !c.is_alphanumeric() && !c.is_whitespace() && !matches!(c, '\'' | '’' | '-') && said[i + c.len_utf8()..].starts_with(char::is_whitespace))?;
+    let rest = said[cut.0 + cut.1.len_utf8()..].trim();
+    (rest.split_whitespace().count() >= 2).then(|| rest.to_string())
+}
+/// The one button that has this word in its name.
+fn button_named(rows: &[Row], word: &str) -> Option<usize> {
+    let word = word.to_lowercase();
+    let mut of = rows.iter().enumerate().filter(|(_, r)| r.role == "button" && name_words(&r.name).contains(&word)).map(|(i, _)| i);
+    of.next().filter(|_| of.next().is_none())
+}
+/// Can this be the name of a result? `texts`: plain text counts as well.
+fn names_result(r: &Row, texts: bool) -> bool {
+    matches!(r.role, "link" | "title") || (texts && r.role == "text")
+}
+/// Do the two have a word in common?
+fn shares_words(a: &str, b: &str) -> bool {
+    let a = name_words(a);
+    name_words(b).iter().any(|w| a.contains(w))
+}
+/// Are all words of the name said? Single letters are keys ("Mute (m)").
+fn says_name(said: &str, name: &str) -> bool {
+    let said = name_words(said);
+    let mut name = name_words(name).into_iter().filter(|w| w.chars().count() > 1).peekable();
+    name.peek().is_some() && name.all(|w| said.contains(&w))
+}
+/// Does the address of the page, without what was looked for, have the name in it?
+fn page_is_named(address: &str, name: &str) -> bool {
+    let Some((_, rest)) = address.split_once("://") else { return false };
+    let path = rest.split(['?', '#']).next().unwrap_or("").split_once('/').map_or("", |p| p.1);
+    let (path, name) = (name_words(path), name_words(name));
+    !name.is_empty() && name.iter().all(|w| path.contains(w))
+}
+/// "huggingface.co" of an address, without "www.".
+fn host_of(address: &str) -> Option<String> {
+    let host = address.split_once("://")?.1.split(['/', '?', '#', ':']).next()?.to_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    (!host.is_empty()).then_some(host)
+}
+/// The words of a name, so that "Swooplet" is found in "someone/Swooplet-2".
+fn name_words(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
 /// The screen list without the leading browser chrome rows: start at the
 /// first page link/image and keep the original 1-based row numbers so a
 /// parsed `click N` still addresses `List::rows`. No word or language table,
@@ -5637,6 +6216,7 @@ fn page_list(list: &List) -> String {
     }
     text
 }
+/// Cheap screen identity to know whether an action changed what is visible.
 fn screen_key(s: &Screen) -> String {
     format!("{}|{}|{}|{}", s.app, s.title,
         s.items.iter().map(|i| format!("{}:{}:{}", i.role, i.name, i.value)).collect::<Vec<_>>().join("|"),
@@ -6203,6 +6783,8 @@ pub fn in_words(a: &Act) -> String {
             "left" => "Window on the left",
             "right" => "Window on the right",
             "full" => "Window made full size",
+            "screen" => "Window in full screen",
+            "unscreen" => "Left full screen",
             "minimize" => "Window hidden",
             "close" => "Window closed",
             _ => "Switched window",
@@ -7359,20 +7941,20 @@ mod tests {
     fn media_cards_reads_result_structures_without_word_tables() {
         let mut s = Screen::default();
         s.items = vec![
-            item(1, "item", "15:48"), item(2, "link", "Public Agent - Punjabi pussy is like war"), item(3, "link", "Public Agent"),
+            item(1, "item", "15:48"), item(2, "link", "Garden Club - Planting tomatoes in spring"), item(3, "link", "Garden Club"),
             item(4, "item", "Shorties"), item(5, "link", "Shorties"),
-            item(6, "item", "0:43"), item(7, "link", "Isabel Love Floor Pillory"), item(8, "link", "CinematicKink"),
+            item(6, "item", "0:43"), item(7, "link", "How to sharpen a kitchen knife"), item(8, "link", "KitchenTips"),
         ];
         let titles: Vec<String> = media_cards(&s).into_iter().map(|r| r.name).collect();
-        assert_eq!(titles, ["Public Agent - Punjabi pussy is like war", "Isabel Love Floor Pillory"]);
+        assert_eq!(titles, ["Garden Club - Planting tomatoes in spring", "How to sharpen a kitchen knife"]);
         let mut x = Screen::default();
         x.items = vec![
-            item(10, "link", "1440p CC"), item(11, "link", "Sunbathing Turns Into Hardcore Anal"), item(12, "text", "15 min"),
-            item(13, "link", "Teen Mega World"), item(14, "text", "-"), item(15, "text", "224.2k"), item(16, "text", "Views"),
-            item(17, "link", "1080p CC"), item(18, "link", "My friend's husband is a massage therapist"), item(19, "text", "19 min"),
+            item(10, "link", "1440p CC"), item(11, "link", "Building a birdhouse from scrap wood"), item(12, "text", "15 min"),
+            item(13, "link", "Workshop World"), item(14, "text", "-"), item(15, "text", "224.2k"), item(16, "text", "Views"),
+            item(17, "link", "1080p CC"), item(18, "link", "My neighbour's guide to baking bread"), item(19, "text", "19 min"),
         ];
         let titles: Vec<String> = media_cards(&x).into_iter().map(|r| r.name).collect();
-        assert_eq!(titles, ["Sunbathing Turns Into Hardcore Anal", "My friend's husband is a massage therapist"]);
+        assert_eq!(titles, ["Building a birdhouse from scrap wood", "My neighbour's guide to baking bread"]);
     }
     #[test]
     fn media_cards_reads_heading_titles_and_skips_compact_tiles() {
@@ -7744,6 +8326,28 @@ mod tests {
         assert!(!b2.permissions.allows(&PermissionKey::new("App", "Other", "click", "button go"), now));
         assert_eq!(b2.permissions.session(), b2.context.session());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn the_opening_of_a_sentence_is_left_out() {
+        assert_eq!(after_opening("Hang on, can you pause it?").as_deref(), Some("can you pause it?"));
+        assert_eq!(after_opening("Oh, that's lovely. Could you move it?").as_deref(), Some("that's lovely. Could you move it?"));
+        for said in ["pause it", "open llama.cpp for me", "that's it, thanks", "don't stop"] { assert_eq!(after_opening(said), None, "{said}"); }
+    }
+    #[test]
+    fn a_site_and_the_words_of_a_name() {
+        assert_eq!(host_of("https://www.example.org/a?b#c").as_deref(), Some("example.org"));
+        assert_eq!(host_of("http://localhost:8080/").as_deref(), Some("localhost"));
+        for not in ["favorites://", "", "example.org"] { assert_eq!(host_of(not), None, "{not}"); }
+        assert_eq!(name_words("someone/Frob-Nitz-2B"), ["someone", "frob", "nitz", "2b"]);
+        assert!(page_is_named("https://frob.org/someone/Zorp-Nitz-2B", "zorp nitz"));
+        for not in ["https://zorp.org/", "https://frob.org/find?q=zorp", "https://frob.org/nitz#zorp", "zorp"] { assert!(!page_is_named(not, "zorp"), "{not}"); }
+        assert!(says_name("make the zorp frob now", "Zorp frob (z)") && !says_name("make the zorp", "Zorp frob") && !says_name("a b", "A (b)"));
+        assert!(shares_words("Zorp, the film", "the zorp") && !shares_words("Frob", "zorp"));
+        let row = |role, name: &str| Row { role, name: name.into(), ..Default::default() };
+        assert!(names_result(&row("link", "Frob"), false) && names_result(&row("text", "Frob"), true) && !names_result(&row("text", "Frob"), false) && !names_result(&row("button", "Frob"), true));
+        let rows = [row("text", "Frob"), row("button", "Nitz"), row("button", "Frob keyboard shortcut k")];
+        assert_eq!((button_named(&rows, "frob"), button_named(&rows, "zorp")), (Some(2), None));
+        assert_eq!(button_named(&[row("button", "Frob"), row("button", "Frob all")], "frob"), None);
     }
     #[test]
     fn suffix_after_phrase_keeps_all_remaining_steps() {
@@ -8558,7 +9162,7 @@ mod tests {
         b.classifier = Some(AutoDecider::arc("instruction", "search_address"));
         b.goal = "search for frobnitz".into();
         let job = b.stopper.begin();
-        assert!(b.page_search("frobnitz", job).is_ok(), "{:?}", p.events.borrow());
+        assert!(b.page_search("frobnitz", false, job).is_ok(), "{:?}", p.events.borrow());
         let did = p.did.borrow().clone();
         assert_eq!(did.len(), 3, "{did:?}");
         assert!(matches!(&did[0], Act::Click(How::Click, Spot::Row(r)) if r.name == "Find"));
@@ -8587,7 +9191,7 @@ mod tests {
         b.classifier = Some(AutoDecider::arc("instruction", "search_address"));
         b.goal = "search for frobnitz".into();
         let job = b.stopper.begin();
-        let result = b.page_search("frobnitz", job);
+        let result = b.page_search("frobnitz", false, job);
         let did = p.did.borrow().clone();
         assert!(
             !did.iter().any(|a| matches!(a, Act::Key(k, _) if k == "enter")),
@@ -8619,7 +9223,7 @@ mod tests {
         b.classifier = Some(AutoDecider::search_arc("instruction", "search_address", "draft"));
         b.goal = "put frobnitz in the search box".into();
         let job = b.stopper.begin();
-        assert!(b.page_search("frobnitz", job).is_ok(), "{:?}", p.events.borrow());
+        assert!(b.page_search("frobnitz", false, job).is_ok(), "{:?}", p.events.borrow());
         let did = p.did.borrow().clone();
         assert_eq!(did.len(), 2, "{did:?}");
         assert!(matches!(&did[0], Act::Click(How::Click, Spot::Row(r)) if r.name == "Find"));

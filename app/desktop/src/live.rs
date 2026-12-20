@@ -49,7 +49,7 @@ pub struct Live {
 }
 impl Live {
     /// `folders`: where its files may be. `tell` gets the sentence, the words so far, whether they changed, and whether the sentence is in another language, every 80 ms.
-    pub fn start(folders: Vec<PathBuf>, tell: impl Fn((u64, usize), &Words, bool, bool) + Send + 'static) -> Live {
+    pub fn start(folders: Vec<PathBuf>, tell: impl Fn((u64, usize), &Words, bool, Option<bool>) + Send + 'static) -> Live {
         let (parts, rx) = channel();
         let live = Live { bird: Arc::default(), now: Arc::default(), parts, writer: Arc::default(), written: Arc::default() };
         let (bird, now) = (live.bird.clone(), live.now.clone());
@@ -143,7 +143,7 @@ fn piece_by_piece(b: Arc<Bird>, sound: &[i16]) -> (Words, f32, u32) {
     }
     (s.words(), sure, changes)
 }
-fn listen(b: Arc<Bird>, rx: Receiver<Part>, now: &Mutex<Now>, tell: impl Fn((u64, usize), &Words, bool, bool)) {
+fn listen(b: Arc<Bird>, rx: Receiver<Part>, now: &Mutex<Now>, tell: impl Fn((u64, usize), &Words, bool, Option<bool>)) {
     let mut s = Stream::new(b.clone());
     let mut n = Now::default();
     while let Ok(mut p) = rx.recv() {
@@ -171,7 +171,8 @@ fn listen(b: Arc<Bird>, rx: Receiver<Part>, now: &Mutex<Now>, tell: impl Fn((u64
         n.words = w.clone();
         *now.lock().unwrap() = Now { words: w.clone(), ..n };
         if !w.text.is_empty() {
-            tell((n.turn, n.from), &w, new, foreign(n.sure, n.changes));
+            // the language: None while it is too early to tell
+            tell((n.turn, n.from), &w, new, (n.changes >= SURE_AFTER).then(|| foreign(n.sure, n.changes)));
         }
     }
 }

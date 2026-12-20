@@ -337,22 +337,33 @@ fn front() -> Option<Retained<NSRunningApplication>> {
 fn window_of(app: &El) -> Option<El> {
     app.el("AXFocusedWindow").or_else(|| app.el("AXMainWindow")).or_else(|| app.els("AXWindows").into_iter().next())
 }
-fn menu_items(app: &El, until: Instant) -> Vec<(String, El)> {
-    let mut all = vec![];
-    let Some(bar) = app.el("AXMenuBar") else { return all };
-    for top in bar.els("AXChildren").into_iter().skip(1) {
+/// The menu items of an app, as far as they were read.
+#[derive(Default)]
+struct Menus {
+    /// when the reading began; None: not read yet
+    read: Option<Instant>,
+    /// the front window, by title and size, when they were read
+    window: String,
+    items: Vec<(String, El)>,
+    /// where the reading stopped for lack of time: menu, item
+    unread: Option<(usize, usize)>,
+}
+fn menu_items(app: &El, until: Instant, m: &mut Menus) {
+    let Some(bar) = app.el("AXMenuBar") else { return m.unread = None };
+    let (from_top, from_item) = m.unread.take().unwrap_or((0, 0));
+    for (t, top) in bar.els("AXChildren").into_iter().skip(1).enumerate().skip(from_top) {
         let title = top.text("AXTitle");
-        for item in top.els("AXChildren").first().map(|m| m.els("AXChildren")).unwrap_or_default() {
+        let skip = if t == from_top { from_item } else { 0 };
+        for (i, item) in top.els("AXChildren").first().map(|m| m.els("AXChildren")).unwrap_or_default().into_iter().enumerate().skip(skip) {
             if Instant::now() > until {
-                return all;
+                return m.unread = Some((t, i));
             }
             let name = item.text("AXTitle");
             if !name.is_empty() && item.get("AXEnabled").as_ref().and_then(number) != Some(0.0) {
-                all.push((format!("{title} > {name}"), item));
+                m.items.push((format!("{title} > {name}"), item));
             }
         }
     }
-    all
 }
 // ---------- installed apps ----------
 
@@ -1568,7 +1579,7 @@ fn pointer() -> (f64, f64) {
 pub struct Native {
     app: AppHandle,
     places: RefCell<Vec<(El, Rect)>>,
-    menus: RefCell<HashMap<i32, (Instant, Vec<(String, El)>)>>,
+    menus: RefCell<HashMap<i32, Menus>>,
     apps: Arc<Mutex<RegistryCache>>,
     scanning: Arc<AtomicBool>,
     beside: Cell<bool>,
@@ -1919,12 +1930,20 @@ impl Native {
     pub fn mouse(&self) -> (f64, f64) {
         pointer()
     }
-    fn menus_of(&self, pid: i32, app: &El) -> Vec<String> {
+    /// The front app's menu items. They are kept for a while, as reading them
+    /// is slow, but read again when the window changes (another page, full
+    /// screen), and a reading that ran out of time goes on at the next look.
+    fn menus_of(&self, pid: i32, app: &El, window: &str) -> Vec<String> {
         let mut all = self.menus.borrow_mut();
-        if all.get(&pid).is_none_or(|m| m.0.elapsed() > Duration::from_secs(20)) {
-            all.insert(pid, (Instant::now(), menu_items(app, Instant::now() + Duration::from_millis(400))));
+        let m = all.entry(pid).or_default();
+        if m.read.is_none_or(|at| at.elapsed() > Duration::from_secs(20)) || m.window != window {
+            *m = Menus { window: window.to_string(), ..Menus::default() };
         }
-        all[&pid].1.iter().map(|m| m.0.clone()).collect()
+        if m.read.is_none() || m.unread.is_some() {
+            menu_items(app, Instant::now() + Duration::from_millis(400), m);
+            m.read.get_or_insert_with(Instant::now);
+        }
+        m.items.iter().map(|m| m.0.clone()).collect()
     }
     pub fn screen(&self) -> Option<Screen> {
         let d = CGDisplay::main();
@@ -1942,8 +1961,10 @@ impl Native {
         let pid = f.processIdentifier();
         let e = El::app(pid);
         e.set("AXManualAccessibility", &CFBoolean::true_value().as_CFType()); // Electron apps only show their content when asked
-        s.menus = self.menus_of(pid, &e);
-        if let Some(w) = window_of(&e) {
+        let window = window_of(&e);
+        let which = window.as_ref().map(|w| format!("{} {:?}", w.text("AXTitle"), w.rect().map(|r| (r.w as i64, r.h as i64)))).unwrap_or_default();
+        s.menus = self.menus_of(pid, &e, &which);
+        if let Some(w) = window {
             s.title = w.text("AXTitle");
             s.edited = w.get("AXDocumentEdited").as_ref().and_then(number) == Some(1.0);
             let found = read_window(&w, Instant::now() + Duration::from_millis(700));
@@ -1992,7 +2013,7 @@ impl Native {
             Act::Open(name) => self.open_app(name, false),
             Act::Menu(path) => {
                 let pid = self.target().ok_or("No app is open")?.processIdentifier();
-                let item = self.menus.borrow().get(&pid).and_then(|m| m.1.iter().find(|x| swooplet_brain::words::tidy(&x.0) == *path).map(|x| x.1.clone()));
+                let item = self.menus.borrow().get(&pid).and_then(|m| m.items.iter().find(|x| swooplet_brain::words::tidy(&x.0) == *path).map(|x| x.1.clone()));
                 let ok = item.ok_or("That menu is gone")?.do_it("AXPress");
                 self.menus.borrow_mut().remove(&pid); // its names and what is greyed out may change
                 if ok { Ok(()) } else { Err("The menu did not open".into()) }

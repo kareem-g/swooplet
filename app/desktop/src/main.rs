@@ -3677,9 +3677,10 @@ fn main() {
                 // Partial words are visible while the person is still speaking,
                 // before the sentence is finished or acted on.
                 // Another language: Earlybird's guesses are not shown or acted on; the
-                // words are written down when the sentence is over.
+                // words are written down when the sentence is over. Before the
+                // language is known they are not shown either.
                 if new && s.speaking.load(SeqCst) {
-                    let (text, guess) = if foreign { ("", "") } else { (w.text.as_str(), w.guess.as_str()) };
+                    let (text, guess) = if foreign != Some(false) { ("", "") } else { (w.text.as_str(), w.guess.as_str()) };
                     show_all(&pill, "pill", "pill", json!({"state": "hear", "text": text, "guess": guess}));
                 }
                 if !confirmed {
@@ -3701,7 +3702,7 @@ fn main() {
                 if takeover {
                     s.stopper.hold();
                 }
-                if !foreign {
+                if foreign != Some(true) {
                     let _ = s.talk.send(Talking::Words(key, w.text.clone()));
                 }
             });

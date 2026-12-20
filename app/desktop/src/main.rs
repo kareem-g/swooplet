@@ -666,6 +666,10 @@ fn stop(app: AppHandle, s: State<App>) {
 }
 /// The person said "stop", "never mind", "no wait" or something like it.
 fn halt(app: &AppHandle) {
+    halt_now(app);
+    chime(app, Cue::No);
+}
+fn halt_now(app: &AppHandle) {
     hush_voice(app);
     let s = app.state::<App>();
     *s.halted.lock().unwrap() = Some(Instant::now());
@@ -678,7 +682,6 @@ fn halt(app: &AppHandle) {
     trace::emit("halt", json!({"latency_ms": ms}));
     *s.speech_at.lock().unwrap() = None;
     say(app, "stopped", "Stopped");
-    chime(app, Cue::No);
 }
 #[tauri::command]
 fn reply(s: State<App>, yes: bool) {
@@ -2348,8 +2351,15 @@ fn extract(app: &AppHandle, job: &Extract) -> Vec<String> {
 
 /// Does what is running get cancelled by the words said since it began?
 fn cancelled(app: &AppHandle, check: &CancelCheck) -> bool {
-    let Some(first) = configured_or_builtin_decider(app) else { return false };
     let stop = Stopper::default();
+    let mind = app.state::<App>().mind.lock().unwrap().clone().ok();
+    if let Some(Mind::Local(m)) = &mind {
+        if let Some(p) = judge::cancels_by(m, &check.doing, &check.recent, &stop) {
+            trace::emit("cancel_check", json!({"recent": check.recent, "p": p}));
+            return p >= judge::CANCEL_BY;
+        }
+    }
+    let Some(first) = configured_or_builtin_decider(app) else { return false };
     judged(app, &first, |d| judge::cancels(d, &check.doing, &check.recent, &stop)).is_some_and(|p| p >= judge::CANCEL)
 }
 
@@ -2554,7 +2564,9 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
                 if let Some(line) = p.line.as_ref() {
                     line.leave();
                 }
-                halt(&app);
+                // without the sound: the ears are closed while it plays, and
+                // the person is still talking
+                halt_now(&app);
             }
             Talking::Final { key, steps } => {
                 let Some(p) = partial.as_mut() else { continue };

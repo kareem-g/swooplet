@@ -750,16 +750,23 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// Does the steps of a sentence that is still being said.
     pub fn follow(&mut self, line: &Line) -> Outcome {
         let o = match line.only() {
-            Some(one) => self.run(&Said::Text(one)),
-            None => {
-                self.line = Some(line.clone());
-                let goal = line.all().join(", then ");
-                self.whole(false, &goal, |me, job| if me.stopper.acting(job) { me.along(line, job) } else { Ok(false) })
+            Some(one) => {
+                line.take(&one);
+                let o = self.run(&Said::Text(one));
+                let job = self.stopper.job();
+                // the person went on while it was being done
+                if o == Outcome::Done && line.more(|| self.stopper.job() == job) { self.follow_along(line) } else { o }
             }
+            None => self.follow_along(line),
         };
         self.line = None;
         line.leave();
         o
+    }
+    fn follow_along(&mut self, line: &Line) -> Outcome {
+        self.line = Some(line.clone());
+        let goal = line.all().join(", then ");
+        self.whole(false, &goal, |me, job| if me.stopper.acting(job) { me.along(line, job) } else { Ok(false) })
     }
     fn tell_learned(&mut self) {
         if let Some((id, text)) = self.learned.take() {
@@ -1073,8 +1080,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
 
     /// The answer picks a control that has the name of an app in it ("About
     /// TextEdit"), and the person said that name in another form ("open text
-    /// edit"): is it the app itself that they mean? Measured on 20 requests in
-    /// three languages: 17 right, against 14 without.
+    /// edit"): is it the app itself that they mean?
     fn app_instead(&self, said: &Said, answer: &str) -> Option<String> {
         let Ok(Mind::Local(m)) = self.mind() else { return None };
         let Some(Step::Click(_, To::Row(n))) = parse(answer).into_iter().next() else { return None };
@@ -1083,11 +1089,10 @@ impl<H: Host, T: Tell> Brain<H, T> {
         let (i, app) = self.list.rows.iter().enumerate().find(|(_, r)| {
             r.role == "app" && !phrase_key(&r.name).is_empty() && on_it.contains(&phrase_key(&r.name)) && apps::named_in_another_form(said.words(), &r.name)
         })?;
-        let fits = |what: &str, name: &str| crate::judge::does_it(m, &self.screen.app, said.words(), what, name, &self.stopper);
-        let control = fits(if picked.role == "menu" { "Clicking the menu item" } else { "Clicking the button" }, &picked.name)?;
-        let open = fits("Opening the app", &app.name)?;
-        self.tell.trace("app_instead", json!({"said": said.words(), "control": picked.name, "fits": control, "app": app.name, "app_fits": open}));
-        (open > control).then(|| format!("click {:03}", i + 1))
+        let control = format!("{} {}", if picked.role == "menu" { "menu item" } else { "button" }, picked.name);
+        let open = crate::judge::rather_app(m, said.words(), &app.name, &control, &self.stopper)?;
+        self.tell.trace("app_instead", json!({"said": said.words(), "control": picked.name, "app": app.name, "open": open}));
+        open.then(|| format!("click {:03}", i + 1))
     }
     /// Is this a remark, with nothing in it for the computer to do?
     fn only_talk(&self, said: &Said) -> bool {
@@ -5107,6 +5112,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 self.context.plan_task_at(crate::context::now_secs(), &goal, &all);
                 let _ = self.context.save();
                 self.ledger.set_total_steps(all.len());
+                for before in 0..i {
+                    self.tell.step(before, Progress::Done, "");
+                }
                 line.show();
             }
             self.ledger.set_step(i);
@@ -6610,6 +6618,19 @@ mod tests {
         assert!(b.line.is_none());
     }
     #[test]
+    fn what_is_said_while_a_request_runs_is_done_after_it() {
+        let (p, mut b) = live(&["click 001", "click 002"], &[]);
+        let line = Line::default();
+        line.push("press the first".into());
+        line.end();
+        assert!(line.rejoin(), "it is still being done");
+        line.push("press the second".into());
+        line.end();
+        assert_eq!(b.follow(&line), Outcome::Done, "{:?}", p.events.borrow());
+        assert_eq!(p.did.borrow().len(), 2, "{:?}", p.did.borrow());
+        assert!(!line.rejoin(), "now it is over");
+    }
+    #[test]
     fn follow_runs_a_completed_single_line_as_a_whole_request() {
         let answers = script(&[SEEN, "click 002", SEEN], &[NOT_BLOCKED, NOT_BLOCKED, DONE_TASK]);
         let (m, _) = pretend(answers);
@@ -7842,7 +7863,7 @@ mod tests {
         assert!(apps::named_in_another_form("open text edit now", "TextEdit"));
         assert!(!apps::named_in_another_form("Open textedit", "TextEdit"));
         assert!(!apps::named_in_another_form("make the text bold", "TextEdit"));
-        let (p, mut b) = live(&["click 001", "no ~ 0.1", "yes ~ 0.1"], &[]);
+        let (p, mut b) = live(&["click 001", "A ~ 0.1", "B ~ 0.1"], &[]);
         *p.override_items.borrow_mut() = Some(vec![Item { id: 1, role: "button", name: "About Quuxpad".into(), value: String::new() }]);
         assert_eq!(b.run(&Said::Text("open quux pad".into())), Outcome::Done, "{:?}", p.events.borrow());
         assert_eq!(p.did.borrow().clone(), vec![Act::Open("org.example.quuxpad".into())]);

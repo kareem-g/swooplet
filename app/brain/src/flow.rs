@@ -19,6 +19,8 @@ struct State {
     over: bool,
     shown: bool,
     left: bool,
+    /// nobody takes steps from it any more
+    closed: bool,
 }
 #[derive(Debug, PartialEq)]
 pub enum Next {
@@ -65,6 +67,7 @@ impl Line {
         let mut s = self.0.0.lock().unwrap();
         loop {
             if s.left || !alive() {
+                s.closed = true;
                 return None;
             }
             if let Some(p) = s.all.get(s.next).cloned() {
@@ -73,12 +76,38 @@ impl Line {
                 return Some(Next::Step(i, p));
             }
             if s.over || waited >= idle {
+                s.closed = true;
                 return None;
             }
             let since = Instant::now();
             s = self.0.1.wait_timeout(s, Duration::from_millis(20)).unwrap().0;
             waited += since.elapsed();
         }
+    }
+    /// The person goes on while this is still being done: open it to more
+    /// steps. False when it is over already; what comes is a request of its own.
+    pub fn rejoin(&self) -> bool {
+        self.change(|s| {
+            let open = !s.left && !s.closed;
+            if open {
+                s.over = false;
+            }
+            open
+        })
+    }
+    /// Is there another step? Waits while one may still be coming.
+    pub fn more(&self, alive: impl Fn() -> bool) -> bool {
+        let found = self.wait(alive, IDLE, |s| {
+            let next = s.next < s.all.len();
+            (next || s.over).then(|| {
+                s.closed |= !next;
+                next
+            })
+        });
+        found.unwrap_or_else(|| self.change(|s| {
+            s.closed = true;
+            false
+        }))
     }
     pub fn take(&self, step: &str) -> Option<usize> {
         self.change(|s| {
@@ -228,6 +257,27 @@ mod tests {
         assert_eq!(l.next(|| true), Some(Next::Step(1, "save it".into())));
         assert_eq!(l.next(|| true), None);
         assert_eq!(l.all(), ["open notes", "save it"]);
+    }
+    #[test]
+    fn a_line_opens_again_only_while_it_is_being_done() {
+        let l = Line::default();
+        l.push("open notes".into());
+        l.end();
+        assert_eq!(l.next(|| true), Some(Next::Step(0, "open notes".into())));
+        assert!(l.rejoin());
+        l.push("save it".into());
+        l.end();
+        assert_eq!(l.next(|| true), Some(Next::Step(1, "save it".into())));
+        assert_eq!(l.next(|| true), None);
+        assert!(!l.rejoin(), "nobody would do what is added now");
+        let left = Line::default();
+        left.leave();
+        assert!(!left.rejoin());
+        let one = Line::default();
+        one.push("save it".into());
+        one.end();
+        one.take("save it");
+        assert!(!one.more(|| true) && !one.rejoin());
     }
     #[test]
     fn idle_budget_is_spent_only_while_waiting_for_news() {

@@ -2302,6 +2302,10 @@ struct PartialRun {
     started: Vec<String>,
     waiting: Vec<String>,
     cancel_checked: String,
+    /// it goes on from what is being done, unless it turns out to cancel it
+    unsure: bool,
+    /// the sentence is over; what is left of it is being looked at
+    over: bool,
     stopped: bool,
     handled: bool,
 }
@@ -2316,9 +2320,25 @@ impl PartialRun {
             started: vec![],
             waiting: vec![],
             cancel_checked: String::new(),
+            unsure: false,
+            over: false,
             stopped: false,
             handled: false,
         }
+    }
+    /// A new sentence while the line of the one before is still being done.
+    fn joined(key: (u64, usize), line: Line, started: Vec<String>) -> Self {
+        PartialRun { line: Some(line), started, unsure: true, ..PartialRun::new(key) }
+    }
+    /// What to look at next: the words that were not started yet.
+    fn extract(&self) -> Extract {
+        Extract { key: self.key, text: self.latest.clone(), cursor: self.cursor.clone(), started: self.started.clone(), stopped: self.over && self.stopped, last: self.over }
+    }
+    /// The steps that are left once the sentence is over.
+    fn left(&self, steps: &[String]) -> Vec<String> {
+        let words = speech_words(&self.latest);
+        let cursor = self.cursor.realign(&words).0;
+        last_steps(&cursor, &words, steps).into_iter().map(|(step, _)| step).collect()
     }
     /// The utterance has a line that is still open to new steps.
     fn streaming(&self) -> bool {
@@ -2565,6 +2585,12 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
     let mut t = Talk::default();
     let mut hold_at: Option<Instant> = None;
     let mut partial: Option<PartialRun> = None;
+    // what was asked last, and its steps: the next sentence goes on from it
+    // for as long as it is being done
+    let mut running: Option<(Line, Vec<String>)> = None;
+    // a sentence whose last steps are still being looked for while the next
+    // one is already being said; that one waits for it, to keep the order
+    let mut before: Option<PartialRun> = None;
     let extract_slot: Latest<Extract> = Latest::default();
     // stops a look at half a sentence once the whole one is there: the model
     // does one thing at a time, and now it has the real work to do
@@ -2610,6 +2636,7 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
             Talking::Resume => s.stopper.go_on(),
             Talking::Off => {
                 t.finish();
+                before = None;
                 if let Some(l) = partial.take().and_then(|p| p.line) {
                     l.end();
                 }
@@ -2626,7 +2653,13 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
             }
             Talking::Cancel { key, cancel } => {
                 let Some(p) = partial.as_mut() else { continue };
-                if p.key != key || !cancel || !p.streaming() || p.stopped {
+                if p.key != key {
+                    continue;
+                }
+                if !cancel && std::mem::take(&mut p.unsure) {
+                    s.stopper.go_on();
+                }
+                if !cancel || !p.streaming() || p.stopped {
                     continue;
                 }
                 trace::emit("partial_stop", json!({"speaking": s.speaking.load(SeqCst), "heard": p.latest}));
@@ -2639,6 +2672,21 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
                 // the person is still talking
                 halt_now(&app);
             }
+            Talking::Final { key, steps } if before.as_ref().is_some_and(|b| b.key == key) => {
+                let Some(old) = before.take() else { continue };
+                let fresh = old.left(&steps);
+                trace::emit("partial_append", json!({"steps": &fresh, "speaking": s.speaking.load(SeqCst), "before": true}));
+                for step in &fresh {
+                    if let Some(line) = &old.line {
+                        line.push(step.clone());
+                    }
+                }
+                let Some(p) = partial.as_mut() else { continue };
+                p.started.extend(fresh);
+                if !p.handled && (p.over || !p.stopped && speech_words(&p.latest).len() >= 2) {
+                    extract_slot.put(p.extract());
+                }
+            }
             Talking::Final { key, steps } => {
                 let Some(p) = partial.as_mut() else { continue };
                 if p.key != key || p.handled {
@@ -2646,9 +2694,7 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
                 }
                 p.handled = true;
                 t.handled(key);
-                let words = speech_words(&p.latest);
-                let cursor = p.cursor.realign(&words).0;
-                let fresh: Vec<String> = last_steps(&cursor, &words, &steps).into_iter().map(|(step, _)| step).collect();
+                let fresh = p.left(&steps);
                 p.waiting.clear();
                 if fresh.is_empty() {
                     trace::emit("partial_sentence_end", json!({"steps": p.started, "stopped": p.stopped}));
@@ -2660,12 +2706,30 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
                 } else {
                     push_steps(&app, p, &mut t, fresh);
                 }
+                if std::mem::take(&mut p.unsure) {
+                    s.stopper.go_on();
+                }
                 if let Some(line) = p.line.take() {
                     line.end();
+                    running = Some((line, p.started.clone()));
                 }
             }
             Talking::Words(key, words) => {
                 let other = s.stopper.active() && !t.own(key.0);
+                if other && partial.as_ref().is_none_or(|p| p.key != key) && !speech_words(&words).is_empty() {
+                    let ending = partial.take_if(|p| p.over && p.streaming() && !p.stopped && before.is_none());
+                    let last = ending.as_ref().and_then(|p| Some((p.line.clone()?, p.started.clone())));
+                    if let Some((line, steps)) = last.or_else(|| running.take()).filter(|(line, _)| line.rejoin()) {
+                        before = ending;
+                        // Nothing more is done until it is clear that they go
+                        // on from it, and do not cancel it.
+                        s.stopper.hold();
+                        trace::emit("partial_join", json!({"doing": steps}));
+                        t.claim_line(key);
+                        partial = Some(PartialRun::joined(key, line, steps));
+                    }
+                }
+                let other = other && !t.own(key.0);
                 let what = t.words(key, &words, other);
                 if t.stopping() {
                     s.stopper.hold();
@@ -2682,7 +2746,7 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
                     }
                 }
                 let p = partial.get_or_insert_with(|| PartialRun::new(key));
-                if p.streaming() && !p.stopped {
+                if p.streaming() && !p.stopped && !p.unsure {
                     s.stopper.go_on();
                 }
                 if p.latest != words {
@@ -2692,8 +2756,8 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
                     trace::emit("voice_partial", json!({"text": p.latest}));
                     if !p.handled && !p.stopped {
                         advance(&app, p, &mut t, false);
-                        if speech_words(&p.latest).len() >= 2 {
-                            extract_slot.put(Extract { key, text: p.latest.clone(), cursor: p.cursor.clone(), started: p.started.clone(), stopped: false, last: false });
+                        if speech_words(&p.latest).len() >= 2 && before.is_none() {
+                            extract_slot.put(p.extract());
                         }
                     }
                     if p.streaming() && !p.stopped {
@@ -2715,8 +2779,11 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
                             trace::emit("voice_final", json!({"text": final_words}));
                             p.latest = final_words;
                             advance(&app, p, &mut t, true);
-                            hurry.stop();
-                            extract_slot.put(Extract { key, text: p.latest.clone(), cursor: p.cursor.clone(), started: p.started.clone(), stopped: p.stopped, last: true });
+                            p.over = true;
+                            if before.is_none() {
+                                hurry.stop();
+                                extract_slot.put(p.extract());
+                            }
                         }
                         continue;
                     }

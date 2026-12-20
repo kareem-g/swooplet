@@ -60,6 +60,20 @@ pub fn cancels(d: &dyn Decider, doing: &str, recent: &str, stop: &Stopper) -> Re
         stop,
     )
 }
+/// The same question to the action model on this computer. Measured on 57 ways
+/// to cancel and 188 other things said while something runs, a third of them
+/// not looked at before: it hears 51 and stops wrongly 5 times, each time at
+/// words about stopping something else. A separate decision model heard half.
+pub fn cancels_by(m: &crate::net::Model, doing: &str, recent: &str, stop: &Stopper) -> Option<f64> {
+    let ask = format!(
+        "<|im_start|>system\nYou answer yes or no.<|im_end|>\n<|im_start|>user\nThe computer is doing: {}\nThe person now says: {}\n\nDoes the person want to stop or cancel what the computer is doing? Answer only yes or no.<|im_end|>\n<|im_start|>assistant\n",
+        crate::words::safe(doing),
+        crate::words::safe(recent)
+    );
+    crate::decide::yes_of(&m.first_logits(&ask, stop).ok()?)
+}
+/// From here on it is a cancel for `cancels_by`.
+pub const CANCEL_BY: f64 = 0.16;
 /// Do these words ask the computer to do something, or is it talk?
 pub fn asks_for_action(d: &dyn Decider, words: &str, stop: &Stopper) -> Result<f64, String> {
     fact(d, &format!("A person says to the computer: \"{words}\""), "Is the person asking the computer to do something?", stop)

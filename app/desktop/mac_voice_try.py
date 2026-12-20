@@ -33,7 +33,7 @@ SAY = {
     "mid": ["Open the calculator,", "then press one,", "then press two,", "then press times,", "then press eight,", "then press equals."],
     "late": ["Open the calculator,", "then press four,", "then press five,", 2.5, "then press times,", "then press two,", "then press equals."],
     "repeat": ["Open the calculator.", "Press five,", "press five,", "press equals."],
-    "cancel": ["Write a long story about a cat who lives on the moon.", 4.0, "Never mind."],
+    "cancel": ["Write a long story about a cat who lives on the moon.", 5.0, "Never mind."],
     "change": ["Open Chess.", 0.1, "Actually, open the calculator."],
     "long": ["Open TextEdit,", "then write a shopping list with rice, apples and milk,", "then save it,", "then put the window on the left,",
              "then open the calculator,", "then put the window on the right,", "then work out twelve times fifteen."],
@@ -194,8 +194,11 @@ def has_num(s, n):
 
 
 def save_text(f):
+    """What is really in the file: waits until Swooplet has done the saving, which can queue behind other work."""
+    n = len(read_trace())
     tell("--do", "save it")
-    time.sleep(1.2)
+    until(lambda: any(e["event"] == "goal_end" and "Saved" in e["data"].get("did", []) for e in read_trace()[n:]), 15)
+    time.sleep(0.3)
     return f.read_text(errors="replace")
 
 
@@ -228,9 +231,12 @@ def check_cancel(c):
     ev = next((e for e in c.ev if e["event"] in ("stop_ui", "halt", "barge_in") and e["t"] >= nm - 500), None)
     stop = (ev["t"] - nm) / 1000 if ev else None
     stopped_text = s1 == s2
-    finished = bool(c.end) and c.end[0] == "done"
-    ok = stop is not None and stop <= 1.5 and stopped_text and not finished
-    return ok, f"stop event {ev['event'] + ' ' + format(stop, '+.2f') + ' s' if ev else 'none'} after never mind; text still growing: {not stopped_text}; finished: {finished}"
+    # "Never mind" is a request of its own and may well end as done; the story may not.
+    story = next((e for e in c.ev if e["event"] == "goal_end"), None)
+    finished = story is None or story["data"]["outcome"] == "done"
+    wrote = len(s1.strip())
+    ok = stop is not None and stop <= 1.5 and stopped_text and not finished and wrote > 0
+    return ok, f"stop event {ev['event'] + ' ' + format(stop, '+.2f') + ' s' if ev else 'none'} after never mind; text still growing: {not stopped_text}; story finished: {finished}; letters written before the stop: {wrote}"
 
 
 def check_change(c):

@@ -4280,6 +4280,8 @@ impl<H: Host, T: Tell> Brain<H, T> {
             if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
         }
         // Action decision: native model over the raw numbered screen list.
+        // the menus on it depend on the words of this very step
+        self.list = make_list_for(&self.screen, said.words());
         let list_text = self.action_list_text(said);
         let mut a = match self.chosen_ahead(said, job) {
             Some(a) => a,

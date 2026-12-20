@@ -2350,6 +2350,14 @@ impl PartialRun {
         let cursor = self.cursor.realign(&words).0;
         last_steps(&cursor, &words, steps).into_iter().map(|(step, _)| step).collect()
     }
+    /// Could there be a new step in the words? Splitting takes the model about
+    /// a second. Once steps are running, it is only worth it when a step, the
+    /// word that links it to them, and the words that show that it is whole
+    /// can all be there.
+    fn worth_a_look(&self) -> bool {
+        let fresh = speech_words(&rest_of(&self.latest, &self.cursor)).len();
+        fresh >= if self.started.is_empty() { 2 } else { 3 + WORDS_AFTER }
+    }
     /// The utterance has a line that is still open to new steps.
     fn streaming(&self) -> bool {
         self.line.is_some() && !self.handled
@@ -2393,17 +2401,20 @@ fn partial_steps(mind: &Mind, rest: &str, started: &[String], system: &str, name
 /// The steps in the words not started yet. The model on this computer splits
 /// them in the person's own words; a model elsewhere is asked for a list.
 fn heard_steps(mind: &Mind, rest: &str, started: &[String], system: &str, name: &str, most: u32, stop: &Stopper) -> Vec<String> {
-    let (t, job) = (Instant::now(), stop.job());
-    if let Mind::Local(m) = mind {
-        if !m.after_choosing(Duration::from_millis(1500), stop) {
-            return vec![]; // newer words are there
+    let t = Instant::now();
+    let ask = || {
+        let job = stop.job();
+        match swooplet_brain::planner::split_words(mind, rest, !started.is_empty(), stop) {
+            Some(steps) => Some(steps),
+            None if stop.job() != job => None,
+            None => Some(partial_steps(mind, rest, started, system, name, most)),
         }
-    }
-    let steps = match swooplet_brain::planner::split_words(mind, rest, !started.is_empty(), stop) {
-        Some(steps) => steps,
-        None if stop.job() != job => return vec![], // newer words are there
-        None => partial_steps(mind, rest, started, system, name, most),
     };
+    let steps = match mind {
+        Mind::Local(m) => m.patiently(Duration::from_millis(1500), stop, ask),
+        _ => ask(),
+    };
+    let Some(steps) = steps else { return vec![] }; // newer words are there
     trace::emit("heard_steps", json!({"words": rest, "steps": steps, "ms": t.elapsed().as_millis() as u64}));
     steps
 }
@@ -2771,7 +2782,7 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
                     trace::emit("voice_partial", json!({"text": p.latest}));
                     if !p.handled && !p.stopped {
                         advance(&app, p, &mut t, false);
-                        if speech_words(&p.latest).len() >= 2 && before.is_none() {
+                        if p.worth_a_look() && before.is_none() {
                             extract_slot.put(p.extract());
                         }
                     }
@@ -4003,6 +4014,17 @@ mod tests {
         assert!(pause_actions(&mut t, &h(false, 2, 0), None, true).is_empty());
         assert_eq!(pause_actions(&mut t, &h(true, 2, 0), None, true), vec![Do::Swap, Do::Ask]);
         assert!(t.own(2));
+    }
+    #[test]
+    fn a_sentence_that_goes_on_is_split_once_a_step_can_be_whole() {
+        let mut p = PartialRun::new((1, 0));
+        p.latest = "Open Chess".into();
+        assert!(p.worth_a_look());
+        p = PartialRun::joined((2, 0), Line::default(), vec!["press four".into()]);
+        for (words, worth) in [("Then press", false), ("Then press times, then", false), ("Then press times, then press", true)] {
+            p.latest = words.into();
+            assert_eq!(p.worth_a_look(), worth, "{words}");
+        }
     }
     #[test]
     fn partial_sentence_swaps_running_task_once_without_acting_early() {

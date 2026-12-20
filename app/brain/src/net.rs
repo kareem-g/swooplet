@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Error, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -226,6 +226,8 @@ pub struct Model {
     pub tools: bool,
     /// how many choices of an action are being made right now
     choosing: Arc<AtomicUsize>,
+    /// a long question that is being answered, but can be asked again later
+    patient: Arc<Mutex<Option<(Stopper, Arc<AtomicBool>)>>>,
 }
 /// While one of these exists, an action is being chosen. It takes a few short
 /// questions, and the model answers one thing at a time.
@@ -238,7 +240,32 @@ impl Drop for Choosing {
 impl Model {
     pub fn choosing(&self) -> Choosing {
         self.choosing.fetch_add(1, SeqCst);
+        if let Some((stop, aside)) = self.patient.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            aside.store(true, SeqCst);
+            stop.stop();
+        }
         Choosing(self.choosing.clone())
+    }
+    /// Asks a long question that nobody waits for. It steps aside for the
+    /// choice of an action, twice at most, and is then asked again. None when
+    /// `stop` came for another reason.
+    pub fn patiently<T>(&self, most: Duration, stop: &Stopper, ask: impl Fn() -> Option<T>) -> Option<T> {
+        for again in (0..3).rev() {
+            if !self.after_choosing(most, stop) {
+                return None;
+            }
+            let aside = Arc::new(AtomicBool::new(false));
+            let place = || self.patient.lock().unwrap_or_else(|e| e.into_inner());
+            if again > 0 {
+                *place() = Some((stop.clone(), aside.clone()));
+            }
+            let answer = ask();
+            place().take();
+            if answer.is_some() || !aside.load(SeqCst) {
+                return answer;
+            }
+        }
+        None
     }
     /// For long questions that nobody waits for: lets an action be chosen
     /// first, `most` long. False when `stop` came meanwhile.
@@ -386,7 +413,7 @@ pub struct Hint {
 }
 impl Model {
     pub fn new(port: u16, key: &str) -> Self {
-        Model { port, key: key.into(), mark: "<__media__>".into(), tools: false, choosing: Arc::default() }
+        Model { port, key: key.into(), mark: "<__media__>".into(), tools: false, choosing: Arc::default(), patient: Arc::default() }
     }
     /// Request timing counters accumulated for this local model port.
     pub fn metrics(&self) -> CallMetrics {
@@ -475,7 +502,16 @@ impl Model {
                 }
             };
             match self.exchange(stream, pooled, method, path, body, stop, wait, started) {
-                Ok(reply) => return Ok(reply),
+                Ok(reply) => {
+                    if std::env::var_os("SWOOPLET_CALLS").is_some() {
+                        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+                        let v: Value = serde_json::from_str(body).unwrap_or_default();
+                        let prompt = v["prompt"].as_str().or_else(|| v["prompt"]["prompt_string"].as_str()).unwrap_or(path);
+                        let end: String = prompt.chars().rev().take(70).collect::<Vec<_>>().into_iter().rev().collect();
+                        eprintln!("[call] {at} {} ms, {} letters, {} to say: {end:?}", started.elapsed().as_millis(), prompt.len(), v["n_predict"]);
+                    }
+                    return Ok(reply);
+                }
                 Err(err) if err.retryable && attempt == 0 => {
                     if let (Some(stop), Some(job)) = (stop, job) {
                         if !stop.alive(job) {
@@ -612,15 +648,20 @@ impl Model {
     }
     /// The same, with some pieces of the answer made likelier (or less).
     pub fn ask_within_leaning(&self, prompt: &str, grammar: &str, n: i32, to: &[&str], by: f64, stop: &Stopper) -> Result<String, String> {
-        let mut body = Self::body_value(prompt, &[], n, false);
+        // Word by word, although it is used as a whole: the server notices a
+        // hang-up at the next word. Otherwise it looks once a second, and goes
+        // on with an answer that nobody wants any more.
+        let mut body = Self::body_value(prompt, &[], n, true);
         body["grammar"] = json!(grammar);
         if !to.is_empty() {
             body["logit_bias"] = to.iter().map(|t| json!([t, by])).collect();
         }
         let mut t = String::new();
-        self.send("POST", "/completion", &body.to_string(), Some(stop), 30)?.read_to_string(&mut t).map_err(|e| e.to_string())?;
-        let v: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
-        Ok(v["content"].as_str().unwrap_or("").trim().to_string())
+        self.pieces(&body.to_string(), stop, 30, |w| {
+            t.push_str(w);
+            true
+        })?;
+        Ok(t.trim().to_string())
     }
     /// The first token's top logprobs, for judging by logits (decide.rs):
     /// one token generated, nothing parsed from prose.
@@ -637,8 +678,11 @@ impl Model {
         self.ask(prompt, &[], 0, stop).map(|_| ())
     }
     /// Calls `piece` as the words come; it returns false to stop.
-    pub fn stream(&self, prompt: &str, media: &[String], n: i32, stop: &Stopper, mut piece: impl FnMut(&str) -> bool) -> Result<(), String> {
-        let r = self.send("POST", "/completion", &Self::body(prompt, media, n, true), Some(stop), 120)?;
+    pub fn stream(&self, prompt: &str, media: &[String], n: i32, stop: &Stopper, piece: impl FnMut(&str) -> bool) -> Result<(), String> {
+        self.pieces(&Self::body(prompt, media, n, true), stop, 120, piece)
+    }
+    fn pieces(&self, body: &str, stop: &Stopper, wait: u64, mut piece: impl FnMut(&str) -> bool) -> Result<(), String> {
+        let r = self.send("POST", "/completion", body, Some(stop), wait)?;
         for l in r.lines() {
             let l = l.map_err(|e| e.to_string())?;
             let Some(d) = l.strip_prefix("data: ") else { continue };
@@ -716,7 +760,7 @@ pub(crate) mod tests {
                     // answered only where a test says so, with "ONLY:..."
                     let mut rest = only.lock().unwrap();
                     let a = if rest.is_empty() { "" } else { rest.remove(0) };
-                    let d = json!({"content": a.trim_start_matches("ONLY:")}).to_string();
+                    let d = format!("data: {}\n\n", json!({"content": a.trim_start_matches("ONLY:"), "stop": true}));
                     let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{d}", d.len()).as_bytes());
                     continue;
                 }
@@ -926,6 +970,38 @@ pub(crate) mod tests {
         let t = Instant::now();
         assert!(m.after_choosing(Duration::from_secs(5), &stop));
         assert!(t.elapsed() < Duration::from_secs(1));
+    }
+    #[test]
+    fn a_long_question_steps_aside_for_an_action_and_is_asked_again() {
+        let (m, stop) = (Model::new(1, "k"), Stopper::default());
+        let asked = AtomicUsize::new(0);
+        let answer = m.patiently(Duration::from_secs(5), &stop, || {
+            let job = stop.job();
+            if asked.fetch_add(1, SeqCst) > 0 {
+                return Some("whole");
+            }
+            let turn = m.choosing(); // an action is needed now
+            assert_ne!(stop.job(), job, "the question is broken off");
+            drop(turn);
+            None
+        });
+        assert_eq!((answer, asked.load(SeqCst)), (Some("whole"), 2));
+        // newer words: it is not asked again
+        let asked = AtomicUsize::new(0);
+        let answer = m.patiently(Duration::from_secs(5), &stop, || {
+            asked.fetch_add(1, SeqCst);
+            stop.stop();
+            None::<()>
+        });
+        assert_eq!((answer, asked.load(SeqCst)), (None, 1));
+        // it does not step aside for ever
+        let asked = AtomicUsize::new(0);
+        m.patiently(Duration::from_millis(10), &stop, || {
+            asked.fetch_add(1, SeqCst);
+            drop(m.choosing());
+            None::<()>
+        });
+        assert_eq!(asked.load(SeqCst), 3);
     }
     #[test]
     fn hold_covers_thinking_and_acting_but_not_idle() {

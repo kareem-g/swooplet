@@ -142,6 +142,22 @@ impl Talk {
     pub fn stopping(&self) -> bool {
         false
     }
+    /// A partial line was started from a sentence still being spoken: later
+    /// partial words of this same sentence belong to that line, not a swap.
+    pub fn claim_line(&mut self, key: (u64, usize)) {
+        self.turn_to(key);
+        self.took_over = true;
+    }
+    /// This sentence was fully handled mid-sentence (stop/replace/line ended):
+    /// the final pause must not ask the model a second time.
+    pub fn handled(&mut self, key: (u64, usize)) {
+        self.turn_to(key);
+        self.spent = true;
+        self.asked = true;
+    }
+    pub fn is_handled(&self) -> bool {
+        self.spent
+    }
     pub fn not_done(&mut self, key: (u64, usize)) {
         if key == self.key {
             self.asked = false;

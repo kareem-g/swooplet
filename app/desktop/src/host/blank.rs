@@ -47,6 +47,11 @@ impl Native {
     pub fn begin(&self, _: bool) {}
     pub fn end(&self) {}
     pub fn settle(&self, _go: &dyn Fn() -> bool) {}
+    pub fn default_handler(&self, _scheme: &str) -> Option<String> { None }
+    pub fn open_url(&self, _url: &str) -> Result<(), String> {
+        Err("Opening links is not available on this system yet".into())
+    }
+    pub fn refresh_apps(&self) {}
 }
 pub fn choose_display(_: &str) {}
 /// For the phone.

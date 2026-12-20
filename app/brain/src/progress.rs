@@ -6,6 +6,7 @@
 //! It is deliberately model-free: callers pass observations and claims, and
 //! the ledger records them with JSON-friendly serde types.
 
+use crate::plan::VerificationResult;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -32,6 +33,12 @@ pub enum EvidenceKind {
     Motion,
     /// The model made a claim about the task state.
     ModelClaim,
+    /// A semantic check judged a visible condition true on fresh screen evidence.
+    VerifiedCondition,
+    /// A semantic check judged the visible condition not true yet.
+    Unmet,
+    /// The screen contradicts the expected plan state (needs replan/intervention).
+    Blocked,
 }
 
 impl EvidenceKind {
@@ -41,6 +48,19 @@ impl EvidenceKind {
             EvidenceKind::ScreenIdentity => "screen_identity",
             EvidenceKind::Motion => "motion",
             EvidenceKind::ModelClaim => "model_claim",
+            EvidenceKind::VerifiedCondition => "verified_condition",
+            EvidenceKind::Unmet => "unmet",
+            EvidenceKind::Blocked => "blocked",
+        }
+    }
+
+    /// Semantic verification result carried by this kind, if any.
+    pub fn verification_result(self) -> Option<VerificationResult> {
+        match self {
+            EvidenceKind::VerifiedCondition => Some(VerificationResult::Verified),
+            EvidenceKind::Unmet => Some(VerificationResult::Unmet),
+            EvidenceKind::Blocked => Some(VerificationResult::Blocked),
+            _ => None,
         }
     }
 }
@@ -58,6 +78,12 @@ pub struct EvidenceRecord {
     /// True when the observation supports visible progress.
     pub changed: bool,
     pub detail: String,
+    /// Visible condition judged by a semantic verification, if any.
+    #[serde(default)]
+    pub condition: Option<String>,
+    /// Screen identity/key on which semantic evidence was observed, if any.
+    #[serde(default)]
+    pub screen_key: Option<String>,
 }
 
 impl EvidenceRecord {
@@ -70,6 +96,8 @@ impl EvidenceRecord {
             after: None,
             changed,
             detail: clip(&detail.into(), MAX_NOTE_CHARS),
+            condition: None,
+            screen_key: None,
         }
     }
 }
@@ -334,6 +362,8 @@ impl ProgressLedger {
                 after: screen_after.map(|s| clip(s, MAX_KEY_CHARS)),
                 changed: true,
                 detail: detail.into(),
+                condition: None,
+                screen_key: None,
             })
         } else if frame_changed {
             Some(EvidenceRecord {
@@ -344,6 +374,8 @@ impl ProgressLedger {
                 after: frame_after.map(|f| format!("frame:{f}")),
                 changed: true,
                 detail: "frame key changed".into(),
+                condition: None,
+                screen_key: None,
             })
         } else if let (Some(b), Some(a)) = (screen_before, screen_after) {
             Some(EvidenceRecord {
@@ -354,6 +386,8 @@ impl ProgressLedger {
                 after: Some(clip(a, MAX_KEY_CHARS)),
                 changed: false,
                 detail: "screen identity unchanged".into(),
+                condition: None,
+                screen_key: None,
             })
         } else if let (Some(b), Some(a)) = (frame_before, frame_after) {
             Some(EvidenceRecord {
@@ -364,6 +398,8 @@ impl ProgressLedger {
                 after: Some(format!("frame:{a}")),
                 changed: false,
                 detail: "frame key unchanged".into(),
+                condition: None,
+                screen_key: None,
             })
         } else {
             None
@@ -428,6 +464,8 @@ impl ProgressLedger {
             after: None,
             changed: active,
             detail: format!("motion fraction {fraction:.3}"),
+            condition: None,
+            screen_key: None,
         };
         if active {
             self.last_changed = Some(true);
@@ -462,15 +500,81 @@ impl ProgressLedger {
             after: None,
             changed: verified,
             detail: clip(claim.trim(), MAX_NOTE_CHARS),
+            condition: None,
+            screen_key: None,
         };
         self.push_evidence(record.clone());
         record
     }
 
-    /// True when the latest action produced an observable change, or there is
-    /// positive evidence recorded at/after that last attempt. With no attempts
-    /// yet, a model completion claim is allowed (for example a direct answer).
+    /// Record a semantic judgment of one visible completion condition on a
+    /// screen identity. `Verified` maps to `EvidenceKind::VerifiedCondition`,
+    /// `Unmet`/`Blocked` to their respective kinds. Only a fresh semantic
+    /// `VerifiedCondition` supports completion once semantic evidence exists;
+    /// a bare screen change cannot complete a semantically gated task.
+    pub fn record_verification(
+        &mut self,
+        condition: &str,
+        result: VerificationResult,
+        screen_key: Option<&str>,
+        detail: &str,
+    ) -> EvidenceRecord {
+        let kind = match result {
+            VerificationResult::Verified => EvidenceKind::VerifiedCondition,
+            VerificationResult::Unmet => EvidenceKind::Unmet,
+            VerificationResult::Blocked => EvidenceKind::Blocked,
+        };
+        let condition = clip(condition.trim(), MAX_GOAL_CHARS);
+        let detail_clean = clip(detail.trim(), MAX_NOTE_CHARS);
+        let detail_text = if detail_clean.is_empty() {
+            result.as_str().to_string()
+        } else {
+            clip(&format!("{}: {}", result.as_str(), detail_clean), MAX_NOTE_CHARS)
+        };
+        let screen_key = screen_key.map(|k| clip(k.trim(), MAX_KEY_CHARS)).filter(|k| !k.is_empty());
+        let record = EvidenceRecord {
+            kind,
+            step: self.seq,
+            action: None,
+            before: None,
+            after: None,
+            changed: result == VerificationResult::Verified,
+            detail: detail_text,
+            condition: if condition.is_empty() { None } else { Some(condition) },
+            screen_key,
+        };
+        self.push_evidence(record.clone());
+        record
+    }
+
+    /// Most recent semantic verification record, if any.
+    pub fn latest_verification(&self) -> Option<&EvidenceRecord> {
+        self.evidence.iter().rev().find(|e| e.kind.verification_result().is_some())
+    }
+
+    /// Latest semantic verification for `screen_key` if it is still fresh with
+    /// respect to the latest action attempt (no later attempt exists).
+    pub fn fresh_verification(&self, screen_key: &str) -> Option<VerificationResult> {
+        let check = self.latest_verification()?;
+        let key = clip(screen_key.trim(), MAX_KEY_CHARS);
+        if check.screen_key.as_deref() != Some(key.as_str()) {
+            return None;
+        }
+        if self.attempts.last().is_some_and(|last| check.step < last.seq) {
+            return None;
+        }
+        check.kind.verification_result()
+    }
+
+    /// True when completion is supported by evidence. Existing observable
+    /// change/motion behavior is preserved when no semantic verification has
+    /// been recorded; once semantic evidence exists it is authoritative and
+    /// must be a fresh `VerifiedCondition` at/after the latest attempt.
     pub fn completion_supported(&self) -> bool {
+        if let Some(check) = self.latest_verification() {
+            let fresh = self.attempts.last().is_none_or(|last| check.step >= last.seq);
+            return fresh && check.kind == EvidenceKind::VerifiedCondition && check.changed;
+        }
         let Some(last) = self.attempts.last() else {
             return true;
         };
@@ -486,7 +590,11 @@ impl ProgressLedger {
 
     pub fn has_positive_evidence(&self) -> bool {
         self.evidence.iter().any(|e| {
-            e.changed && matches!(e.kind, EvidenceKind::ScreenChanged | EvidenceKind::Motion)
+            e.changed
+                && matches!(
+                    e.kind,
+                    EvidenceKind::ScreenChanged | EvidenceKind::Motion | EvidenceKind::VerifiedCondition
+                )
         })
     }
 
@@ -662,6 +770,72 @@ mod tests {
         assert!(l.checkpoint().is_none());
         assert_eq!(l.step(), 0);
         assert_eq!(l.continuations(), 0);
+    }
+
+    #[test]
+    fn semantic_verification_gates_completion_and_evidence_round_trips() {
+        let mut l = ProgressLedger::new();
+        l.start_task("Finish the invented Zorblax flow");
+        assert!(l.completion_supported(), "no attempt yet allows a direct answer");
+        assert!(l.record_action("Touched Zorblax", Some("z-screen-1"), Some("z-screen-2"), None, None));
+        assert!(l.completion_supported(), "legacy behavior unchanged without semantic evidence");
+
+        // A bare screen change is not completion once a visible condition is
+        // semantically judged unmet.
+        let unmet = l.record_verification(
+            "until the Zorblax panel is shown",
+            crate::plan::VerificationResult::Unmet,
+            Some("z-screen-2"),
+            "panel not visible yet",
+        );
+        assert_eq!(unmet.kind, EvidenceKind::Unmet);
+        assert!(!unmet.changed);
+        assert_eq!(unmet.screen_key.as_deref(), Some("z-screen-2"));
+        assert_eq!(
+            unmet.condition.as_deref(),
+            Some("until the Zorblax panel is shown")
+        );
+        assert!(!l.completion_supported(), "unrelated screen change must not complete");
+        l.record_claim("complete", true);
+        assert!(!l.completion_supported(), "a model claim cannot override semantic unmet");
+
+        // Fresh semantic verified evidence supports completion.
+        let verified = l.record_verification(
+            "until the Zorblax panel is shown",
+            crate::plan::VerificationResult::Verified,
+            Some("z-screen-3"),
+            "Zorblax panel reads ready",
+        );
+        assert_eq!(verified.kind, EvidenceKind::VerifiedCondition);
+        assert!(verified.changed);
+        assert_eq!(verified.kind.as_str(), "verified_condition");
+        assert_eq!(l.fresh_verification("z-screen-3"), Some(crate::plan::VerificationResult::Verified));
+        assert_eq!(l.fresh_verification("z-screen-2"), None);
+        assert!(l.completion_supported());
+        assert!(l.has_positive_evidence());
+
+        // A later attempt makes previous semantic evidence stale until checked
+        // again on fresh screen evidence.
+        assert!(l.record_action("Moved Vexilith", Some("z-screen-3"), Some("z-screen-4"), None, None));
+        assert!(!l.completion_supported());
+        assert_eq!(l.fresh_verification("z-screen-3"), None);
+        let blocked = l.record_verification(
+            "until the Zorblax panel is shown",
+            crate::plan::VerificationResult::Blocked,
+            Some("z-screen-4"),
+            "expected intermediate state missing",
+        );
+        assert_eq!(blocked.kind, EvidenceKind::Blocked);
+        assert_eq!(blocked.kind.as_str(), "blocked");
+        assert!(!l.completion_supported());
+
+        // Evidence kinds and semantic fields survive JSON round trips.
+        let value = l.to_json();
+        let back = ProgressLedger::from_json(&value).expect("round trip");
+        assert_eq!(back, l);
+        let last = back.latest_verification().expect("semantic evidence retained");
+        assert_eq!(last.kind, EvidenceKind::Blocked);
+        assert_eq!(last.screen_key.as_deref(), Some("z-screen-4"));
     }
 
     #[test]

@@ -221,6 +221,18 @@ impl Host for Computer {
         let k = if cfg!(target_os = "macos") { 1.0 } else { self.app.primary_monitor().ok().flatten().map_or(1.0, |m| m.scale_factor()) };
         Some(((r.x + r.w / 2.0) / k, (r.y + r.h / 2.0) / k))
     }
+    fn default_handler(&self, scheme: &str) -> Option<String> {
+        self.native.default_handler(scheme)
+    }
+    fn open_url(&self, url: &str) -> Result<(), String> {
+        self.native.open_url(url)
+    }
+    fn refresh_apps(&self) {
+        self.native.refresh_apps()
+    }
+    fn responsive_actions(&self) -> bool {
+        true
+    }
 }
 
 /// The displays this computer has, main one first, with labels for Settings and the phone.

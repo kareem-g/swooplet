@@ -4,8 +4,11 @@ use accessibility_sys::*;
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
+use core_foundation::bundle::{CFBundle, CFBundleGetInfoDictionary, CFBundleGetLocalInfoDictionary};
+use core_foundation::dictionary::CFDictionary;
 use core_foundation::number::CFNumber;
-use core_foundation::string::CFString;
+use core_foundation::string::{CFString, CFStringRef};
+use core_foundation::url::CFURL;
 use core_graphics::display::CGDisplay;
 use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField, ScrollEventUnit};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
@@ -13,13 +16,17 @@ use core_graphics::geometry::{CGPoint, CGSize};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, ClassType, MainThreadOnly, define_class};
-use objc2_app_kit::{NSApplicationActivationPolicy, NSBitmapImageFileType, NSBitmapImageRep, NSPanel, NSRunningApplication, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace};
-use objc2_foundation::{NSArray, NSDictionary, NSNumber};
+use objc2_app_kit::{NSApplicationActivationOptions, NSApplicationActivationPolicy, NSBitmapImageFileType, NSBitmapImageRep, NSPanel, NSRunningApplication, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace};
+use objc2_foundation::{NSArray, NSDictionary, NSFileManager, NSNumber, NSSearchPathDirectory, NSSearchPathDomainMask, NSString, NSURL};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use swooplet_brain::apps::AppEntry;
 use swooplet_brain::ears::base64;
 use swooplet_brain::run::{Act, Rect, Spot};
 use swooplet_brain::words::{How, Item, Platform, Row, Screen};
@@ -52,7 +59,7 @@ pub fn float(w: &WebviewWindow) {
     // the window becomes a panel: a panel takes the keyboard without bringing this app to the front
     unsafe { objc2::ffi::object_setClass(Retained::as_ptr(&n) as *mut AnyObject, Panel::class()) };
     n.setStyleMask(n.styleMask() | NSWindowStyleMask::NonactivatingPanel);
-    n.setLevel(25); // above the Dock and the menu bar
+    n.setLevel(25); // above the system bar and the menu bar
     n.setHidesOnDeactivate(false);
     n.setCollectionBehavior(NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::FullScreenAuxiliary | NSWindowCollectionBehavior::Stationary | NSWindowCollectionBehavior::IgnoresCycle);
 }
@@ -193,10 +200,10 @@ fn read_window(window: &El, until: Instant) -> Found {
     let names = CFArray::from_CFTypes(&ASK.map(CFString::new));
     let view = window.rect().unwrap_or(Rect { x: 0.0, y: 0.0, w: 1e5, h: 1e5 });
     let mut f = Found { items: vec![], places: vec![] };
-    walk(window, &names, &view, 0, "", until, &mut f);
+    walk(window, &names, &view, 0, "", false, until, &mut f);
     f
 }
-fn walk(e: &El, names: &CFArray<CFString>, view: &Rect, deep: u32, inside: &str, until: Instant, f: &mut Found) {
+fn walk(e: &El, names: &CFArray<CFString>, view: &Rect, deep: u32, inside: &str, in_toolbar: bool, until: Instant, f: &mut Found) {
     if deep > 45 || f.items.len() > 260 || Instant::now() > until {
         return;
     }
@@ -228,9 +235,17 @@ fn walk(e: &El, names: &CFArray<CFString>, view: &Rect, deep: u32, inside: &str,
         "AXMenuButton" | "AXPopUpButton" => (kind, name, value) = ("dropdown", named(&[2, 3, 9, 4]), t(4)),
         "AXRadioButton" => (kind, name) = (if sub == "AXTabButton" || inside == "AXTabGroup" { "tab" } else { "item" }, named(&[2, 3, 9])),
         "AXCheckBox" | "AXSwitch" => (kind, name, value) = ("checkbox", named(&[2, 3, 9]), state()),
-        "AXLink" => (kind, name) = ("link", named(&[2, 3, 9, 4])),
+        "AXLink" => (kind, name) = (if inside == "AXHeading" { "title" } else { "link" }, named(&[2, 3, 9, 4])),
         "AXTextField" | "AXTextArea" | "AXComboBox" => {
-            kind = if sub == "AXSecureTextField" { "password field" } else if sub == "AXSearchField" { "search field" } else { "field" };
+            // A single-line text field in a window toolbar is a
+            // search/address control, not a message or document composer.
+            kind = if sub == "AXSecureTextField" {
+                "password field"
+            } else if sub == "AXSearchField" || (role == "AXTextField" && in_toolbar) {
+                "search field"
+            } else {
+                "field"
+            };
             name = named(&[2, 3, 8, 9]);
             let secret = sub == "AXSecureTextField"; // passwords are never read
             value = if secret { String::new() } else { Some(t(4)).filter(|s| !s.trim().is_empty()).unwrap_or("empty".into()) };
@@ -246,7 +261,7 @@ fn walk(e: &El, names: &CFArray<CFString>, view: &Rect, deep: u32, inside: &str,
         }
         "AXMenuItem" => (kind, name) = ("menu item", named(&[2, 3])),
         "AXImage" => (kind, name) = ("icon", named(&[2, 3])),
-        "AXStaticText" | "AXHeading" => (kind, name) = ("text", named(&[4, 2, 3])),
+        "AXStaticText" => (kind, name) = ("text", named(&[4, 2, 3])),
         "AXRow" | "AXCell" => (kind, name) = ("item", named(&[2, 3])),
         "AXScrollBar" | "AXSplitter" | "AXMenuBar" | "AXGrowArea" | "AXValueIndicator" | "AXMenu" if inside != "AXWindow" && role != "AXMenu" => return,
         _ => {}
@@ -266,13 +281,15 @@ fn walk(e: &El, names: &CFArray<CFString>, view: &Rect, deep: u32, inside: &str,
         }
     }
     // the words inside a button, link or row are already its name
-    if matches!(kind, "button" | "link" | "tab" | "text" | "checkbox" | "dropdown" | "slider" | "menu item") || kind.ends_with("field") {
+    if matches!(kind, "button" | "link" | "title" | "tab" | "text" | "checkbox" | "dropdown" | "slider" | "menu item") || kind.ends_with("field") {
         return;
     }
     let simple_row = role == "AXRow" || (kind == "item" && role != "AXRow");
+    let child_inside = if inside == "AXHeading" { "AXHeading" } else { role.as_str() };
+    let child_toolbar = in_toolbar || role == "AXToolbar";
     for k in &kids {
         let before = f.items.len();
-        walk(k, names, view, deep + 1, &role, until, f);
+        walk(k, names, view, deep + 1, child_inside, child_toolbar, until, f);
         if simple_row {
             // in a row, keep what can be pressed and leave out its plain words
             let mut i = before;
@@ -325,16 +342,1028 @@ fn menu_items(app: &El, until: Instant) -> Vec<(String, El)> {
     }
     all
 }
-fn installed() -> Vec<String> {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let mut all: Vec<String> = ["/Applications", "/System/Applications", "/System/Applications/Utilities", "/Applications/Utilities", &format!("{home}/Applications")]
+// ---------- installed apps ----------
+
+/// How often the cached app registry is refreshed in the background while the
+/// person uses Swooplet. A lookup that misses refreshes at once.
+const APP_REFRESH_EVERY: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Plist {
+    Str(String),
+    Bool(bool),
+    Int(i64),
+    Array(Vec<Plist>),
+    Dict(HashMap<String, Plist>),
+    Other,
+}
+impl Plist {
+    fn dict(&self) -> Option<&HashMap<String, Plist>> {
+        match self {
+            Plist::Dict(d) => Some(d),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AppDraft {
+    bundle_id: Option<String>,
+    names: Vec<String>,
+    description: String,
+    keywords: Vec<String>,
+    categories: Vec<String>,
+    handles: Vec<String>,
+    launch: String,
+    source: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RunningAppInfo {
+    pid: i32,
+    name: Option<String>,
+    bundle_id: Option<String>,
+    path: Option<String>,
+    windows: usize,
+    visible: bool,
+}
+
+struct RegistryCache {
+    entries: Vec<AppEntry>,
+    scanned_at: Option<Instant>,
+}
+
+fn dict_str<'a>(dict: &'a HashMap<String, Plist>, key: &str) -> Option<&'a str> {
+    match dict.get(key) {
+        Some(Plist::Str(s)) => {
+            let t = s.trim();
+            (!t.is_empty()).then_some(t)
+        }
+        _ => None,
+    }
+}
+
+fn dict_string_list(dict: &HashMap<String, Plist>, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    match dict.get(key) {
+        Some(Plist::Str(s)) => {
+            for part in s.split(',') {
+                let p = part.trim();
+                if !p.is_empty() {
+                    out.push(p.to_string());
+                }
+            }
+        }
+        Some(Plist::Array(items)) => {
+            for item in items {
+                if let Plist::Str(s) = item {
+                    let p = s.trim();
+                    if !p.is_empty() {
+                        out.push(p.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn dict_dicts<'a>(dict: &'a HashMap<String, Plist>, key: &str) -> Vec<&'a HashMap<String, Plist>> {
+    match dict.get(key) {
+        Some(Plist::Array(items)) => items.iter().filter_map(Plist::dict).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn push_unique_ci(list: &mut Vec<String>, value: &str) {
+    let v = value.trim();
+    if v.is_empty() {
+        return;
+    }
+    if !list.iter().any(|x| x.eq_ignore_ascii_case(v)) {
+        list.push(v.to_string());
+    }
+}
+
+fn push_handle(list: &mut Vec<String>, value: &str) {
+    let v = value.trim().trim_end_matches(':').trim().to_ascii_lowercase();
+    if v.is_empty() {
+        return;
+    }
+    if !list.iter().any(|x| x == &v) {
+        list.push(v);
+    }
+}
+
+fn handles_from_dict(dict: &HashMap<String, Plist>) -> Vec<String> {
+    let mut out = Vec::new();
+    for url_type in dict_dicts(dict, "CFBundleURLTypes") {
+        for scheme in dict_string_list(url_type, "CFBundleURLSchemes") {
+            push_handle(&mut out, &scheme);
+        }
+    }
+    for doc_type in dict_dicts(dict, "CFBundleDocumentTypes") {
+        for content_type in dict_string_list(doc_type, "LSItemContentTypes") {
+            push_handle(&mut out, &content_type);
+        }
+        for mime in dict_string_list(doc_type, "CFBundleTypeMIMETypes") {
+            push_handle(&mut out, &mime);
+        }
+    }
+    for key in ["UTExportedTypeDeclarations", "UTImportedTypeDeclarations"] {
+        for decl in dict_dicts(dict, key) {
+            if let Some(id) = dict_str(decl, "UTTypeIdentifier") {
+                push_handle(&mut out, id);
+            }
+        }
+    }
+    out
+}
+
+fn draft_from_plists(info: &Plist, localized: &Plist, launch: &str, source: String) -> AppDraft {
+    let empty = HashMap::new();
+    let info = info.dict().unwrap_or(&empty);
+    let loc = localized.dict().unwrap_or(&empty);
+    let mut names = Vec::new();
+    for key in ["CFBundleDisplayName", "CFBundleName"] {
+        if let Some(v) = dict_str(loc, key) {
+            push_unique_ci(&mut names, v);
+        }
+        if let Some(v) = dict_str(info, key) {
+            push_unique_ci(&mut names, v);
+        }
+    }
+    if let Some(stem) = Path::new(launch).file_stem().and_then(|s| s.to_str()) {
+        push_unique_ci(&mut names, stem);
+    }
+    let bundle_id = dict_str(info, "CFBundleIdentifier").map(str::to_string);
+    let description = dict_str(loc, "CFBundleGetInfoString")
+        .or_else(|| dict_str(info, "CFBundleGetInfoString"))
+        .or_else(|| dict_str(loc, "CFBundleDescription"))
+        .or_else(|| dict_str(info, "CFBundleDescription"))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut keywords = Vec::new();
+    for d in [loc, info] {
+        for keyword in dict_string_list(d, "CFBundleKeywords") {
+            push_unique_ci(&mut keywords, &keyword);
+        }
+    }
+    let mut categories = Vec::new();
+    for d in [loc, info] {
+        if let Some(category) = dict_str(d, "LSApplicationCategoryType") {
+            push_unique_ci(&mut categories, category);
+        }
+    }
+    let handles = handles_from_dict(info);
+    AppDraft {
+        bundle_id,
+        names,
+        description,
+        keywords,
+        categories,
+        handles,
+        launch: normalize_path(launch),
+        source,
+    }
+}
+
+fn plist_from_cf_type(value: &CFType) -> Plist {
+    if let Some(s) = value.downcast::<CFString>() {
+        return Plist::Str(s.to_string());
+    }
+    if let Some(b) = value.downcast::<CFBoolean>() {
+        return Plist::Bool(bool::from(b));
+    }
+    if let Some(n) = value.downcast::<CFNumber>() {
+        return n.to_i64().map(Plist::Int).unwrap_or(Plist::Other);
+    }
+    if let Some(arr) = value.downcast::<CFArray<*const std::ffi::c_void>>() {
+        let items = arr
+            .get_all_values()
+            .into_iter()
+            .map(|ptr| {
+                let item = unsafe { CFType::wrap_under_get_rule(ptr) };
+                plist_from_cf_type(&item)
+            })
+            .collect();
+        return Plist::Array(items);
+    }
+    if let Some(dict) = value.downcast::<CFDictionary<*const std::ffi::c_void, *const std::ffi::c_void>>() {
+        let (keys, vals) = dict.get_keys_and_values();
+        let mut out = HashMap::new();
+        for (k, v) in keys.into_iter().zip(vals.into_iter()) {
+            let key = unsafe { CFType::wrap_under_get_rule(k) };
+            let val = unsafe { CFType::wrap_under_get_rule(v) };
+            if let Some(ks) = key.downcast::<CFString>() {
+                out.insert(ks.to_string(), plist_from_cf_type(&val));
+            }
+        }
+        return Plist::Dict(out);
+    }
+    Plist::Other
+}
+
+fn normalize_launch_path(path: &str) -> String {
+    path.trim().trim_end_matches('/').to_string()
+}
+
+fn normalize_path(s: &str) -> String {
+    let mut raw = s.trim().trim_matches(|c| c == '"' || c == '\'').to_string();
+    if let Some(rest) = raw.strip_prefix("file://localhost") {
+        raw = rest.to_string();
+    } else if let Some(rest) = raw.strip_prefix("file://") {
+        raw = rest.to_string();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            raw = format!("{}/{}", home.trim_end_matches('/'), rest);
+        }
+    }
+    let raw = raw.trim_end_matches('/');
+    if raw.is_empty() {
+        return String::new();
+    }
+    if let Ok(canon) = std::fs::canonicalize(raw) {
+        if let Some(s) = canon.to_str() {
+            return s.trim_end_matches('/').to_string();
+        }
+    }
+    raw.to_string()
+}
+
+fn normalize_path_key(s: &str) -> String {
+    normalize_path(s).to_lowercase()
+}
+
+fn normalize_name(s: &str) -> String {
+    s.trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn looks_like_path(s: &str) -> bool {
+    s.starts_with('/') || s.starts_with("~/") || s.starts_with("file://") || s.contains('/')
+}
+
+fn source_rank(source: &str) -> u8 {
+    match source {
+        "user" => 0,
+        "other" => 1,
+        "system" => 2,
+        "running" => 3,
+        _ => 4,
+    }
+}
+
+fn primary_name(entry: &AppEntry) -> String {
+    entry
+        .names
         .iter()
-        .filter_map(|d| std::fs::read_dir(d).ok())
-        .flat_map(|d| d.flatten().filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".app").map(str::to_string)))
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| Path::new(&entry.launch).file_stem().and_then(|s| s.to_str()).map(str::to_string))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| entry.id.clone())
+}
+
+fn entry_bundle_id(entry: &AppEntry) -> Option<&str> {
+    if entry.id.starts_with("path:") || entry.id.starts_with("run:") {
+        return None;
+    }
+    let base = entry.id.split('@').next().unwrap_or(&entry.id);
+    let base = base.split('#').next().unwrap_or(base);
+    (!base.is_empty()).then_some(base)
+}
+
+fn stable_hash_hex(s: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:08x}", (h ^ (h >> 32)) as u32)
+}
+
+fn draft_identity(draft: &AppDraft) -> String {
+    match draft.bundle_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => format!("id:{}", id.to_lowercase()),
+        None => format!("path:{}", draft.launch.to_lowercase()),
+    }
+}
+
+fn merge_draft(into: &mut AppDraft, from: AppDraft) {
+    for n in from.names {
+        push_unique_ci(&mut into.names, &n);
+    }
+    if into.description.is_empty() {
+        into.description = from.description;
+    }
+    for k in from.keywords {
+        push_unique_ci(&mut into.keywords, &k);
+    }
+    for c in from.categories {
+        push_unique_ci(&mut into.categories, &c);
+    }
+    for h in from.handles {
+        push_handle(&mut into.handles, &h);
+    }
+}
+
+/// Collapse duplicate copies of the same bundle at the same path and give
+/// duplicate bundle ids from different paths/sources stable unique ids:
+/// normally `bundle-id`, for variants `bundle-id@source` (and `#hash` when
+/// two variants share a source).
+fn finalize_entries(drafts: Vec<AppDraft>) -> Vec<AppEntry> {
+    let mut merged: Vec<AppDraft> = Vec::new();
+    for mut draft in drafts {
+        draft.launch = normalize_launch_path(&draft.launch);
+        if draft.launch.is_empty() {
+            continue;
+        }
+        let identity = draft_identity(&draft);
+        let path_key = draft.launch.to_lowercase();
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|d| draft_identity(d) == identity && d.launch.to_lowercase() == path_key)
+        {
+            merge_draft(existing, draft);
+        } else {
+            merged.push(draft);
+        }
+    }
+    let mut groups: BTreeMap<String, Vec<AppDraft>> = BTreeMap::new();
+    for draft in merged {
+        groups.entry(draft_identity(&draft)).or_default().push(draft);
+    }
+    let mut used: HashSet<String> = HashSet::new();
+    let mut entries = Vec::new();
+    for (_identity, mut variants) in groups {
+        variants.sort_by(|a, b| (a.source.clone(), a.launch.to_lowercase()).cmp(&(b.source.clone(), b.launch.to_lowercase())));
+        let multi = variants.len() > 1;
+        let mut source_counts: HashMap<String, usize> = HashMap::new();
+        for v in &variants {
+            *source_counts.entry(v.source.clone()).or_insert(0) += 1;
+        }
+        for draft in variants {
+            let bundle_id = draft.bundle_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let mut id = match bundle_id {
+                Some(bid) if !multi => bid.to_string(),
+                Some(bid) => {
+                    let src = if draft.source.is_empty() { "other" } else { draft.source.as_str() };
+                    if source_counts.get(&draft.source).copied().unwrap_or(0) > 1 {
+                        format!("{bid}@{src}#{}", stable_hash_hex(&draft.launch.to_lowercase()))
+                    } else {
+                        format!("{bid}@{src}")
+                    }
+                }
+                None => format!("path:{}", draft.launch.to_lowercase()),
+            };
+            if !used.insert(id.to_lowercase()) {
+                id = format!("{id}#{}", stable_hash_hex(&format!("{}|{}", id, draft.launch.to_lowercase())));
+                let _ = used.insert(id.to_lowercase());
+            }
+            entries.push(AppEntry {
+                id,
+                names: draft.names,
+                description: draft.description,
+                keywords: draft.keywords,
+                categories: draft.categories,
+                handles: draft.handles,
+                launch: draft.launch,
+                source: draft.source,
+                running: false,
+                windows: 0,
+            });
+        }
+    }
+    entries.sort_by(|a, b| {
+        (source_rank(&a.source), primary_name(a).to_lowercase(), a.id.to_lowercase(), a.launch.to_lowercase())
+            .cmp(&(source_rank(&b.source), primary_name(b).to_lowercase(), b.id.to_lowercase(), b.launch.to_lowercase()))
+    });
+    entries
+}
+
+fn source_for_path(path: &str, home: Option<&str>) -> String {
+    if path.starts_with("/System/") {
+        "system".to_string()
+    } else if let Some(home) = home.map(|h| h.trim_end_matches('/')).filter(|h| !h.is_empty()) {
+        if path == home || path.strip_prefix(home).is_some_and(|rest| rest.starts_with('/')) {
+            "user".to_string()
+        } else {
+            "other".to_string()
+        }
+    } else {
+        "other".to_string()
+    }
+}
+
+fn bundle_info_plist(bundle: &CFBundle) -> Option<Plist> {
+    let raw = unsafe { CFBundleGetInfoDictionary(bundle.as_concrete_TypeRef()) };
+    if raw.is_null() {
+        return None;
+    }
+    let cf = unsafe { CFType::wrap_under_get_rule(raw as CFTypeRef) };
+    Some(plist_from_cf_type(&cf))
+}
+
+fn bundle_id_at_path(path: &str) -> Option<String> {
+    let url = CFURL::from_path(path, true)?;
+    let bundle = CFBundle::new(url)?;
+    let info = bundle_info_plist(&bundle)?;
+    info.dict()
+        .and_then(|d| dict_str(d, "CFBundleIdentifier"))
+        .map(str::to_string)
+}
+
+fn load_draft(path: &str, home: Option<&str>) -> Option<AppDraft> {
+    let url = CFURL::from_path(path, true)?;
+    let bundle = CFBundle::new(url)?;
+    let info = bundle_info_plist(&bundle)?;
+    if info.dict().is_none() {
+        return None;
+    }
+    let raw_local = unsafe { CFBundleGetLocalInfoDictionary(bundle.as_concrete_TypeRef()) };
+    let localized = if raw_local.is_null() {
+        Plist::Dict(HashMap::new())
+    } else {
+        let cf = unsafe { CFType::wrap_under_get_rule(raw_local as CFTypeRef) };
+        plist_from_cf_type(&cf)
+    };
+    let launch = normalize_path(path);
+    let source = source_for_path(&launch, home);
+    Some(draft_from_plists(&info, &localized, &launch, source))
+}
+
+fn own_bundle_info() -> (Option<String>, Option<String>) {
+    let bundle = CFBundle::main_bundle();
+    let id = bundle_info_plist(&bundle)
+        .and_then(|info| {
+            info.dict()
+                .and_then(|d| dict_str(d, "CFBundleIdentifier"))
+                .map(str::to_string)
+        });
+    let path = bundle.path().map(|p| {
+        let s = p.to_string_lossy().into_owned();
+        normalize_path(&s)
+    });
+    (id, path)
+}
+
+fn is_nested_app_path(path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    let parts: Vec<&str> = trimmed.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return true;
+    }
+    parts[..parts.len().saturating_sub(1)]
+        .iter()
+        .any(|p| p.to_ascii_lowercase().ends_with(".app"))
+}
+
+fn spotlight_app_paths() -> Vec<String> {
+    let out = Command::new("/usr/bin/mdfind")
+        .arg("kMDItemContentType == \"com.apple.application-bundle\"")
+        .output();
+    match out {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn collect_apps_under(root: &Path, depth: usize, out: &mut Vec<String>) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = path.is_dir();
+        if name.to_ascii_lowercase().ends_with(".app") {
+            if is_dir {
+                if let Some(p) = path.to_str() {
+                    out.push(p.to_string());
+                }
+            }
+            continue;
+        }
+        if is_dir {
+            collect_apps_under(&path, depth + 1, out);
+        }
+    }
+}
+
+fn application_directory_paths() -> Vec<String> {
+    let fm = NSFileManager::defaultManager();
+    let mut roots = Vec::new();
+    for dir in [
+        NSSearchPathDirectory::AllApplicationsDirectory,
+        NSSearchPathDirectory::ApplicationDirectory,
+        NSSearchPathDirectory::CoreServiceDirectory,
+    ] {
+        for domain in [
+            NSSearchPathDomainMask::UserDomainMask,
+            NSSearchPathDomainMask::LocalDomainMask,
+            NSSearchPathDomainMask::SystemDomainMask,
+        ] {
+            let urls = fm.URLsForDirectory_inDomains(dir, domain);
+            for url in urls.to_vec() {
+                if let Some(p) = url.path() {
+                    let p = p.to_string();
+                    if !p.is_empty() {
+                        roots.push(p);
+                    }
+                }
+            }
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    let mut out = Vec::new();
+    for root in roots {
+        collect_apps_under(Path::new(&root), 0, &mut out);
+    }
+    out
+}
+
+fn discover_apps() -> Vec<AppEntry> {
+    let own = own_bundle_info();
+    let mut candidates = spotlight_app_paths();
+    candidates.extend(application_directory_paths());
+    let mut unique: BTreeMap<String, String> = BTreeMap::new();
+    for raw in candidates {
+        let path = normalize_path(&raw);
+        if path.is_empty() || !path.to_ascii_lowercase().ends_with(".app") || is_nested_app_path(&path) {
+            continue;
+        }
+        if !Path::new(&path).is_dir() {
+            continue;
+        }
+        let key = std::fs::canonicalize(&path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.clone());
+        unique.entry(key).or_insert(path);
+    }
+    let home = std::env::var("HOME").ok();
+    let mut drafts = Vec::new();
+    for path in unique.into_values() {
+        let Some(draft) = load_draft(&path, home.as_deref()) else {
+            continue;
+        };
+        if let Some(id) = draft.bundle_id.as_deref() {
+            if own.0.as_deref().is_some_and(|o| id.eq_ignore_ascii_case(o)) {
+                continue;
+            }
+        }
+        if let Some(own_path) = own.1.as_deref() {
+            if normalize_path_key(own_path) == normalize_path_key(&draft.launch) {
+                continue;
+            }
+        }
+        drafts.push(draft);
+    }
+    finalize_entries(drafts)
+}
+
+fn window_counts() -> HashMap<i32, usize> {
+    use core_graphics::window::*;
+    let Some(all) = copy_window_info(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID) else {
+        return HashMap::new();
+    };
+    let all: CFArray<CFDictionary<CFString, CFType>> = unsafe { CFArray::wrap_under_get_rule(all.as_concrete_TypeRef()) };
+    let of = |d: &CFDictionary<CFString, CFType>, k| {
+        d.find(unsafe { CFString::wrap_under_get_rule(k) })
+            .and_then(|v| v.downcast::<CFNumber>())
+            .and_then(|n| n.to_i64())
+    };
+    let mut counts = HashMap::new();
+    for d in all.iter() {
+        if unsafe { of(&d, kCGWindowLayer) } != Some(0) {
+            continue;
+        }
+        if let Some(pid) = unsafe { of(&d, kCGWindowOwnerPID) } {
+            *counts.entry(pid as i32).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+fn running_infos() -> Vec<RunningAppInfo> {
+    let own = own_bundle_info();
+    let counts = window_counts();
+    let me = std::process::id() as i32;
+    let mut out = Vec::new();
+    for app in NSWorkspace::sharedWorkspace().runningApplications().to_vec() {
+        let pid = app.processIdentifier();
+        if pid == me || app.isTerminated() {
+            continue;
+        }
+        let bundle_id = app
+            .bundleIdentifier()
+            .map(|s| s.to_string())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let path = app
+            .bundleURL()
+            .and_then(|u| u.path())
+            .map(|p| normalize_path(&p.to_string()))
+            .filter(|p| !p.is_empty());
+        if let Some(id) = bundle_id.as_deref() {
+            if own.0.as_deref().is_some_and(|o| id.eq_ignore_ascii_case(o)) {
+                continue;
+            }
+        }
+        if let Some(path) = path.as_deref() {
+            if own.1.as_deref().is_some_and(|o| normalize_path_key(o) == normalize_path_key(path)) {
+                continue;
+            }
+        }
+        let name = app
+            .localizedName()
+            .map(|n| n.to_string())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let windows = counts.get(&pid).copied().unwrap_or(0);
+        let visible = app.activationPolicy() == NSApplicationActivationPolicy::Regular;
+        if name.is_none() && bundle_id.is_none() && path.is_none() {
+            continue;
+        }
+        out.push(RunningAppInfo { pid, name, bundle_id, path, windows, visible });
+    }
+    out
+}
+
+fn running_match_index(entries: &[AppEntry], running: &RunningAppInfo) -> Option<usize> {
+    if let Some(path) = running.path.as_deref() {
+        let key = normalize_path_key(path);
+        if !key.is_empty() {
+            if let Some(i) = entries
+                .iter()
+                .position(|e| !e.launch.trim().is_empty() && normalize_path_key(&e.launch) == key)
+            {
+                return Some(i);
+            }
+        }
+    }
+    if let Some(bid) = running.bundle_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(i) = entries
+            .iter()
+            .position(|e| entry_bundle_id(e).is_some_and(|b| b.eq_ignore_ascii_case(bid)))
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn unique_entry_id(entries: &[AppEntry], base: String) -> String {
+    if !entries.iter().any(|e| e.id.eq_ignore_ascii_case(&base)) {
+        return base;
+    }
+    let mut n = 2;
+    loop {
+        let candidate = format!("{base}@{n}");
+        if !entries.iter().any(|e| e.id.eq_ignore_ascii_case(&candidate)) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn merge_entries(registry: &[AppEntry], running: &[RunningAppInfo]) -> Vec<AppEntry> {
+    let mut entries = registry.to_vec();
+    for r in running {
+        if let Some(i) = running_match_index(&entries, r) {
+            entries[i].running = true;
+            entries[i].windows += r.windows;
+            if let Some(name) = r.name.as_deref() {
+                push_unique_ci(&mut entries[i].names, name);
+            }
+            continue;
+        }
+        if !r.visible {
+            continue;
+        }
+        let Some(name) = r.name.as_deref().filter(|n| !n.trim().is_empty()) else {
+            continue;
+        };
+        let path = r.path.clone().unwrap_or_default();
+        let raw_id = r
+            .bundle_id
+            .clone()
+            .filter(|b| !b.trim().is_empty())
+            .or_else(|| (!path.is_empty()).then(|| format!("path:{}", normalize_path_key(&path))))
+            .unwrap_or_else(|| format!("run:{}", normalize_name(name)));
+        let id = unique_entry_id(&entries, raw_id);
+        let mut names = Vec::new();
+        push_unique_ci(&mut names, name);
+        entries.push(AppEntry {
+            id,
+            names,
+            description: String::new(),
+            keywords: Vec::new(),
+            categories: Vec::new(),
+            handles: Vec::new(),
+            launch: path,
+            source: "running".to_string(),
+            running: true,
+            windows: r.windows,
+        });
+    }
+    entries.sort_by(|a, b| {
+        (
+            !a.running,
+            source_rank(&a.source),
+            primary_name(a).to_lowercase(),
+            a.id.to_lowercase(),
+            a.launch.to_lowercase(),
+        )
+            .cmp(&(
+                !b.running,
+                source_rank(&b.source),
+                primary_name(b).to_lowercase(),
+                b.id.to_lowercase(),
+                b.launch.to_lowercase(),
+            ))
+    });
+    entries
+}
+
+fn compatibility_lists(entries: &[AppEntry]) -> (Vec<String>, Vec<String>) {
+    let mut apps = Vec::new();
+    let mut seen = HashSet::new();
+    for want_running in [true, false] {
+        for entry in entries.iter().filter(|e| e.running == want_running) {
+            let name = primary_name(entry);
+            let key = normalize_name(&name);
+            if !key.is_empty() && seen.insert(key) {
+                apps.push(name);
+            }
+        }
+    }
+    let mut all_names = Vec::new();
+    let mut all_seen = HashSet::new();
+    for entry in entries {
+        let name = primary_name(entry);
+        let key = normalize_name(&name);
+        if !key.is_empty() && all_seen.insert(key) {
+            all_names.push(name);
+        }
+    }
+    all_names.sort_by(|a, b| (a.to_lowercase(), a.clone()).cmp(&(b.to_lowercase(), b.clone())));
+    (apps, all_names)
+}
+
+fn best_match<'a>(matches: &[&'a AppEntry]) -> Option<&'a AppEntry> {
+    matches.iter().copied().min_by_key(|e| {
+        (
+            !e.running,
+            source_rank(&e.source),
+            primary_name(e).to_lowercase(),
+            e.id.to_lowercase(),
+            e.launch.to_lowercase(),
+        )
+    })
+}
+
+/// Resolve an exact stable id, bundle id, normalized launch path, or exact
+/// display/localized name. Id beats path; path beats name.
+fn resolve_entry<'a>(entries: &'a [AppEntry], query: &str) -> Option<&'a AppEntry> {
+    let raw = query.trim().trim_matches(|c| c == '"' || c == '\'');
+    if raw.is_empty() || entries.is_empty() {
+        return None;
+    }
+    if let Some(e) = entries.iter().find(|e| e.id.eq_ignore_ascii_case(raw)) {
+        return Some(e);
+    }
+    let by_bundle: Vec<&AppEntry> = entries
+        .iter()
+        .filter(|e| entry_bundle_id(e).is_some_and(|b| b.eq_ignore_ascii_case(raw)))
         .collect();
-    all.sort();
-    all.dedup();
-    all
+    if !by_bundle.is_empty() {
+        return best_match(&by_bundle);
+    }
+    if looks_like_path(raw) {
+        let q = normalize_path_key(raw);
+        if !q.is_empty() {
+            let exact: Vec<&AppEntry> = entries
+                .iter()
+                .filter(|e| !e.launch.trim().is_empty() && normalize_path_key(&e.launch) == q)
+                .collect();
+            if !exact.is_empty() {
+                return best_match(&exact);
+            }
+            if !q.ends_with(".app") {
+                let with_app = format!("{q}.app");
+                let with_ext: Vec<&AppEntry> = entries
+                    .iter()
+                    .filter(|e| !e.launch.trim().is_empty() && normalize_path_key(&e.launch) == with_app)
+                    .collect();
+                if !with_ext.is_empty() {
+                    return best_match(&with_ext);
+                }
+            }
+        }
+    }
+    let qname = normalize_name(raw);
+    if !qname.is_empty() {
+        let mut keys = vec![qname.clone()];
+        if let Some(base) = qname.strip_suffix(".app") {
+            let base = base.trim();
+            if !base.is_empty() {
+                keys.push(base.to_string());
+            }
+        }
+        let by_name: Vec<&AppEntry> = entries
+            .iter()
+            .filter(|e| {
+                let in_names = e.names.iter().any(|n| {
+                    let nn = normalize_name(n);
+                    keys.iter().any(|k| k == &nn)
+                });
+                if in_names {
+                    return true;
+                }
+                if let Some(stem) = Path::new(&e.launch).file_stem().and_then(|s| s.to_str()) {
+                    let stem = normalize_name(stem);
+                    if !stem.is_empty() && keys.iter().any(|k| k == &stem) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .collect();
+        if !by_name.is_empty() {
+            return best_match(&by_name);
+        }
+    }
+    None
+}
+
+fn direct_path_entry(query: &str) -> Option<AppEntry> {
+    if !looks_like_path(query) {
+        return None;
+    }
+    let mut path = normalize_path(query);
+    if path.is_empty() {
+        return None;
+    }
+    if !path.to_ascii_lowercase().ends_with(".app") {
+        path.push_str(".app");
+    }
+    if !Path::new(&path).is_dir() {
+        return None;
+    }
+    let home = std::env::var("HOME").ok();
+    let draft = load_draft(&path, home.as_deref())?;
+    finalize_entries(vec![draft]).into_iter().next()
+}
+
+fn lookup_in_entries(entries: &[AppEntry], bundle_id: Option<&str>, path: Option<&str>) -> Option<AppEntry> {
+    if let Some(path) = path {
+        let q = normalize_path_key(path);
+        if !q.is_empty() {
+            let matches: Vec<&AppEntry> = entries
+                .iter()
+                .filter(|e| !e.launch.trim().is_empty() && normalize_path_key(&e.launch) == q)
+                .collect();
+            if !matches.is_empty() {
+                return best_match(&matches).cloned();
+            }
+        }
+    }
+    if let Some(bid) = bundle_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let matches: Vec<&AppEntry> = entries
+            .iter()
+            .filter(|e| e.id.eq_ignore_ascii_case(bid) || entry_bundle_id(e).is_some_and(|b| b.eq_ignore_ascii_case(bid)))
+            .collect();
+        if !matches.is_empty() {
+            return best_match(&matches).cloned();
+        }
+    }
+    None
+}
+
+fn normalize_scheme(s: &str) -> Option<String> {
+    let raw = s.trim().trim_matches(|c| c == '"' || c == '\'');
+    let raw = raw.split_once("://").map(|(scheme, _)| scheme).unwrap_or(raw);
+    let raw = raw.trim().trim_end_matches(':');
+    let mut chars = raw.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic() || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+        return None;
+    }
+    Some(raw.to_ascii_lowercase())
+}
+
+#[link(name = "CoreServices", kind = "framework")]
+unsafe extern "C" {
+    fn LSCopyDefaultHandlerForURLScheme(scheme: CFStringRef) -> CFStringRef;
+}
+
+fn launch_services_default_handler(scheme: &str) -> Option<String> {
+    let key = CFString::new(scheme);
+    let ptr = unsafe { LSCopyDefaultHandlerForURLScheme(key.as_concrete_TypeRef()) };
+    if ptr.is_null() {
+        return None;
+    }
+    let id = unsafe { CFString::wrap_under_create_rule(ptr) };
+    let id = id.to_string();
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+fn normalize_running_path(app: &NSRunningApplication) -> Option<String> {
+    app.bundleURL()
+        .and_then(|u| u.path())
+        .map(|p| normalize_path(&p.to_string()))
+        .filter(|p| !p.is_empty())
+}
+
+fn find_running_app(bundle_id: Option<&str>, path: Option<&str>) -> Option<Retained<NSRunningApplication>> {
+    let running = NSWorkspace::sharedWorkspace().runningApplications();
+    let me = std::process::id() as i32;
+    let path_key = path.map(normalize_path_key).filter(|p| !p.is_empty());
+    let mut by_path = Vec::new();
+    let mut by_id = Vec::new();
+    for app in running.to_vec() {
+        if app.processIdentifier() == me || app.isTerminated() {
+            continue;
+        }
+        let app_path = normalize_running_path(&app);
+        let path_hit = path_key
+            .as_deref()
+            .is_some_and(|want| app_path.as_deref().is_some_and(|p| normalize_path_key(p) == want));
+        let id_hit = bundle_id.map(str::trim).is_some_and(|want| {
+            !want.is_empty()
+                && app
+                    .bundleIdentifier()
+                    .is_some_and(|b| b.to_string().eq_ignore_ascii_case(want))
+        });
+        if path_hit {
+            by_path.push(app);
+        } else if id_hit {
+            by_id.push(app);
+        }
+    }
+    let pick = |mut apps: Vec<Retained<NSRunningApplication>>| {
+        apps.sort_by_key(|a| i32::from(a.activationPolicy() != NSApplicationActivationPolicy::Regular));
+        apps.into_iter().next()
+    };
+    pick(by_path).or_else(|| pick(by_id))
+}
+
+/// True when opening the app needs a real launch/reopen request rather than
+/// just activating an existing visible window. A process that is running with
+/// zero on-screen windows (all windows closed, hidden, minimized or on another
+/// Space) must receive the normal open request so it creates or restores one.
+fn needs_open_request(running: bool, visible_windows: usize) -> bool {
+    !running || visible_windows == 0
+}
+
+#[allow(deprecated)]
+fn activate_running(app: &NSRunningApplication, display: &str) -> Result<(), String> {
+    if app.isTerminated() {
+        return Err(format!("{display} does not open"));
+    }
+    let pid = app.processIdentifier();
+    for attempt in 0..2 {
+        if app.isHidden() {
+            let _ = app.unhide();
+        }
+        let _sent = app.activateWithOptions(
+            NSApplicationActivationOptions::ActivateAllWindows | NSApplicationActivationOptions::ActivateIgnoringOtherApps,
+        );
+        let until = Instant::now() + Duration::from_millis(if attempt == 0 { 1000 } else { 1400 });
+        while Instant::now() < until {
+            if app.isTerminated() {
+                return Err(format!("{display} does not open"));
+            }
+            if app.isActive()
+                || NSWorkspace::sharedWorkspace()
+                    .frontmostApplication()
+                    .is_some_and(|f| f.processIdentifier() == pid)
+            {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+    Err(format!("{display} did not come to the front"))
 }
 
 // ---------- keyboard and mouse ----------
@@ -351,7 +1380,6 @@ fn post(e: &CGEvent) {
 }
 /// The number of the topmost normal window of an app, which clicks sent to it need.
 fn window_number(pid: i32) -> i64 {
-    use core_foundation::dictionary::CFDictionary;
     use core_graphics::window::*;
     let Some(all) = copy_window_info(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID) else { return 0 };
     let all: CFArray<CFDictionary<CFString, CFType>> = unsafe { CFArray::wrap_under_get_rule(all.as_concrete_TypeRef()) };
@@ -398,7 +1426,7 @@ fn press(keys: &str) -> Result<(), String> {
     Ok(())
 }
 /// Types any letters in any language, a few at a time.
-/// `by`: how many letters at once. Apps without a text field, such as the calculator, only take the first letter of each piece.
+/// `by`: how many letters at once. Apps without a text field only take the first letter of each piece.
 fn type_text(t: &str, soft: bool, by: usize) -> Result<(), String> {
     for (i, line) in t.split('\n').enumerate() {
         if i > 0 {
@@ -458,7 +1486,8 @@ pub struct Native {
     app: AppHandle,
     places: RefCell<Vec<(El, Rect)>>,
     menus: RefCell<HashMap<i32, (Instant, Vec<(String, El)>)>>,
-    all: Vec<String>,
+    apps: Arc<Mutex<RegistryCache>>,
+    scanning: Arc<AtomicBool>,
     beside: Cell<bool>,
     busy: Cell<bool>,
     /// the app that a task beside the person works in
@@ -562,7 +1591,122 @@ pub fn glance(want: &str) -> Result<Vec<u8>, String> {
 
 impl Native {
     pub fn new(app: AppHandle) -> Self {
-        Native { app, places: RefCell::default(), menus: RefCell::default(), all: installed(), beside: Cell::default(), busy: Cell::default(), stay: Cell::default(), rest: Cell::default() }
+        let native = Native {
+            app,
+            places: RefCell::default(),
+            menus: RefCell::default(),
+            apps: Arc::new(Mutex::new(RegistryCache { entries: Vec::new(), scanned_at: None })),
+            scanning: Arc::new(AtomicBool::new(false)),
+            beside: Cell::default(),
+            busy: Cell::default(),
+            stay: Cell::default(),
+            rest: Cell::default(),
+        };
+        native.kick_refresh();
+        native
+    }
+    /// Rebuilds the installed-app registry now (a lookup that misses also does this).
+    pub fn refresh_apps(&self) {
+        let entries = discover_apps();
+        if let Ok(mut cache) = self.apps.lock() {
+            cache.entries = entries;
+            cache.scanned_at = Some(Instant::now());
+        }
+    }
+    fn kick_refresh(&self) {
+        if self.scanning.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let apps = Arc::clone(&self.apps);
+        let scanning = Arc::clone(&self.scanning);
+        std::thread::spawn(move || {
+            let entries = discover_apps();
+            if let Ok(mut cache) = apps.lock() {
+                cache.entries = entries;
+                cache.scanned_at = Some(Instant::now());
+            }
+            scanning.store(false, Ordering::Release);
+        });
+    }
+    fn maybe_refresh_apps(&self) {
+        let stale = self
+            .apps
+            .lock()
+            .map(|c| c.scanned_at.is_none_or(|t| t.elapsed() >= APP_REFRESH_EVERY))
+            .unwrap_or(true);
+        if stale {
+            self.kick_refresh();
+        }
+    }
+    fn registry_snapshot(&self) -> Vec<AppEntry> {
+        self.apps.lock().map(|c| c.entries.clone()).unwrap_or_default()
+    }
+    fn resolve_query(&self, query: &str) -> Option<AppEntry> {
+        let registry = self.registry_snapshot();
+        let running = running_infos();
+        let entries = merge_entries(&registry, &running);
+        resolve_entry(&entries, query).cloned()
+    }
+    fn resolve_target(&self, query: &str) -> Option<AppEntry> {
+        if let Some(entry) = self.resolve_query(query) {
+            return Some(entry);
+        }
+        self.refresh_apps();
+        if let Some(entry) = self.resolve_query(query) {
+            return Some(entry);
+        }
+        direct_path_entry(query)
+    }
+    fn resolve_registered(&self, bundle_id: Option<&str>, path: Option<&str>) -> Option<AppEntry> {
+        let registry = self.registry_snapshot();
+        let running = running_infos();
+        let entries = merge_entries(&registry, &running);
+        if let Some(entry) = lookup_in_entries(&entries, bundle_id, path) {
+            return Some(entry);
+        }
+        self.refresh_apps();
+        let registry = self.registry_snapshot();
+        let running = running_infos();
+        let entries = merge_entries(&registry, &running);
+        if let Some(entry) = lookup_in_entries(&entries, bundle_id, path) {
+            return Some(entry);
+        }
+        if let Some(p) = path {
+            if let Some(entry) = direct_path_entry(p) {
+                let matches_id = bundle_id.is_none_or(|bid| {
+                    entry.id.eq_ignore_ascii_case(bid)
+                        || entry_bundle_id(&entry).is_some_and(|b| b.eq_ignore_ascii_case(bid))
+                });
+                if matches_id {
+                    return Some(entry);
+                }
+            }
+        }
+        None
+    }
+    /// The default handler for `scheme`, as a registry id, if it is a known app.
+    pub fn default_handler(&self, scheme: &str) -> Option<String> {
+        let scheme = normalize_scheme(scheme)?;
+        let bundle_id = launch_services_default_handler(&scheme)?;
+        let registry = self.registry_snapshot();
+        lookup_in_entries(&registry, Some(&bundle_id), None).map(|entry| entry.id)
+    }
+    /// Opens an address with the system default handler, reusing its existing instance/window.
+    pub fn open_url(&self, url: &str) -> Result<(), String> {
+        let url = url.trim();
+        if url.is_empty() {
+            return Err("No address to open".to_string());
+        }
+        let parsed = NSURL::URLWithString(&NSString::from_str(url));
+        if !parsed.as_ref().and_then(|u| u.scheme()).is_some_and(|s| !s.to_string().trim().is_empty()) {
+            return Err("That is not an address".to_string());
+        }
+        let ok = Command::new("/usr/bin/open").arg(url).status().is_ok_and(|s| s.success());
+        if ok {
+            Ok(())
+        } else {
+            Err("The address did not open".to_string())
+        }
     }
     /// A task begins. `beside`: stay in this app and leave the person's mouse, keyboard and front app alone.
     pub fn begin(&self, beside: bool) {
@@ -586,17 +1730,90 @@ impl Native {
     }
     /// Opens an app behind the person's window and goes on in it.
     fn open_beside(&self, name: &str) -> Result<(), String> {
-        let ok = Command::new("/usr/bin/open").args(["-g", "-a", name]).status().is_ok_and(|s| s.success());
-        let until = Instant::now() + Duration::from_secs(if ok { 15 } else { 0 });
-        while Instant::now() < until {
-            let all = NSWorkspace::sharedWorkspace().runningApplications();
-            if let Some(a) = all.iter().find(|a| a.localizedName().is_some_and(|n| n.to_string() == name) || a.bundleURL().and_then(|u| u.lastPathComponent()).is_some_and(|n| n.to_string() == format!("{name}.app"))) {
-                self.stay.set(Some(a.processIdentifier()));
-                return Ok(());
+        self.open_app(name, true)
+    }
+    /// Opens an app, reusing and focusing an existing instance/window when one
+    /// is running instead of spawning a duplicate. `beside` leaves it behind the
+    /// person's front app and makes it the task's target. No profile/data-dir
+    /// arguments are ever added, and the current session environment is kept.
+    fn open_app(&self, name: &str, beside: bool) -> Result<(), String> {
+        let entry = self.resolve_target(name).ok_or_else(|| format!("{name} does not open"))?;
+        let display = primary_name(&entry);
+        let bundle_id = entry_bundle_id(&entry).map(str::to_string);
+        let path = (!entry.launch.trim().is_empty()).then(|| entry.launch.clone());
+        if let Some(app) = find_running_app(bundle_id.as_deref(), path.as_deref()) {
+            if app.isTerminated() {
+                return Err(format!("{display} does not open"));
             }
-            std::thread::sleep(Duration::from_millis(60));
+            let visible = window_counts()
+                .get(&app.processIdentifier())
+                .copied()
+                .unwrap_or(0);
+            if !needs_open_request(true, visible) {
+                if beside {
+                    self.stay.set(Some(app.processIdentifier()));
+                    return Ok(());
+                }
+                return activate_running(&app, &display);
+            }
+            if beside {
+                self.stay.set(Some(app.processIdentifier()));
+            }
+            // Running with no visible window (for example, every window was
+            // closed while the process stayed alive): send the normal open
+            // request so the app creates or restores a window instead of only
+            // becoming the active application with nothing on screen.
         }
-        Err(format!("{name} does not open"))
+        let launch_path = path.as_deref().filter(|p| Path::new(p).exists()).map(str::to_string);
+        let mut cmd = Command::new("/usr/bin/open");
+        if beside {
+            cmd.arg("-g");
+        }
+        match (launch_path.as_deref(), bundle_id.as_deref()) {
+            (Some(p), _) => {
+                cmd.arg(p);
+            }
+            (None, Some(b)) => {
+                cmd.arg("-b").arg(b);
+            }
+            _ => return Err(format!("{display} does not open")),
+        }
+        let ok = cmd.status().is_ok_and(|s| s.success());
+        if !ok {
+            return Err(format!("{display} does not open"));
+        }
+        let until = Instant::now() + Duration::from_secs(if beside { 15 } else { 10 });
+        let mut launched = None;
+        while Instant::now() < until {
+            if let Some(app) = find_running_app(bundle_id.as_deref(), path.as_deref()) {
+                if !app.isTerminated() {
+                    launched = Some(app);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        let app = launched.ok_or_else(|| format!("{display} does not open"))?;
+        if beside {
+            self.stay.set(Some(app.processIdentifier()));
+            return Ok(());
+        }
+        let pid = app.processIdentifier();
+        // The open request returns as soon as LaunchServices accepts it. Wait
+        // long enough for a window to actually exist (Safari may take a moment
+        // to restore or create one), then explicitly bring the app to the
+        // front so the person really sees it.
+        let until = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < until {
+            if app.isTerminated() || window_counts().get(&pid).copied().unwrap_or(0) > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        if app.isTerminated() {
+            return Err(format!("{display} does not open"));
+        }
+        activate_running(&app, &display)
     }
     pub fn platform(&self) -> Platform {
         Platform::Mac
@@ -626,16 +1843,12 @@ impl Native {
         let d = CGDisplay::main();
         let b = d.bounds();
         let scale = d.display_mode().map(|m| m.pixel_width() as f64 / m.width().max(1) as f64).unwrap_or(1.0);
-        let running = NSWorkspace::sharedWorkspace().runningApplications();
-        let mut apps: Vec<String> = running.iter().filter(|a| a.activationPolicy() == NSApplicationActivationPolicy::Regular).filter_map(|a| a.localizedName()).map(|n| n.to_string()).collect();
-        // Add what is really installed (discovered from disk), never a fixed
-        // app/site name list: closed apps can still be chosen by the model.
-        for app in &self.all {
-            if !apps.iter().any(|a| a == app) {
-                apps.push(app.clone());
-            }
-        }
-        let mut s = Screen { apps, all_apps: self.all.clone(), size: (b.size.width, b.size.height), scale, ..Default::default() };
+        self.maybe_refresh_apps();
+        let registry = self.registry_snapshot();
+        let running = running_infos();
+        let entries = merge_entries(&registry, &running);
+        let (apps, all_apps) = compatibility_lists(&entries);
+        let mut s = Screen { apps, all_apps, app_entries: entries, size: (b.size.width, b.size.height), scale, ..Default::default() };
         self.places.borrow_mut().clear();
         let Some(f) = self.target().filter(|_| permissions().0) else { return Some(s) };
         s.app = f.localizedName().map(|n| n.to_string()).unwrap_or_default();
@@ -688,10 +1901,7 @@ impl Native {
     fn do_it(&self, a: &Act) -> Result<(), String> {
         match a {
             Act::Open(name) if self.busy.get() => self.open_beside(name),
-            Act::Open(name) => {
-                let ok = Command::new("/usr/bin/open").args(["-a", name]).status().is_ok_and(|s| s.success());
-                if ok { Ok(()) } else { Err(format!("{name} does not open")) }
-            }
+            Act::Open(name) => self.open_app(name, false),
             Act::Menu(path) => {
                 let pid = self.target().ok_or("No app is open")?.processIdentifier();
                 let item = self.menus.borrow().get(&pid).and_then(|m| m.1.iter().find(|x| swooplet_brain::words::tidy(&x.0) == *path).map(|x| x.1.clone()));
@@ -896,7 +2106,7 @@ impl Native {
                 let left = if what == "right" { x + wide - half } else { x };
                 w.set("AXPosition", &point_value(left, y));
                 let sized = w.can_set("AXSize") && w.set("AXSize", &size_value(half, high));
-                // a window that keeps its size, such as the calculator, goes to that side as it is
+                // a window that keeps its size goes to that side as it is
                 let left = if what == "right" { x + wide - w.rect().map_or(half, |r| r.w.min(wide)) } else { left };
                 let moved = w.set("AXPosition", &point_value(left, y)); // some apps move when they change size
                 if sized || (moved && what != "full") { Ok(()) } else { Err("This window does not change its size".into()) }
@@ -939,7 +2149,8 @@ pub mod film {
     use objc2_foundation::{NSArray, NSError, NSString, NSURL};
     use objc2_screen_capture_kit::*;
     use std::cell::RefCell;
-    use std::sync::mpsc::channel;
+    use std::sync::mpsc::{Sender, channel};
+    use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
 
     define_class!(
@@ -964,8 +2175,48 @@ pub mod film {
     );
     thread_local!(static NOW: RefCell<Option<(Retained<SCStream>, Retained<SCRecordingOutput>, Retained<Teller>)>> = const { RefCell::new(None) });
 
+    enum Cmd {
+        Start(String, Sender<Result<(), String>>),
+        Stop(Sender<()>),
+    }
+    static TX: OnceLock<Mutex<Sender<Cmd>>> = OnceLock::new();
+
+    /// SCStream and its thread-local state must start and stop on one dedicated
+    /// thread so the work thread can stay free for tasks while filming.
+    fn worker() -> &'static Mutex<Sender<Cmd>> {
+        TX.get_or_init(|| {
+            let (tx, rx) = channel::<Cmd>();
+            std::thread::spawn(move || {
+                for cmd in rx {
+                    match cmd {
+                        Cmd::Start(file, reply) => {
+                            let r = start_here(&file);
+                            let _ = reply.send(r);
+                        }
+                        Cmd::Stop(reply) => {
+                            stop_here();
+                            let _ = reply.send(());
+                        }
+                    }
+                }
+            });
+            Mutex::new(tx)
+        })
+    }
     /// Films the main screen and the Mac's sound, with Swooplet itself on it.
     pub fn start(file: &str) -> Result<(), String> {
+        let (tx, rx) = channel();
+        worker().lock().map_err(|e| e.to_string())?.send(Cmd::Start(file.to_string(), tx)).map_err(|e| e.to_string())?;
+        rx.recv_timeout(Duration::from_secs(12)).map_err(|_| "the screen did not answer".to_string())?
+    }
+    pub fn stop() {
+        let (tx, rx) = channel();
+        if let Ok(w) = worker().lock() {
+            let _ = w.send(Cmd::Stop(tx));
+            let _ = rx.recv_timeout(Duration::from_secs(10));
+        }
+    }
+    fn start_here(file: &str) -> Result<(), String> {
         if NOW.with_borrow(|n| n.is_some()) {
             return Err("already filming".into());
         }
@@ -977,7 +2228,7 @@ pub mod film {
             let _ = tx.send(d.map(|d| unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &d, &NSArray::new()) }).ok_or("no screen to film".into()));
         });
         unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&found) };
-        let filter = rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "the screen did not answer")??;
+        let filter = rx.recv_timeout(Duration::from_secs(8)).map_err(|_| "the screen did not answer")??;
         let (w, h) = main.display_mode().map(|m| (m.pixel_width() as usize, m.pixel_height() as usize)).ok_or("the screen has no size")?;
         unsafe {
             let o = SCStreamConfiguration::new();
@@ -997,14 +2248,14 @@ pub mod film {
                 let _ = tx.send(e.as_ref().map(|e| e.localizedDescription().to_string()));
             });
             stream.startCaptureWithCompletionHandler(Some(&begun));
-            if let Some(e) = rx.recv_timeout(Duration::from_secs(8)).map_err(|_| "filming did not begin")? {
+            if let Some(e) = rx.recv_timeout(Duration::from_secs(10)).map_err(|_| "filming did not begin")? {
                 return Err(e);
             }
             NOW.set(Some((stream, out, teller)));
         }
         Ok(())
     }
-    pub fn stop() {
+    fn stop_here() {
         if let Some((stream, _out, _teller)) = NOW.take() {
             let (tx, rx) = channel::<()>();
             let ended = RcBlock::new(move |_: *mut NSError| {
@@ -1012,7 +2263,283 @@ pub mod film {
             });
             unsafe { stream.stopCaptureWithCompletionHandler(Some(&ended)) };
             let _ = rx.recv_timeout(Duration::from_secs(8));
-            std::thread::sleep(Duration::from_millis(600)); // the file is closed a moment later
+            std::thread::sleep(Duration::from_millis(900)); // the file is closed a moment later
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &str) -> Plist {
+        Plist::Str(v.to_string())
+    }
+    fn arr(items: Vec<Plist>) -> Plist {
+        Plist::Array(items)
+    }
+    fn dict(entries: Vec<(&str, Plist)>) -> Plist {
+        Plist::Dict(entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    }
+
+    fn draft(bundle_id: &str, name: &str, launch: &str, source: &str) -> AppDraft {
+        AppDraft {
+            bundle_id: Some(bundle_id.to_string()),
+            names: vec![name.to_string()],
+            description: String::new(),
+            keywords: Vec::new(),
+            categories: Vec::new(),
+            handles: Vec::new(),
+            launch: launch.to_string(),
+            source: source.to_string(),
+        }
+    }
+
+    fn entry(id: &str, name: &str, launch: &str, source: &str, running: bool) -> AppEntry {
+        AppEntry {
+            id: id.to_string(),
+            names: vec![name.to_string()],
+            description: String::new(),
+            keywords: Vec::new(),
+            categories: Vec::new(),
+            handles: Vec::new(),
+            launch: launch.to_string(),
+            source: source.to_string(),
+            running,
+            windows: 0,
+        }
+    }
+
+    #[test]
+    fn manifest_parses_info_plist_and_localized_names() {
+        let info = dict(vec![
+            ("CFBundleIdentifier", s("com.example.frobnitz")),
+            ("CFBundleDisplayName", s("Frobnitz")),
+            ("CFBundleName", s("Frobnitz Bundle")),
+            ("CFBundleGetInfoString", s("Take quick memos")),
+            ("CFBundleKeywords", arr(vec![s("writing"), s("outline"), s("Writing")])),
+            ("LSApplicationCategoryType", s("public.app-category.productivity")),
+            (
+                "CFBundleURLTypes",
+                arr(vec![dict(vec![(
+                    "CFBundleURLSchemes",
+                    arr(vec![s("frobnitz"), s("Frobnitz"), s("frobnitz")]),
+                )])]),
+            ),
+            (
+                "CFBundleDocumentTypes",
+                arr(vec![dict(vec![
+                    ("LSItemContentTypes", arr(vec![s("public.plain-text"), s("com.example.orbit-doc")])),
+                    ("CFBundleTypeMIMETypes", arr(vec![s("text/plain")])),
+                ])]),
+            ),
+            (
+                "UTExportedTypeDeclarations",
+                arr(vec![dict(vec![("UTTypeIdentifier", s("com.example.orbit-doc"))])]),
+            ),
+            (
+                "UTImportedTypeDeclarations",
+                arr(vec![dict(vec![("UTTypeIdentifier", s("public.rtf"))])]),
+            ),
+        ]);
+        let localized = dict(vec![
+            ("CFBundleDisplayName", s("Frobnitz Localized")),
+            ("CFBundleGetInfoString", s("Localized quick memos")),
+        ]);
+        let d = draft_from_plists(&info, &localized, "/Applications/Frobnitz.app", "other".to_string());
+        assert_eq!(d.bundle_id.as_deref(), Some("com.example.frobnitz"));
+        assert_eq!(d.names[0], "Frobnitz Localized");
+        assert!(d.names.iter().any(|n| n == "Frobnitz"));
+        assert!(d.names.iter().any(|n| n == "Frobnitz Bundle"));
+        assert_eq!(d.description, "Localized quick memos");
+        assert_eq!(d.keywords, vec!["writing", "outline"]);
+        assert_eq!(d.categories, vec!["public.app-category.productivity"]);
+        assert_eq!(
+            d.handles,
+            vec!["frobnitz", "public.plain-text", "com.example.orbit-doc", "text/plain", "public.rtf"]
+        );
+    }
+
+    #[test]
+    fn manifest_falls_back_to_bundle_stem_and_string_keywords() {
+        let d = draft_from_plists(&Plist::Other, &Plist::Other, "/Applications/Blarglepad.app", "other".to_string());
+        assert_eq!(d.names, vec!["Blarglepad"]);
+        assert!(d.bundle_id.is_none());
+        assert!(d.handles.is_empty());
+        let info = dict(vec![("CFBundleKeywords", s("alpha, beta, Alpha"))]);
+        let d = draft_from_plists(&info, &Plist::Other, "/Applications/Blarglepad.app", "other".to_string());
+        assert_eq!(d.keywords, vec!["alpha", "beta"]);
+    }
+
+    #[test]
+    fn dedupe_by_bundle_id_keeps_variants_separate() {
+        let one = finalize_entries(vec![
+            draft("com.example.frobnitz", "Frobnitz", "/Applications/Frobnitz.app", "other"),
+            draft("com.example.frobnitz", "Frobnitz Alt", "/Applications/Frobnitz.app/", "other"),
+        ]);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].id, "com.example.frobnitz");
+        assert_eq!(one[0].names, vec!["Frobnitz", "Frobnitz Alt"]);
+
+        let variants = finalize_entries(vec![
+            draft("com.example.frobnitz", "Frobnitz", "/Applications/Frobnitz.app", "other"),
+            draft("com.example.frobnitz", "Frobnitz", "/Users/tester/Applications/Frobnitz.app", "user"),
+            draft("com.example.frobnitz", "Frobnitz", "/System/Applications/Frobnitz.app", "system"),
+        ]);
+        assert_eq!(variants.len(), 3);
+        let ids: HashSet<&str> = variants.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            HashSet::from([
+                "com.example.frobnitz@other",
+                "com.example.frobnitz@user",
+                "com.example.frobnitz@system",
+            ])
+        );
+        assert!(variants.iter().all(|e| e.names == vec!["Frobnitz"]));
+
+        let same_source = finalize_entries(vec![
+            draft("com.example.zorp", "Zorp", "/Applications/Zorp.app", "other"),
+            draft("com.example.zorp", "Zorp", "/Volumes/Kit/Zorp.app", "other"),
+        ]);
+        assert_eq!(same_source.len(), 2);
+        assert!(same_source.iter().all(|e| e.id.starts_with("com.example.zorp@other#")));
+        assert_ne!(same_source[0].id, same_source[1].id);
+    }
+
+    #[test]
+    fn running_app_without_visible_windows_needs_open_request() {
+        assert!(needs_open_request(false, 0));
+        assert!(needs_open_request(true, 0));
+        assert!(!needs_open_request(true, 1));
+        assert!(!needs_open_request(true, 3));
+    }
+
+    #[test]
+    fn resolution_prefers_id_then_path_then_name_and_normalizes() {
+        let entries = vec![
+            entry("com.example.frobnitz", "Frobnitz", "/Applications/Frobnitz.app", "other", false),
+            entry("com.example.lumenpad", "Blarglepad", "/System/Applications/Blarglepad.app", "system", false),
+            entry(
+                "com.example.quillboard",
+                "com.example.frobnitz",
+                "/Applications/Zorbletool.app",
+                "other",
+                false,
+            ),
+        ];
+        assert_eq!(resolve_entry(&entries, "com.example.frobnitz").unwrap().id, "com.example.frobnitz");
+        assert_eq!(resolve_entry(&entries, "  frobnitz  ").unwrap().id, "com.example.frobnitz");
+        assert_eq!(resolve_entry(&entries, "Frobnitz.app").unwrap().id, "com.example.frobnitz");
+        assert_eq!(
+            resolve_entry(&entries, "/Applications/Frobnitz.app/").unwrap().id,
+            "com.example.frobnitz"
+        );
+        assert_eq!(
+            resolve_entry(&entries, "file:///Applications/Frobnitz.app").unwrap().id,
+            "com.example.frobnitz"
+        );
+        assert_eq!(resolve_entry(&entries, "BLARGLEPAD").unwrap().id, "com.example.lumenpad");
+        assert_eq!(resolve_entry(&entries, "com.example.lumenpad").unwrap().id, "com.example.lumenpad");
+        assert!(resolve_entry(&entries, "missing app").is_none());
+
+        let path_beats_name = vec![
+            entry("com.example.path", "Path Holder", "/Applications/Frobnitz.app", "other", false),
+            entry(
+                "com.example.name",
+                "/Applications/Frobnitz.app",
+                "/Applications/Blarglepad.app",
+                "other",
+                false,
+            ),
+        ];
+        assert_eq!(
+            resolve_entry(&path_beats_name, "/Applications/Frobnitz.app").unwrap().id,
+            "com.example.path"
+        );
+    }
+
+    #[test]
+    fn variant_ids_resolve_to_exact_then_running_variant() {
+        let variants = vec![
+            entry("com.example.zorp@other", "Zorp", "/Applications/Zorp.app", "other", false),
+            entry("com.example.zorp@user", "Zorp", "/Users/tester/Applications/Zorp.app", "user", true),
+        ];
+        assert_eq!(resolve_entry(&variants, "com.example.zorp@other").unwrap().id, "com.example.zorp@other");
+        assert_eq!(resolve_entry(&variants, "com.example.zorp").unwrap().id, "com.example.zorp@user");
+    }
+
+    #[test]
+    fn scheme_and_source_and_nesting_normalization() {
+        assert_eq!(normalize_scheme(" HTTPS://example.test/path ").as_deref(), Some("https"));
+        assert_eq!(normalize_scheme("mailto:").as_deref(), Some("mailto"));
+        assert_eq!(normalize_scheme("web+orbit").as_deref(), Some("web+orbit"));
+        assert!(normalize_scheme("not a scheme").is_none());
+        assert!(normalize_scheme("").is_none());
+
+        assert_eq!(source_for_path("/System/Applications/Blarglepad.app", Some("/Users/tester")), "system");
+        assert_eq!(source_for_path("/Users/tester/Applications/Frobnitz.app", Some("/Users/tester")), "user");
+        assert_eq!(source_for_path("/Applications/Frobnitz.app", Some("/Users/tester")), "other");
+        assert_eq!(source_for_path("/opt/Desk.app", None), "other");
+
+        assert_eq!(normalize_path("/Applications/Frobnitz.app/"), "/Applications/Frobnitz.app");
+        assert_eq!(normalize_path("file:///Applications/Frobnitz.app"), "/Applications/Frobnitz.app");
+        assert!(!is_nested_app_path("/Applications/Frobnitz.app"));
+        assert!(is_nested_app_path("/Applications/Frobnitz.app/Contents/Library/Helper.app"));
+    }
+
+    #[test]
+    fn running_apps_mark_entries_count_windows_and_add_visible_missing_apps() {
+        let registry = vec![
+            entry("com.example.frobnitz", "Frobnitz", "/Applications/Frobnitz.app", "other", false),
+            entry("com.example.lumenpad", "Blarglepad", "/System/Applications/Blarglepad.app", "system", false),
+        ];
+        let running = vec![
+            RunningAppInfo {
+                pid: 100,
+                name: Some("Frobnitz Localized".into()),
+                bundle_id: Some("com.example.frobnitz".into()),
+                path: Some("/Applications/Frobnitz.app".into()),
+                windows: 2,
+                visible: true,
+            },
+            RunningAppInfo {
+                pid: 101,
+                name: Some("Quuxdraft".into()),
+                bundle_id: Some("com.example.tidaldraft".into()),
+                path: Some("/Volumes/Kit/Quuxdraft.app".into()),
+                windows: 1,
+                visible: true,
+            },
+            RunningAppInfo {
+                pid: 102,
+                name: Some("Quiet Fixture".into()),
+                bundle_id: None,
+                path: None,
+                windows: 0,
+                visible: false,
+            },
+        ];
+        let merged = merge_entries(&registry, &running);
+        assert_eq!(merged.len(), 3);
+        let orbit = merged.iter().find(|e| e.id == "com.example.frobnitz").unwrap();
+        assert!(orbit.running);
+        assert_eq!(orbit.windows, 2);
+        assert!(orbit.names.iter().any(|n| n == "Frobnitz Localized"));
+        assert!(!merged.iter().find(|e| e.id == "com.example.lumenpad").unwrap().running);
+        let tidal = merged.iter().find(|e| e.id == "com.example.tidaldraft").unwrap();
+        assert!(tidal.running);
+        assert_eq!(tidal.windows, 1);
+        assert_eq!(tidal.source, "running");
+        assert!(merged.iter().all(|e| e.names != vec!["Quiet Fixture"]));
+        assert_eq!(
+            resolve_entry(&merged, "frobnitz localized").unwrap().id,
+            "com.example.frobnitz"
+        );
+        let (apps, all_apps) = compatibility_lists(&merged);
+        assert_eq!(apps[0], "Frobnitz");
+        assert!(apps.iter().any(|n| n == "Quuxdraft"));
+        assert!(all_apps.contains(&"Frobnitz".to_string()));
+        assert!(all_apps.contains(&"Blarglepad".to_string()));
     }
 }

@@ -34,6 +34,11 @@ The demo was filmed in one take and at real speed on a Mac mini M1 with 8 GB. Th
 
 On Windows you can already use the model in your own programs. [Three steps on the model page](https://huggingface.co/kareemgameel/Swooplet-Omni-2B#how-to-use-it), the same for every system.
 
+### Known limitations
+
+- **Linux, Wayland: support is coming soon.** There Swooplet still talks, listens, opens programs and remembers, but it cannot yet see the screen or use the mouse and keyboard — and until that support ships it says so plainly instead of half-working. For full control today, log in with an **X11 session**: at the login screen, open the session menu (usually a gear icon) and pick the X11 or Xorg session. Settings → System & permission check shows the state of everything, live.
+- Mac: spoken commands were tested with computer voices only, not yet with real people.
+
 ## What you can say
 
 | You want to | Say or type |
@@ -110,7 +115,7 @@ Then start **Swooplet** from your apps. On first start it pulls one quantization
 | Memory | about 3 GB free |
 | Disk | about 1.5 GB |
 | Graphics chip | not needed, but much faster with one (Vulkan) |
-| Desktop | tested on X11. Wayland is built in but not tested yet, and asks for permission once |
+| Desktop | tested on X11. [Wayland support is coming soon](#known-limitations) — use an X11 session today |
 
 ## Choose your model
 
@@ -138,7 +143,7 @@ On by default; switch it off in the settings. Swooplet answers questions about t
 |---|---|
 | Linux, X11 | Swooplet gets its own second mouse pointer and keyboard |
 | Mac | clicks and keys are sent straight to the app. Not tested yet |
-| Linux, Wayland | only what apps allow without a mouse, because Wayland has just one. Not tested yet |
+| Linux, Wayland | only what apps allow without a mouse, because Wayland has just one. Seeing the screen and the mouse wait for [Wayland support](#known-limitations) |
 
 Good to know: it shares your clipboard, and it never clicks where your own window is in front. Then it tells you instead.
 

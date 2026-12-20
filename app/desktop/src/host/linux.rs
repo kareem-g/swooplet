@@ -133,6 +133,15 @@ impl Native {
     pub fn settle(&self, go: &dyn Fn() -> bool) {
         self.linux.settle(go)
     }
+    pub fn default_handler(&self, scheme: &str) -> Option<String> {
+        self.linux.default_handler(scheme)
+    }
+    pub fn open_url(&self, url: &str) -> Result<(), String> {
+        self.linux.open_url(url)
+    }
+    pub fn refresh_apps(&self) {
+        self.linux.refresh_apps()
+    }
 }
 pub fn choose_display(want: &str) {
     swooplet_linux::choose_display(want);

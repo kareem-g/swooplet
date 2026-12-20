@@ -2,7 +2,7 @@
 """Local Kokoro TTS bridge for Swooplet (CPU, no cloud inference after first download).
 
 usage: tts.py TEXT_FILE OUT_WAV
-Uses the af_heart voice preset from hexgrad/Kokoro-82M. Model files are cached
+Uses the bf_emma voice preset from hexgrad/Kokoro-82M. Model files are cached
 under SWOOPLET_KOKORO_HF (inside Swooplet's app data folder).
 """
 import os, sys
@@ -41,7 +41,7 @@ sample_rate = 24000
 pipeline = KPipeline(lang_code="a", repo_id="hexgrad/Kokoro-82M")
 chunks = []
 # split on paragraphs/newlines so long answers are synthesized naturally
-for _gs, _ps, audio in pipeline(text, voice="af_heart", speed=1.0, split_pattern=r"\n+"):
+for _gs, _ps, audio in pipeline(text, voice="bf_emma", speed=1.0, split_pattern=r"\n+"):
     if hasattr(audio, "detach"):
         audio = audio.detach().cpu().numpy()
     chunks.append(np.asarray(audio, dtype=np.float32))

@@ -142,6 +142,17 @@ fn title_key(s: &str) -> String {
     plain.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
+/// Does the accessibility bus answer? Asked on a throwaway thread so a desktop
+/// without one cannot hold up the system check; no answer within a few seconds
+/// counts as no.
+pub fn ready() -> bool {
+    let (s, r) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = s.send(Ax::new().is_ok());
+    });
+    r.recv_timeout(std::time::Duration::from_secs(3)).unwrap_or(false)
+}
+
 impl Ax {
     pub fn new() -> Result<Ax, String> {
         zbus::block_on(async {

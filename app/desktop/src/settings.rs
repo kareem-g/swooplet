@@ -33,7 +33,7 @@ pub struct Settings {
     pub sounds: bool,
     /// listen as soon as the popup opens
     pub listen: bool,
-    /// speak answers back with the local Kokoro voice (af_heart)
+    /// speak answers back with the local Kokoro voice (bf_emma)
     #[serde(default = "yes")]
     pub speak: bool,
     /// a phone that has scanned the code can send commands
@@ -58,7 +58,7 @@ pub struct Settings {
     /// "stable" | "beta"
     pub update_channel: String,
     /// optional open-source decision model for classification:
-    /// "" (built-in own classifier) | "laya" | "nanojev" | "openai"
+    /// "" (built-in own classifier) | "laya" | "julia" | "nanojev" | "openai"
     pub classifier: String,
     /// local server address for the chosen classifier
     pub classifier_url: String,
@@ -135,7 +135,7 @@ impl Settings {
     /// (`SWOOPLET_CLASSIFIER_KEY`), never from the plain settings file.
     pub fn classifier(&self) -> Option<std::sync::Arc<dyn swooplet_brain::decide::Decider + Send + Sync>> {
         use std::sync::Arc;
-        use swooplet_brain::decide::{LayaDecider, NanoJevDecider, OpenModelDecider};
+        use swooplet_brain::decide::{JuliaDecider, LayaDecider, NanoJevDecider, OpenModelDecider};
         let kind = self.classifier.trim().to_lowercase();
         let url = self.classifier_url.trim();
         if url.is_empty() {
@@ -145,6 +145,11 @@ impl Settings {
         match kind.as_str() {
             "laya" => {
                 let mut d = LayaDecider::new(url, &self.classifier_model, &key);
+                d.enabled = true;
+                Some(Arc::new(d))
+            }
+            "julia" | "julia-1" => {
+                let mut d = JuliaDecider::new(url, &key);
                 d.enabled = true;
                 Some(Arc::new(d))
             }

@@ -1,4 +1,4 @@
-//! Local speak-back using Kokoro TTS (af_heart voice preset).
+//! Local speak-back using Kokoro TTS (bf_emma voice preset).
 //! The Python runtime and model live in Swooplet's data folder; speech is
 //! synthesized locally and played by the system audio player.
 use std::io::{BufRead, BufReader, Write};
@@ -200,10 +200,15 @@ fn wav_seconds_of(b: &[u8]) -> Option<f64> {
     None
 }
 
+/// Is the voice on this computer? The marker is left when its runtime was set up.
+pub fn voice_ready(app: &AppHandle) -> bool {
+    let root = crate::local_models::root(app);
+    root.join("kokoro.ok").exists() && python_path(app).exists()
+}
+
 /// Starts the persistent Kokoro worker early so the first reply is quick.
 pub fn warm(app: &AppHandle) {
-    let root = crate::local_models::root(app);
-    if !root.join("kokoro.ok").exists() || !python_path(app).exists() {
+    if !voice_ready(app) {
         return;
     }
     if WARMED.swap(true, SeqCst) {
@@ -318,7 +323,7 @@ pub fn say(app: &AppHandle, raw: &str) {
     speak_inner(app, raw, true);
 }
 
-/// Synthesize locally with Kokoro af_heart and send it only to paired phones.
+/// Synthesize locally with Kokoro bf_emma and send it only to paired phones.
 /// The phone's own system voice is never wanted when the computer can talk.
 pub fn say_to_phone(app: &AppHandle, raw: &str) {
     speak_inner(app, raw, false);

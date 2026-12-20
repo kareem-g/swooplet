@@ -168,6 +168,18 @@ pub struct Verdict {
     pub text: String,
 }
 
+
+/// Filled field value that is a web address/location rather than message
+/// body text. Typing an address into a browser field and pressing Enter
+/// navigates; it is not sending a message to a person.
+fn address_like(value: &str) -> bool {
+    let v = value.trim();
+    if v.is_empty() || v.chars().any(char::is_whitespace) {
+        return false;
+    }
+    v.contains("://") || v.starts_with("about:") || v.starts_with("mailto:")
+}
+
 fn is_password(row: &Row) -> bool {
     row.role == "password field"
 }
@@ -218,7 +230,7 @@ pub fn read_back(ctx: &Context, intent: &mut Intent) {
         intent.to = ctx
             .rows
             .iter()
-            .filter(|r| filled(r) && !is_password(r) && r.role != "search field")
+            .filter(|r| filled(r) && !is_password(r) && r.role != "search field" && !address_like(&r.value))
             .find_map(|r| {
                 r.value
                     .split_whitespace()
@@ -228,7 +240,7 @@ pub fn read_back(ctx: &Context, intent: &mut Intent) {
     }
     if matches!(intent.risk, Risk::Send | Risk::ShareUpload) {
         let body = ctx.rows.iter().rev().find_map(|r| {
-            if !filled(r) || is_password(r) || r.role == "search field" {
+            if !filled(r) || is_password(r) || r.role == "search field" || address_like(&r.value) {
                 return None;
             }
             let value: String = r.value.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -272,7 +284,7 @@ pub fn assess(action: Action, ctx: &Context) -> Option<Verdict> {
     }
     let rows = ctx.rows;
     let secure = rows.iter().any(is_password);
-    let composer = rows.iter().any(|r| filled(r) && !is_password(r) && r.role != "search field");
+    let composer = rows.iter().any(|r| filled(r) && !is_password(r) && r.role != "search field" && !address_like(&r.value));
     let payment_form = card_like(rows);
 
     match action {

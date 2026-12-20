@@ -19,8 +19,8 @@ Examples:
       --out /tmp/opencode/demo-voice-clips/timeline.wav \
       --timeline "long-horizon-task:0.5,mid-sentence-stop:0.6,mid-sentence-change"
 
-The installed Swooplet worker exposes the af_heart voice only; voices other
-than af_heart are rejected with a clear error. Runtime locations default to
+The installed Swooplet worker exposes the approved bf_emma voice only;
+other voices are rejected with a clear error. Runtime locations default to
 the platform app-data classifiers folder and can be overridden by flags or
 environment variables (SWOOPLET_KOKORO_ROOT, SWOOPLET_KOKORO_PYTHON,
 SWOOPLET_KOKORO_WORKER, SWOOPLET_KOKORO_HF).
@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 APP_ID = "app.swooplet.desktop"
-DEFAULT_VOICE = "af_heart"
+DEFAULT_VOICE = "bf_emma"
 SUPPORTED_VOICES = (DEFAULT_VOICE,)
 DEFAULT_PAUSE_S = 0.25
 DEFAULT_GAP_S = 0.3

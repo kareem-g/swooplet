@@ -237,7 +237,7 @@ impl Phones {
     /// Sends locally synthesized speech (WAV PCM16 24 kHz mono) to connected
     /// phones. First byte 2 marks audio, like 1 marks a picture and 0 marks
     /// sound coming from the phone. Phones play it with the computer's Kokoro
-    /// af_heart voice when their Speak answers switch is on.
+    /// bf_emma voice when their Speak answers switch is on.
     pub fn tell_audio(&self, wav: Vec<u8>) {
         if wav.len() < 44 || wav.len() > 7_000_000 {
             return;

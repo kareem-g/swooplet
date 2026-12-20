@@ -1,7 +1,7 @@
 # Demo voice clips
 
 `make_voice_clips.py` turns a script of demo utterances into spoken WAV clips
-using Swooplet's local Kokoro worker (`kokoro_worker.py`, voice `af_heart`).
+using Swooplet's local Kokoro worker (`kokoro_worker.py`, voice `bf_emma`).
 It keeps one worker process open for all utterances, supports composing short
 phrases with silent pauses (for mid-sentence stop/change sequences), writes a
 `manifest.json` with durations and per-segment timings, and can concatenate
@@ -30,7 +30,7 @@ By default it looks in Swooplet's platform app-data folder for
 
 For a dev data directory, pass e.g.
 `--runtime-root /path/to/app.swooplet.desktop/classifiers` (or export
-`SWOOPLET_KOKORO_ROOT`). The installed Swooplet worker exposes `af_heart` only;
+`SWOOPLET_KOKORO_ROOT`). The installed Swooplet worker exposes `bf_emma` only;
 other `voice` values are rejected with a clear error. The runtime is opened
 read-only (the worker is not modified or replaced).
 

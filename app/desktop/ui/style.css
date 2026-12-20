@@ -48,6 +48,7 @@ svg.i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-widt
 .busy #said span { background: linear-gradient(100deg, var(--soft) 35%, var(--ink) 50%, var(--soft) 65%) 0 0 / 250% 100%; background-clip: text; -webkit-background-clip: text; color: transparent; animation: shine 1.3s linear infinite; }
 @keyframes shine { from { background-position: 100% 0; } to { background-position: -25% 0; } }
 [data-state="sorry"] #said, [data-state="ask"] #said { color: var(--warn); }
+[data-state="note"] #said { color: var(--accent); }
 
 #time { flex: none; color: var(--soft); font-size: 13px; font-variant-numeric: tabular-nums; }
 /* one round button: talk, send or stop */

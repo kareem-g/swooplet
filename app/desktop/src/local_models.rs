@@ -1,7 +1,7 @@
 //! Local open-source decision models downloaded and run on this computer.
 //! No cloud inference: model files live in Swooplet's data folder, a small
 //! local Python server (started by Swooplet on 127.0.0.1) runs them with the
-//! open-source `laya` / NanoJev code, and the classifier talks only to it.
+//! open-source Julia 1 / `laya` / NanoJev code, and the classifier talks only to it.
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -13,10 +13,14 @@ use tauri::{AppHandle, Emitter, Manager};
 
 const LAYA_URL: &str = "https://huggingface.co/convaiinnovations/laya/resolve/main/";
 const NANO_URL: &str = "https://huggingface.co/C-Tianyu/NanoJev/resolve/unified-games-v1/";
+const JULIA_URL: &str = "https://huggingface.co/SupersonicLabs/Julia-1/resolve/main/";
 const LAYA_MODEL_BYTES: u64 = 842_610_000;
 const NANO_MODEL_BYTES: u64 = 2_385_000_000;
+const JULIA_MODEL_BYTES: u64 = 577_189_056;
 const LAYA_PORT: u16 = 18000;
 const NANO_PORT: u16 = 18001;
+const JULIA_PORT: u16 = 18002;
+const KINDS: [&str; 3] = ["julia", "laya", "nanojev"];
 
 #[derive(Default, Clone)]
 struct Progress {
@@ -77,9 +81,37 @@ fn nano_files() -> Vec<(&'static str, u64)> {
         ("best.safetensors", NANO_MODEL_BYTES),
     ]
 }
+fn julia_files() -> Vec<(&'static str, u64)> {
+    vec![
+        ("config.json", 0),
+        ("julia_config.json", 0),
+        ("encoder/config.json", 0),
+        ("inference-policy.json", 0),
+        ("tokenizer/tokenizer.json", 34_363_188),
+        ("tokenizer/tokenizer_config.json", 0),
+        ("model.safetensors", JULIA_MODEL_BYTES),
+        ("pyproject.toml", 0),
+        ("julia/__init__.py", 0),
+        ("julia/cuda.py", 0),
+        ("julia/data.py", 0),
+        ("julia/inference.py", 0),
+        ("julia/model.py", 0),
+        ("julia/probabilities.py", 0),
+        ("julia/typed.py", 0),
+        ("julia/router/__init__.py", 0),
+        ("julia/router/build.py", 0),
+        ("julia/router/encoder.py", 0),
+        ("julia/router/engine.py", 0),
+        ("julia/router/native.py", 0),
+        ("julia/router/router.py", 0),
+        ("julia/router/specialize.py", 0),
+        ("julia/router/transformer.py", 0),
+    ]
+}
 
 fn files_of(kind: &str) -> Vec<(&'static str, u64)> {
     match kind {
+        "julia" => julia_files(),
         "laya" => laya_files(),
         "nanojev" => nano_files(),
         _ => vec![],
@@ -87,26 +119,49 @@ fn files_of(kind: &str) -> Vec<(&'static str, u64)> {
 }
 fn base_url(kind: &str) -> &'static str {
     match kind {
+        "julia" => JULIA_URL,
         "laya" => LAYA_URL,
         _ => NANO_URL,
     }
 }
 fn default_url(kind: &str) -> String {
-    format!("http://127.0.0.1:{}", if kind == "laya" { LAYA_PORT } else { NANO_PORT })
+    format!("http://127.0.0.1:{}", match kind {
+        "julia" => JULIA_PORT,
+        "laya" => LAYA_PORT,
+        _ => NANO_PORT,
+    })
 }
 fn default_size(kind: &str) -> &'static str {
-    if kind == "laya" { "843 MB" } else { "2.4 GB" }
+    match kind {
+        "julia" => "588 MB",
+        "laya" => "843 MB",
+        _ => "2.4 GB",
+    }
+}
+fn display_name(kind: &str) -> &'static str {
+    match kind {
+        "julia" => "Julia 1",
+        "laya" => "Laya",
+        "nanojev" => "NanoJev",
+        _ => "Local model",
+    }
+}
+fn known(kind: &str) -> bool {
+    KINDS.contains(&kind)
 }
 
 fn model_present(dir: &Path, kind: &str) -> bool {
-    let key = if kind == "laya" { "model.safetensors" } else { "best.safetensors" };
+    let (key, min) = match kind {
+        "julia" => ("model.safetensors", 570_000_000),
+        "laya" => ("model.safetensors", 800_000_000),
+        _ => ("best.safetensors", 2_200_000_000),
+    };
     let p = dir.join(key);
-    let min = if kind == "laya" { 800_000_000 } else { 2_200_000_000 };
     std::fs::metadata(p).map(|m| m.len() >= min).unwrap_or(false)
 }
 
 pub fn status(app: &AppHandle, kind: &str) -> Value {
-    if !["laya", "nanojev"].contains(&kind) {
+    if !known(kind) {
         return json!({"error": "unknown local model"});
     }
     let dir = model_dir(app, kind);
@@ -131,7 +186,7 @@ pub fn status(app: &AppHandle, kind: &str) -> Value {
         "path": dir.display().to_string(),
         "runtime_ready": runtime_ready,
         "message": pg.message,
-        "size_mb": if kind == "laya" { 843 } else { 2400 },
+        "size_mb": match kind { "julia" => 588, "laya" => 843, _ => 2400 },
         "url": default_url(kind),
         "running": running_srv,
         "server_msg": if runtime_ready { "" } else { "Local Python runtime is prepared during Download" },
@@ -139,7 +194,7 @@ pub fn status(app: &AppHandle, kind: &str) -> Value {
 }
 
 pub fn all_status(app: &AppHandle) -> Value {
-    json!({"laya": status(app, "laya"), "nanojev": status(app, "nanojev")})
+    json!({"julia": status(app, "julia"), "laya": status(app, "laya"), "nanojev": status(app, "nanojev")})
 }
 
 fn set_progress(app: &AppHandle, kind: &str, p: Option<(bool, f64, String)>) {
@@ -160,7 +215,7 @@ fn emit_progress(app: &AppHandle, kind: &str, val: f64, msg: impl Into<String>) 
 
 /// Start downloading model files in the background (one downloader per kind).
 pub fn start_download(app: &AppHandle, kind: &str) -> Result<Value, String> {
-    if !["laya", "nanojev"].contains(&kind) {
+    if !known(kind) {
         return Err("Unknown local model".into());
     }
     {
@@ -401,7 +456,7 @@ fn ensure_runtime(app: &AppHandle, kind: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Prepare the local Python runtime that runs Kokoro TTS (af_heart).
+/// Prepare the local Python runtime that runs Kokoro TTS (bf_emma).
 pub fn ensure_kokoro(app: &AppHandle) -> Result<PathBuf, String> {
     ensure_runtime(app, "kokoro")?;
     Ok(venv_python(app))
@@ -445,6 +500,77 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(questions, dict) or not questions:
                 raise ValueError("questions must be an object")
             out = agent.predict(state, questions)
+            if not isinstance(out, dict) or "answers" not in out:
+                raise ValueError("model returned unexpected output")
+            self.send_json(200, out)
+        except Exception as exc:
+            self.send_json(400, {"error": str(exc)[:400]})
+    def log_message(self, fmt, *args):
+        pass
+
+if __name__ == "__main__":
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+"#
+}
+
+fn julia_server_script() -> &'static str {
+    r#"#!/usr/bin/env python3
+"""Minimal local Julia 1 decision server for Swooplet (127.0.0.1 only, no cloud)."""
+import json, os, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+model_dir = sys.argv[1]
+port = int(sys.argv[2]) if len(sys.argv) > 2 else 18002
+sys.path.insert(0, model_dir)
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+os.environ.setdefault("JULIA_CPU_THREADS", "4")
+
+# Julia's optional specialized ModernBERT forward reaches into private
+# Transformers internals. The ordinary forward produces the same logits and
+# works across Transformers releases, so use it when available.
+try:
+    import julia.router.encoder as _julia_encoder
+    _julia_encoder.specialize_decision_encoder = lambda model: False
+except Exception:
+    pass
+from julia import load_model
+engine = load_model(
+    model_dir,
+    device=os.environ.get("SWOOPLET_JULIA_DEVICE", "cpu"),
+    strict_encoding=True,
+    max_length=8192,
+    head_length=512,
+)
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def send_json(self, code, data):
+        raw = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try: self.wfile.write(raw)
+        except Exception: pass
+    def do_GET(self):
+        if self.path.split("?", 1)[0] == "/health":
+            self.send_json(200, {"ready": True, "local": True, "model": "julia"})
+        else:
+            self.send_json(404, {"error": "not found"})
+    def do_POST(self):
+        if self.path.split("?", 1)[0] != "/v1/systemone":
+            self.send_json(404, {"error": "not found"}); return
+        try:
+            n = int(self.headers.get("Content-Length", "0") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}")
+            state = body.get("state", "")
+            questions = body.get("questions") or {}
+            if not isinstance(questions, dict) or not questions:
+                raise ValueError("questions must be an object")
+            out = engine.predict(state=state, questions=questions)
             if not isinstance(out, dict) or "answers" not in out:
                 raise ValueError("model returned unexpected output")
             self.send_json(200, out)
@@ -707,21 +833,21 @@ if __name__ == "__main__":
 fn write_server_script(app: &AppHandle, kind: &str) -> Result<(), String> {
     let root = root(app);
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let name = if kind == "laya" { "laya_server.py" } else { "nanojev_server.py" };
-    let text = if kind == "laya" { laya_server_script() } else { nano_server_script() };
+    let name = match kind { "julia" => "julia_server.py", "laya" => "laya_server.py", _ => "nanojev_server.py" };
+    let text = match kind { "julia" => julia_server_script(), "laya" => laya_server_script(), _ => nano_server_script() };
     std::fs::write(root.join(name), text).map_err(|e| e.to_string())?;
     Ok(())
 }
 
 fn health_ok(kind: &str, url: &str) -> bool {
-    let path = if kind == "laya" { "/health" } else { "/api/health" };
+    let path = if kind == "nanojev" { "/api/health" } else { "/health" };
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_millis(400))).timeout_global(Some(Duration::from_secs(1))).http_status_as_error(false).build().into();
     agent.get(format!("{url}{path}")).call().is_ok_and(|mut r| r.status().as_u16() == 200)
 }
 
 /// Start the local server for a downloaded model and return its local URL.
 pub fn ensure_server(app: &AppHandle, kind: &str) -> Result<String, String> {
-    if !["laya", "nanojev"].contains(&kind) {
+    if !known(kind) {
         return Err("Unknown local model".into());
     }
     let url = default_url(kind);
@@ -730,21 +856,22 @@ pub fn ensure_server(app: &AppHandle, kind: &str) -> Result<String, String> {
     }
     let dir = model_dir(app, kind);
     if !model_present(&dir, kind) {
-        return Err(format!("{} is not downloaded yet. Tap Download in Settings first", if kind == "laya" { "Laya" } else { "NanoJev" }));
+        return Err(format!("{} is not downloaded yet. Tap Download in Settings first", display_name(kind)));
     }
     if !venv_python(app).exists() {
         return Err("The local Python runtime is not ready yet; tap Download to finish setup".into());
     }
     write_server_script(app, kind)?;
     let root = root(app);
-    let script = root.join(if kind == "laya" { "laya_server.py" } else { "nanojev_server.py" });
-    let port = if kind == "laya" { LAYA_PORT } else { NANO_PORT };
+    let script = root.join(match kind { "julia" => "julia_server.py", "laya" => "laya_server.py", _ => "nanojev_server.py" });
+    let port = match kind { "julia" => JULIA_PORT, "laya" => LAYA_PORT, _ => NANO_PORT };
     let log = std::fs::OpenOptions::new().create(true).append(true).open(root.join(format!("{kind}-server.log"))).map_err(|e| e.to_string())?;
     let err = log.try_clone().map_err(|e| e.to_string())?;
     let mut child = Command::new(venv_python(app))
         .arg(&script).arg(&dir).arg(port.to_string())
         .env("PYTHONUNBUFFERED", "1")
         .env("SWOOPLET_LAYA_DEVICE", "cpu")
+        .env("SWOOPLET_JULIA_DEVICE", "cpu")
         .stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(err))
         .spawn()
         .map_err(|e| format!("Could not start local model server: {e}"))?;
@@ -779,7 +906,8 @@ pub fn ensure_server(app: &AppHandle, kind: &str) -> Result<String, String> {
 pub fn autostart(app: &AppHandle) {
     let s = app.state::<crate::App>().set();
     let kind = s.classifier.trim().to_lowercase();
-    if kind != "laya" && kind != "nanojev" { return; }
+    let kind = if kind == "julia-1" { "julia".to_string() } else { kind };
+    if !known(&kind) { return; }
     let dir = model_dir(app, kind.as_str());
     if !model_present(&dir, kind.as_str()) || !venv_python(app).exists() { return; }
     if let Err(e) = ensure_server(app, &kind) {
@@ -789,11 +917,11 @@ pub fn autostart(app: &AppHandle) {
 
 /// Local model action from Settings: make sure it is running and return URL/message.
 pub fn use_model(app: &AppHandle, kind: &str) -> Result<Value, String> {
-    if !["laya", "nanojev"].contains(&kind) {
+    if !known(kind) {
         return Err("Unknown local model".into());
     }
     let url = ensure_server(app, kind)?;
-    let name = if kind == "laya" { "Laya" } else { "NanoJev" };
+    let name = display_name(kind);
     Ok(json!({"url": url, "message": format!("{name} is running locally")}))
 }
 
@@ -803,7 +931,12 @@ mod tests {
     fn local_model_definitions_are_present() {
         assert!(super::laya_server_script().contains("/v1/systemone"));
         assert!(super::nano_server_script().contains("/api/evaluate"));
+        assert!(super::julia_server_script().contains("/v1/systemone"));
+        assert!(super::julia_server_script().contains("specialize_decision_encoder"));
         assert!(super::laya_files().iter().any(|(n, _)| *n == "model.safetensors"));
         assert!(super::nano_files().iter().any(|(n, _)| *n == "best.safetensors"));
+        assert!(super::julia_files().iter().any(|(n, _)| *n == "model.safetensors"));
+        assert!(super::julia_files().iter().any(|(n, _)| *n == "julia/router/engine.py"));
+        assert_eq!(super::default_url("julia"), "http://127.0.0.1:18002");
     }
 }

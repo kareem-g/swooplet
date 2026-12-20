@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Persistent local Kokoro TTS worker for Swooplet (af_heart, CPU).
+"""Persistent local Kokoro TTS worker for Swooplet (bf_emma, CPU).
 
 Reads one request per line on stdin: TEXT_FILE<TAB>OUT_WAV
 Writes READY when the model is warm, then OK <samples> or ERR <why> per request.
@@ -46,7 +46,7 @@ for line in sys.stdin:
             print("ERR empty text", flush=True)
             continue
         chunks = []
-        for _gs, _ps, audio in pipeline(text, voice="af_heart", speed=1.0, split_pattern=r"\n+"):
+        for _gs, _ps, audio in pipeline(text, voice="bf_emma", speed=1.0, split_pattern=r"\n+"):
             if hasattr(audio, "detach"):
                 audio = audio.detach().cpu().numpy()
             chunks.append(np.asarray(audio, dtype=np.float32))

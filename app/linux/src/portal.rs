@@ -211,7 +211,8 @@ fn plain(s: &str) -> String {
     String::from_utf8_lossy(&o).into()
 }
 /// Tells when the talk key goes down (true) and up (false). Returns only when the desktop does not offer this.
-pub fn shortcut(key: &str, on: impl Fn(bool)) -> Result<(), String> {
+/// `ready` is called once the moment the desktop has given Swooplet the key.
+pub fn shortcut(key: &str, ready: impl FnOnce(), on: impl Fn(bool)) -> Result<(), String> {
     // "Ctrl+Alt+Space" -> "CTRL+ALT+space"
     let parts: Vec<&str> = key.split('+').collect();
     let (last, mods) = parts.split_last().ok_or("no key")?;
@@ -224,6 +225,7 @@ pub fn shortcut(key: &str, on: impl Fn(bool)) -> Result<(), String> {
         let t = name();
         let one = vec![("talk", Options::from([("description", "Open Swooplet, hold to talk".into()), ("preferred_trigger", wish.as_str().into())]))];
         ask(&c, KEYS, "BindShortcuts", &t, &(&s, one, "", Options::from([("handle_token", t.as_str().into())]))).await?;
+        ready();
         while let Some(Ok(m)) = news.next().await {
             match m.header().member().map(|m| m.as_str()) {
                 Some("Activated") => on(true),

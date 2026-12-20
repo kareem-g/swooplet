@@ -32,6 +32,12 @@ details.section:not([open]) { margin-top: 6px; }
 .row > :first-child { flex: 1; min-width: 0; }
 small { display: block; margin-top: 1px; color: var(--soft); font-size: 12.5px; font-weight: 400; line-height: 1.35; overflow-wrap: anywhere; }
 .hint { margin: 0; padding: 10px 14px 12px; border-top: 1px solid var(--fill); color: var(--soft); font-size: 12.5px; line-height: 1.4; }
+
+/* System & permission check: one dot per thing the desktop gives Swooplet */
+.chk-dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: light-dark(#1a7f37, #6bd78a); }
+.chk-dot.warn { background: var(--warn); }
+.chk-dot.missing { background: light-dark(#c01423, #ff6b6b); }
+#check_notice { background: var(--fill); border-radius: 10px; margin: 8px 10px; padding: 10px 12px; border-top: 0; color: var(--ink); }
 .subhead { padding: 11px 14px 7px; border-top: 1px solid var(--fill); font-size: 12px; font-weight: 650; color: var(--soft); letter-spacing: 0.015em; text-transform: uppercase; }
 button { flex: none; min-height: 32px; padding: 0 13px; background: var(--fill); font-size: 13.5px; font-weight: 500; white-space: nowrap; }
 button:hover { background: var(--fill-strong); }

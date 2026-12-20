@@ -2,9 +2,21 @@
 const $ = (id) => document.getElementById(id), all = (q) => [...document.querySelectorAll(q)], T = window.__TAURI__;
 // without the app (in a browser) there is something to look at
 const demo = { settings: { provider: false, model: "", senses: "", engine: "", vendor: "openai", vendor_model: "gpt-5-mini", url: "https://api.openai.com/v1", careful: true, practice: false, background: false, agent_cursor: true, agent_cursor_ghost: true, web: true, sounds: true, listen: true, speak: true, phone: false, key: "Alt+Space", update_auto: true, update_interval: "daily", update_channel: "stable", classifier: "", classifier_url: "", classifier_model: "", mem_screen: true }, vendors: [{ id: "openai", name: "OpenAI", url: "https://api.openai.com/v1", model: "gpt-5-mini", needs_key: true }, { id: "ollama", name: "Ollama", url: "http://127.0.0.1:11434/v1", model: "qwen2.5vl", needs_key: false }], files: { model: "Not found yet", senses: "Not found yet", engine: "Found" }, has_key: false, web_key: false, accessibility: false, screen: true, mac: true, status: "The model is not on this computer yet" };
-const demoLocalModels = { laya: { installed: false, progress: 0, size_mb: 843, runtime_ready: false, message: "Not downloaded" }, nanojev: { installed: false, progress: 0, size_mb: 2400, runtime_ready: false, message: "Not downloaded" } };
+const demoLocalModels = { julia: { installed: false, progress: 0, size_mb: 588, runtime_ready: false, message: "Not downloaded" }, laya: { installed: false, progress: 0, size_mb: 843, runtime_ready: false, message: "Not downloaded" }, nanojev: { installed: false, progress: 0, size_mb: 2400, runtime_ready: false, message: "Not downloaded" } };
 demo.local_models = demoLocalModels;
 demo.model_download = { repo: "kareemgameel/Swooplet-Omni-2B", running: false, progress: 0, message: "", present: false, ready: false };
+// one row per thing this desktop gives Swooplet, as the System & permission check would show it on a healthy X11 machine
+demo.check = { notice: "", meta: "All good", at: Math.floor(Date.now() / 1000), rows: [
+  { id: "session", what: "Session", state: "ok", note: "X11. Everything Swooplet does works here.", optional: false },
+  { id: "see", what: "See the screen", state: "ok", note: "Swooplet can look at the screen.", optional: false },
+  { id: "hands", what: "Mouse and keyboard", state: "ok", note: "Swooplet can use the mouse and the keyboard.", optional: false },
+  { id: "access", what: "Reading apps", state: "ok", note: "Swooplet can read what is inside windows and press their buttons, also in the background.", optional: false },
+  { id: "key", what: "Talk key", state: "ok", note: "Alt+Space opens Swooplet.", optional: false },
+  { id: "eyes", what: "Eyes for pictures", state: "ok", note: "Swooplet can look at pictures of the screen, not only read windows.", optional: true },
+  { id: "voice", what: "Speaking replies", state: "warn", note: "The voice is not set up on this computer yet. It downloads with the model, or switch Speaking under Behaviour on and it will be fetched.", optional: true },
+  { id: "ears", what: "Listening", state: "ok", note: "The microphone is ready.", optional: true },
+  { id: "model", what: "Model", state: "ok", note: "Ready. Runs on this computer", optional: false },
+] };
 const demoMemory = { available: true, paused: false, path: "~/Library/Application Support/app.swooplet.desktop/memory.json", memories: [
   { id: 3, kind: "rule", text: "Use Firefox as the browser, never Chrome", tags: ["browser", "firefox"], created: Date.now() / 1000 - 5 * 86400, last_used: Date.now() / 1000, uses: 6 },
   { id: 2, kind: "preference", text: "Answers in Egyptian Arabic when I write in Arabic", tags: ["language"], created: Date.now() / 1000 - 6 * 86400, last_used: Date.now() / 1000, uses: 3 },
@@ -12,10 +24,11 @@ const demoMemory = { available: true, paused: false, path: "~/Library/Applicatio
 ] };
 function demoCall(name, args) {
   if (name === "settings") return demo;
+  if (name === "system_check") return demo.check;
   if (name === "test") return 0.42;
   if (name === "local_model_status") return demoLocalModels;
   if (name === "local_model_download") { demoLocalModels[args.kind].progress = 0.35; return demoLocalModels; }
-  if (name === "local_model_use") return { url: args.kind === "laya" ? "http://127.0.0.1:8000" : "http://127.0.0.1:8765", message: "Started local model" };
+  if (name === "local_model_use") return { url: args.kind === "julia" ? "http://127.0.0.1:18002" : args.kind === "laya" ? "http://127.0.0.1:18000" : "http://127.0.0.1:18001", message: "Started local model" };
   if (name === "download_model") { demo.model_download.running = true; demo.model_download.message = "Downloading from Hugging Face…"; return demo.model_download; }
   if (name === "memory_export") return "~/Downloads/swooplet-memory.json";
   if (!name.startsWith("memory_")) return null;
@@ -55,16 +68,43 @@ async function load() {
   renderLocalModels(d.local_models || {});
   renderModelDownload(d.model_download || {});
   $("model_meta").textContent = d.status || "";
-  $("classifier_meta").textContent = !s.classifier ? "Built-in · local" : s.classifier === "laya" ? "Laya · local" : s.classifier === "nanojev" ? "NanoJev · local" : "Open model";
+  $("classifier_meta").textContent = !s.classifier ? "Built-in · local" : s.classifier === "julia" ? "Julia 1 · local" : s.classifier === "laya" ? "Laya · local" : s.classifier === "nanojev" ? "NanoJev · local" : "Open model";
   $("iphone_meta").textContent = s.phone ? "On" : "Off";
   $("lang").value = s.language || "";
   $("language_meta").textContent = $("lang").selectedOptions[0]?.textContent || "Auto";
   $("behaviour_meta").textContent = `${s.careful ? "Ask first" : "Fast"}${s.background ? " · background" : ""}`;
   $("permissions_meta").textContent = (d.accessibility && d.screen) ? "Granted" : "Permission needed";
+  renderCheck(d.check);
   loadMemory();
 }
 async function save(change) { try { await call("set_settings", { settings: { ...s, ...change } }); } catch (e) { say(e, true); } await load(); }
 function say(t, bad) { $("result").textContent = t; $("result").classList.toggle("bad", !!bad); }
+
+/** The System & permission check: one line per thing this desktop gives Swooplet today. */
+function renderCheck(c) {
+  const sec = $("sec-check");
+  sec.hidden = !c || !Array.isArray(c.rows) || !c.rows.length;
+  if (sec.hidden) return;
+  $("check_meta").textContent = c.meta || "";
+  $("check_notice").hidden = !c.notice;
+  $("check_notice").textContent = c.notice || "";
+  $("check_rows").replaceChildren(...c.rows.map((r) => {
+    const row = document.createElement("div"); row.className = "row";
+    const label = document.createElement("span"); label.textContent = r.what + (r.optional ? " (optional)" : "");
+    const small = document.createElement("small"); small.textContent = r.note;
+    label.append(small);
+    const dot = document.createElement("i"); dot.className = "chk-dot " + r.state;
+    dot.setAttribute("aria-label", r.state);
+    row.append(label, dot);
+    return row;
+  }));
+  $("check_when").textContent = c.at ? `Checked at ${new Date(c.at * 1000).toLocaleTimeString()}` : "";
+}
+$("check_again").onclick = async () => {
+  $("check_again").disabled = true; $("check_when").textContent = "Checking…";
+  try { renderCheck(await call("system_check")); } catch (e) { $("check_when").textContent = String(e); }
+  $("check_again").disabled = false;
+};
 
 for (const k of ["careful", "background", "agent_cursor", "web", "practice", "sounds", "listen", "speak", "phone", "update_auto"]) $(k).onchange = () => save({ [k]: $(k).checked });
 for (const k of ["update_interval", "update_channel"]) $(k).onchange = () => save({ [k]: $(k).value });
@@ -111,7 +151,7 @@ $("phone_show").onclick = () => ($("phone_code").hidden ? newCode(false) : code(
 for (const k of ["vendor_model", "url", "classifier_url", "classifier_model"]) $(k).onchange = () => save({ [k]: $(k).value.trim() });
 $("classifier").onchange = () => {
   const v = $("classifier").value;
-  const base = v === "laya" ? "http://127.0.0.1:8000" : v === "nanojev" ? "http://127.0.0.1:8765" : v === "openai" ? "http://127.0.0.1:11434/v1" : "";
+  const base = v === "julia" ? "http://127.0.0.1:18002" : v === "laya" ? "http://127.0.0.1:18000" : v === "nanojev" ? "http://127.0.0.1:18001" : v === "openai" ? "http://127.0.0.1:11434/v1" : "";
   const url = $("classifier_url").value.trim() || base;
   $("classifier_url").value = url;
   save({ classifier: v, classifier_url: url });
@@ -175,7 +215,7 @@ let localModels = {};
 function renderLocalModels(lm) {
   if (!lm || typeof lm !== "object") lm = {};
   localModels = lm;
-  for (const kind of ["laya", "nanojev"]) {
+  for (const kind of ["julia", "laya", "nanojev"]) {
     const st = lm[kind] || {}, status = $("local_" + kind + "_status"), btn = $("local_" + kind + "_get"), use = $("local_" + kind + "_use");
     if (!status || !btn) continue;
     if (st.installed) {
@@ -189,7 +229,7 @@ function renderLocalModels(lm) {
     } else {
       status.textContent = st.message && st.message.trim()
         ? st.message
-        : (kind === "laya" ? "Not downloaded · 843 MB · runs locally on CPU" : "Not downloaded · 2.4 GB · 0.6B local model");
+        : (kind === "julia" ? "Not downloaded · 588 MB · 144M params · runs locally on CPU" : kind === "laya" ? "Not downloaded · 843 MB · runs locally on CPU" : "Not downloaded · 2.4 GB · 0.6B local model");
       btn.textContent = "Download"; btn.disabled = false;
       if (use) use.disabled = !st.installed;
     }
@@ -206,12 +246,12 @@ async function getLocalModel(kind) {
 async function useLocalModel(kind) {
   try {
     const r = await call("local_model_use", { kind });
-    const url = (r && r.url) || (kind === "laya" ? "http://127.0.0.1:8000" : "http://127.0.0.1:8765");
+    const url = (r && r.url) || (kind === "julia" ? "http://127.0.0.1:18002" : kind === "laya" ? "http://127.0.0.1:18000" : "http://127.0.0.1:18001");
     await save({ classifier: kind, classifier_url: url, classifier_model: "" });
     say((r && r.message) || "Using the local model");
   } catch (e) { say(String(e), true); }
 }
-for (const kind of ["laya", "nanojev"]) {
+for (const kind of ["julia", "laya", "nanojev"]) {
   const b = $("local_" + kind + "_get"), u = $("local_" + kind + "_use");
   if (b) b.onclick = () => getLocalModel(kind);
   if (u) u.onclick = () => useLocalModel(kind);

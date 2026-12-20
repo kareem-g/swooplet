@@ -15,12 +15,14 @@
 //! stored again) and only thumbnail metadata is kept, never pictures.
 //! Anything that looks like a secret is refused, as in [`crate::memory`].
 
+use crate::apps::AppUsage;
 use crate::memory::{
     BoundaryDecision, boundary_guidance_block, decode_boundary_text, encode_boundary,
     looks_secret, prepare_boundary,
 };
 use crate::policy::{redact_fields, redact_text};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -265,11 +267,14 @@ pub struct TaskState {
     /// Index of the next step to run (0-based). On failure it stays on the
     /// failed step; on success it advances past it.
     pub next: usize,
+    /// Full structured plan checkpoint (subgoals, visible conditions, semantic
+    /// verification evidence) when the task uses the goal planner.
+    pub plan: Option<serde_json::Value>,
 }
 
 impl Default for TaskState {
     fn default() -> Self {
-        TaskState { goal: String::new(), status: TaskStatus::Idle, started: 0, updated: 0, done: Vec::new(), pending: String::new(), note: String::new(), steps: Vec::new(), next: 0 }
+        TaskState { goal: String::new(), status: TaskStatus::Idle, started: 0, updated: 0, done: Vec::new(), pending: String::new(), note: String::new(), steps: Vec::new(), next: 0, plan: None }
     }
 }
 
@@ -336,6 +341,8 @@ pub struct Context {
     pub observations_seen: u64,
     /// Persisted snapshot of reusable approval grants (surface/always only).
     permissions: Value,
+    /// Local per-app usage by stable app id (never sent anywhere).
+    app_usage: BTreeMap<String, AppUsage>,
     dirty: bool,
     verify_pending: bool,
     new_episodes: Vec<Episode>,
@@ -366,6 +373,7 @@ impl Context {
             last_title: String::new(),
             observations_seen: 0,
             permissions: Value::Null,
+            app_usage: BTreeMap::new(),
             dirty: false,
             verify_pending: false,
             new_episodes: Vec::new(),
@@ -400,6 +408,22 @@ impl Context {
         ctx.next_id = v["next_id"].as_u64().unwrap_or(1).max(1);
         ctx.observations_seen = v["observations_seen"].as_u64().unwrap_or(0);
         ctx.permissions = v.get("permissions").cloned().unwrap_or(Value::Null);
+        if let Some(map) = v.get("app_usage").and_then(|u| u.as_object()) {
+            for (id, item) in map {
+                let id = id.trim();
+                if id.is_empty() || id.chars().count() > 256 || looks_secret(id) {
+                    continue;
+                }
+                let opens = item["opens_count"].as_u64().unwrap_or(0);
+                let last = item["last_used"].as_u64().unwrap_or(0);
+                if opens > 0 {
+                    ctx.app_usage.insert(
+                        id.to_string(),
+                        AppUsage { opens_count: opens, last_used: last },
+                    );
+                }
+            }
+        }
         if let Some(list) = v["events"].as_array() {
             for item in list {
                 let (Some(id), Some(kind), Some(text)) = (
@@ -447,6 +471,7 @@ impl Context {
         let t = &v["task"];
         let steps: Vec<String> = t["steps"].as_array().map(|a| a.iter().filter_map(|d| d.as_str().map(str::to_string)).collect()).unwrap_or_default();
         let next = (t["next"].as_u64().unwrap_or(0) as usize).min(steps.len());
+        let plan = t.get("plan").filter(|p| !p.is_null()).cloned();
         ctx.task = TaskState {
             goal: t["goal"].as_str().unwrap_or("").to_string(),
             status: TaskStatus::parse(t["status"].as_str().unwrap_or("")),
@@ -457,6 +482,7 @@ impl Context {
             note: t["note"].as_str().unwrap_or("").to_string(),
             steps,
             next,
+            plan,
         };
         if matches!(ctx.task.status, TaskStatus::Running | TaskStatus::Waiting) {
             ctx.task.status = TaskStatus::Interrupted;
@@ -487,6 +513,11 @@ impl Context {
         }
         if self.task.goal.is_empty() && !other.task.goal.is_empty() {
             self.task = other.task;
+        }
+        for (id, usage) in other.app_usage {
+            let slot = self.app_usage.entry(id).or_default();
+            slot.opens_count = slot.opens_count.saturating_add(usage.opens_count);
+            slot.last_used = slot.last_used.max(usage.last_used);
         }
         self.observations_seen += other.observations_seen;
         self.dirty = true;
@@ -531,6 +562,36 @@ impl Context {
             self.dirty = true;
         }
     }
+    /// Record a successful open or choice pick for a stable app id at `now`
+    /// (epoch seconds). Usage stays local in this context file.
+    pub fn record_app_open(&mut self, id: &str, now: u64) {
+        let id = id.trim();
+        if id.is_empty() || id.chars().count() > 256 || looks_secret(id) {
+            return;
+        }
+        let slot = self.app_usage.entry(id.to_string()).or_default();
+        slot.record_open(now);
+        self.dirty = true;
+    }
+    /// Alias for recording a user-confirmed app choice (same local frecency).
+    pub fn record_app_choice(&mut self, id: &str, now: u64) {
+        self.record_app_open(id, now);
+    }
+    /// Alias for recording a successful launch/use of an app.
+    pub fn record_app_success(&mut self, id: &str, now: u64) {
+        self.record_app_open(id, now);
+    }
+    /// Local usage map keyed by stable app id.
+    pub fn app_usage(&self) -> &BTreeMap<String, AppUsage> {
+        &self.app_usage
+    }
+    /// Decayed frecency for `id` at `now`; zero when never recorded.
+    pub fn app_frecency(&self, id: &str, now: u64) -> f64 {
+        self.app_usage
+            .get(id.trim())
+            .map(|usage| usage.frecency(now))
+            .unwrap_or(0.0)
+    }
 
     fn push(&mut self, at: u64, kind: EventKind, text: String, app: &str, title: &str) -> u64 {
         let id = self.next_id;
@@ -566,6 +627,7 @@ impl Context {
             self.task.note.clear();
             self.task.steps.clear();
             self.task.next = 0;
+            self.task.plan = None;
             self.task.started = at;
         } else {
             self.task.note = if self.task.steps.is_empty() { "resumed".to_string() } else { format!("resumed at step {}/{}", self.task.next + 1, self.task.steps.len()) };
@@ -579,6 +641,22 @@ impl Context {
             self.push(at, EventKind::Task, goal, "", "");
         }
         resumed
+    }
+
+    /// Persist a full structured plan checkpoint with the plain step labels
+    /// and exact next position. Never truncates the structured plan JSON.
+    pub fn checkpoint_plan_at(&mut self, at: u64, goal: &str, steps: &[String], next: usize, plan: Option<serde_json::Value>) {
+        if steps.is_empty() && plan.is_none() {
+            return;
+        }
+        if self.task.goal.is_empty() {
+            self.task.goal = clean(goal, MAX_COMMAND_CHARS);
+        }
+        self.task.steps = steps.iter().map(|s| clean(s, MAX_COMMAND_CHARS)).collect();
+        self.task.next = next.min(self.task.steps.len());
+        self.task.plan = plan;
+        self.task.updated = at;
+        self.dirty = true;
     }
 
     /// Checkpoint a multi-step plan. Returns the index to start at: the
@@ -972,7 +1050,7 @@ impl Context {
         }
 
         // Earlier moments the query refers to, however long ago: this is
-        // what keeps "that YouTube tab" and "tell Mesut" alive.
+        // what keeps "that page tab" and "tell Mesut" alive.
         let mut relevant: Vec<(usize, u64, String)> = Vec::new();
         if !asked.is_empty() {
             for e in &self.events {
@@ -1267,6 +1345,7 @@ impl Context {
         self.last_lines.clear();
         self.seen_lines.clear();
         self.permissions = Value::Null;
+        self.app_usage.clear();
         self.dirty = true;
         self.save().map(|_| ())
     }
@@ -1296,8 +1375,15 @@ impl Context {
                 "done": self.task.done, "pending": self.task.pending,
                 "note": self.task.note,
                 "steps": self.task.steps, "next": self.task.next,
+                "plan": self.task.plan,
             },
             "permissions": self.permissions,
+            "app_usage": self.app_usage.iter().map(|(id, usage)| {
+                (id.clone(), json!({
+                    "opens_count": usage.opens_count,
+                    "last_used": usage.last_used,
+                }))
+            }).collect::<serde_json::Map<String, Value>>(),
         });
         let body = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
         let path = folder.join(FILE_NAME);
@@ -1692,6 +1778,48 @@ mod tests {
         c.forget_all().unwrap();
         assert_eq!(c.recall_boundaries("Quuxpad", "Flimflam Gate", "zorbly.one/consent", "", 600), "");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_usage_frecency_persists_decays_and_clears() {
+        let dir = folder("appusage");
+        {
+            let mut c = Context::open(&dir).unwrap();
+            assert!(c.app_usage().is_empty());
+            assert_eq!(c.app_frecency("fixture.example.quux", 1_000), 0.0);
+            c.record_app_open("fixture.example.quux", 1_000);
+            c.record_app_choice("fixture.example.quux", 2_000);
+            assert_eq!(c.app_usage().len(), 1);
+            let usage = c.app_usage().get("fixture.example.quux").unwrap();
+            assert_eq!(usage.opens_count, 2);
+            assert_eq!(usage.last_used, 2_000);
+            assert_eq!(c.app_frecency("fixture.example.quux", 2_000), 2.0);
+            let half = 2_000 + crate::apps::FREQUENCY_HALF_LIFE_SECS as u64;
+            assert!((c.app_frecency("fixture.example.quux", half) - 1.0).abs() < 1e-9);
+            c.save().unwrap();
+        }
+        {
+            let c = Context::open(&dir).unwrap();
+            let usage = c.app_usage().get("fixture.example.quux").unwrap();
+            assert_eq!((usage.opens_count, usage.last_used), (2, 2_000));
+            assert_eq!(c.app_frecency("fixture.example.quux", 2_000), 2.0);
+        }
+        {
+            let mut c = Context::open(&dir).unwrap();
+            c.forget_all().unwrap();
+            assert!(c.app_usage().is_empty());
+        }
+        let c = Context::open(&dir).unwrap();
+        assert!(c.app_usage().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Old context files without app_usage still load.
+        let old = folder("oldusage");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(FILE_NAME), r#"{"version":1,"task":{"goal":"x","status":"idle"}}"#).unwrap();
+        let c = Context::open(&old).unwrap();
+        assert!(c.app_usage().is_empty());
+        let _ = std::fs::remove_dir_all(&old);
     }
 
     #[test]

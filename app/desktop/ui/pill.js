@@ -27,8 +27,10 @@ function show(s) {
   $("said").style.visibility = typing ? "hidden" : "visible";
   $("said").replaceChildren(...[[state === "ask" ? `${words}?` : words, ""], [s.guess ? " " + s.guess : "", "guess"]].filter(([t]) => t).map(([t, c]) => Object.assign(document.createElement("span"), { textContent: t.replace(/\s*\n\s*/g, "  "), className: c })));
   $("time").hidden = !(state === "done" && s.seconds !== undefined); $("time").textContent = s.seconds === undefined ? "" : `${s.seconds < 0.095 ? s.seconds.toFixed(2) : s.seconds.toFixed(1)} s`;
-  $("choice").hidden = !["ask", "update"].includes(state); $("go").hidden = ["ask", "update"].includes(state);
-  $("skip").hidden = state !== "update";
+  $("choice").hidden = !["ask", "update", "note"].includes(state); $("go").hidden = ["ask", "update", "note"].includes(state);
+  $("skip").hidden = !["update", "note"].includes(state);
+  $("skip").textContent = state === "update" ? "Skip" : "OK";
+  $("yes").hidden = $("no").hidden = state === "note";
   $("yes").textContent = state === "update" ? "Update" : "Yes";
   $("no").textContent = state === "update" ? "Later" : "No";
   $("said").classList.toggle("long", [...$("said").children].reduce((n, x) => n + x.offsetWidth, 0) > $("line").clientWidth);
@@ -113,7 +115,7 @@ $("mark").onclick = () => call("settings_window");
 $("undo").onclick = () => { const r = remembered; remembered = null; $("undo").hidden = true; if (r) call("memory_forget", { id: r.id }).then(() => show({ state: "done", text: "Forgotten" })); };
 $("yes").onclick = () => state === "update" ? call("update_act", { action: "update", kind: "" }) : call("reply", { yes: true });
 $("no").onclick = () => state === "update" ? call("update_act", { action: "later", kind: "" }) : call("reply", { yes: false });
-$("skip").onclick = () => call("update_act", { action: "skip", kind: "" });
+$("skip").onclick = () => state === "update" ? call("update_act", { action: "skip", kind: "" }) : call("rest");
 
 if (T) {
   T.event.listen("pill", (e) => show(e.payload));
@@ -121,7 +123,7 @@ if (T) {
   call("ready").then((own) => own && Glass.use({ radius: 26, margin: 18 }));
   T.event.listen("behind", (e) => { const i = new Image(); i.onload = () => Glass.behind(i); i.src = e.payload; });
 } else {                                             // opened in a browser: pill.html#listen shows that state
-  const demo = { listen: {}, hear: { text: "hey open", guess: "spotify and" }, think: { text: "hey open spotify and play kind of blue" }, look: { text: "Looking" }, write: { text: "Milk\nEggs\nBread\nTwo lemons\nRice and a bag of oranges\nOlive oil" }, done: { text: "Opened Spotify", seconds: 0.21 }, remembered: { text: "Remembered: use Firefox as the browser" }, stopped: { text: "Stopped" }, sorry: { text: "I can't find that on the screen" }, ask: { text: "Delete" }, update: { text: "The model update ready" }, type: {} };
+  const demo = { listen: {}, hear: { text: "hey open", guess: "spotify and" }, think: { text: "hey open spotify and play kind of blue" }, look: { text: "Looking" }, write: { text: "Milk\nEggs\nBread\nTwo lemons\nRice and a bag of oranges\nOlive oil" }, done: { text: "Opened Spotify", seconds: 0.21 }, remembered: { text: "Remembered: use Firefox as the browser" }, stopped: { text: "Stopped" }, sorry: { text: "I can't find that on the screen" }, ask: { text: "Delete" }, update: { text: "The model update ready" }, note: { text: "Wayland support is coming soon. For full control today, please log in with an X11 session." }, type: {} };
   if (parent !== window && parent.behind && Glass.use({ radius: 26, margin: 18 })) parent.behind(frameElement, Glass.behind);
   const at = () => { const s = location.hash.slice(1) || "idle"; if (s === "type") $("text").value = "make me a grocery list"; $("dot").hidden = s !== "update"; show({ ...demo[s], state: s === "type" ? "idle" : s }); level(LIVE.includes(s) ? 0.9 : 0); };
   addEventListener("hashchange", at); at();

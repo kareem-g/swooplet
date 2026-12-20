@@ -40,6 +40,17 @@ struct Second {
     keyboard: u16,
 }
 const SECOND: &str = "Swooplet";
+/// Does an X server answer at all? On X11 that is the screen Swooplet looks at.
+pub fn sees() -> bool {
+    RustConnection::connect(None).is_ok()
+}
+/// Does the X server allow Swooplet's hands (the XTEST extension)?
+pub fn hands() -> bool {
+    match RustConnection::connect(None) {
+        Ok((c, _)) => c.xtest_get_version(2, 2).ok().and_then(|r| r.reply().ok()).is_some(),
+        Err(_) => false,
+    }
+}
 /// Takes second pointers away that an earlier Swooplet left behind. Also call it when the app ends.
 pub fn tidy_up() {
     let _: R<()> = (|| {

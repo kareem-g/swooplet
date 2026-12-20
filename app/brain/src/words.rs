@@ -81,6 +81,8 @@ pub struct Screen {
     pub apps: Vec<String>,
     /// every installed program, for "open ..." without the model
     pub all_apps: Vec<String>,
+    /// rich installed-app registry entries supplied by the host
+    pub app_entries: Vec<crate::apps::AppEntry>,
     /// "sheet Budget | selected F2 | data A1:D12 | ..." in spreadsheets
     pub sheet: Option<String>,
     pub size: (f64, f64),
@@ -112,6 +114,65 @@ pub fn tidy(s: &str) -> String {
     if s.chars().count() > 40 { s.chars().take(40).collect::<String>().trim().to_string() } else { s }
 }
 
+/// One row for an installed-app entry; the stable app id travels in
+/// [`Row::value`] because app rows have no separate app_id field.
+pub fn app_row_from_entry(entry: &crate::apps::AppEntry) -> Option<Row> {
+    let name = tidy(entry.display_name());
+    if name.is_empty() {
+        return None;
+    }
+    let id = entry.stable_id().trim();
+    Some(Row { id: 0, role: "app", name, value: id.to_string(), same: 0 })
+}
+
+/// One row for a ranked app candidate; the stable id travels in [`Row::value`].
+pub fn app_row_from_candidate(candidate: &crate::apps::AppCandidate) -> Option<Row> {
+    let name = tidy(&candidate.display_name);
+    if name.is_empty() {
+        return None;
+    }
+    Some(Row {
+        id: 0,
+        role: "app",
+        name,
+        value: candidate.stable_id().trim().to_string(),
+        same: 0,
+    })
+}
+
+/// App rows from registry entries, preserving order and stable ids.
+pub fn app_rows_from_entries(entries: &[crate::apps::AppEntry], limit: usize) -> Vec<Row> {
+    entries.iter().take(limit).filter_map(app_row_from_entry).collect()
+}
+
+/// App rows from ranked candidates, preserving rank order and stable ids.
+pub fn app_rows_from_candidates(candidates: &[crate::apps::AppCandidate], limit: usize) -> Vec<Row> {
+    candidates.iter().take(limit).filter_map(app_row_from_candidate).collect()
+}
+
+/// App rows from registry entries or ranked candidates when supplied, else
+/// the legacy plain app-name list (with empty value as before).
+pub fn app_rows(
+    apps: &[String],
+    entries: &[crate::apps::AppEntry],
+    candidates: &[crate::apps::AppCandidate],
+    limit: usize,
+) -> Vec<Row> {
+    if !entries.is_empty() {
+        app_rows_from_entries(entries, limit)
+    } else if !candidates.is_empty() {
+        app_rows_from_candidates(candidates, limit)
+    } else {
+        apps.iter()
+            .take(limit)
+            .filter_map(|a| {
+                let name = tidy(a);
+                (!name.is_empty()).then(|| Row { id: 0, role: "app", name, value: String::new(), same: 0 })
+            })
+            .collect()
+    }
+}
+
 pub fn make_list(screen: &Screen) -> List {
     make_list_for(screen, "")
 }
@@ -125,7 +186,11 @@ pub fn make_list_for(screen: &Screen, _words: &str) -> List {
         if name.is_empty() {
             return false;
         }
-        let key = format!("{role} {}", name.to_lowercase());
+        let key = if role == "app" && !value.trim().is_empty() {
+            format!("app id {} {}", name.to_lowercase(), value)
+        } else {
+            format!("{role} {}", name.to_lowercase())
+        };
         if let Some(&i) = seen.get(&key) {
             rows[i].same += 1;
             return false;
@@ -143,8 +208,14 @@ pub fn make_list_for(screen: &Screen, _words: &str) -> List {
             n += 1;
         }
     }
-    for a in screen.apps.iter().take(MOST_APPS) {
-        add(0, "app", a, "");
+    if screen.app_entries.is_empty() {
+        for a in screen.apps.iter().take(MOST_APPS) {
+            add(0, "app", a, "");
+        }
+    } else {
+        for row in app_rows_from_entries(&screen.app_entries, MOST_APPS) {
+            add(0, "app", &row.name, &row.value);
+        }
     }
     let mut text = screen.sheet.as_ref().map(|s| format!("{s}\n")).unwrap_or_default();
     for (i, r) in rows.iter().enumerate() {
@@ -217,6 +288,11 @@ fn is_cell(s: &str) -> bool {
     matches!((parts.next(), parts.next(), parts.next()), (Some(a), b, None) if one(a) && b.is_none_or(one))
 }
 
+/// First word is a pointer action protocol verb (used to reject malformed
+/// native action leftovers in free-text fields, never for routing).
+pub fn is_pointer_action_verb(word: &str) -> bool {
+    matches!(word.to_ascii_lowercase().as_str(), "click" | "double" | "right" | "show" | "drag")
+}
 pub fn parse_line(line: &str) -> Step {
     let l = line.trim();
     let (verb, rest) = l.split_once(' ').unwrap_or((l, ""));
@@ -346,14 +422,14 @@ pub fn shortcut(key: &str, platform: Platform) -> String {
     };
     k.split('+').map(one).map(|p| if mac && p == "win" { "cmd".into() } else if !mac && p == "cmd" { "ctrl".into() } else { p }).collect::<Vec<_>>().join("+")
 }
-/// The keys that open "go to cell" in each spreadsheet program.
-pub fn cell_keys(app: &str, platform: Platform) -> &'static str {
-    let a = app.to_lowercase();
-    if a.contains("excel") { "ctrl+g" } else if a.contains("calc") || a.contains("libreoffice") { "ctrl+shift+t" } else if platform == Platform::Mac { "cmd+j" } else { "ctrl+j" }
+/// The generic go-to-cell shortcut fallback used only when the host's
+/// accessibility tree does not expose the name box directly.
+pub fn cell_keys(_app: &str, _platform: Platform) -> &'static str {
+    "ctrl+g"
 }
-/// How long a spreadsheet program needs after these keys until it takes the name of the cell, in milliseconds.
-pub fn cell_wait(app: &str) -> u64 {
-    if cell_keys(app, Platform::Linux) == "ctrl+shift+t" { 120 } else { 300 }
+/// Settling time after the generic go-to-cell fallback keys, in milliseconds.
+pub fn cell_wait(_app: &str) -> u64 {
+    300
 }
 // ---------- is it really there? ----------
 
@@ -477,7 +553,7 @@ mod tests {
         assert_eq!(shortcut("ctrl+return", Platform::Linux), "ctrl+enter");
         assert_eq!(shortcut("cmd+k", Platform::Windows), "ctrl+k");
         assert_eq!(shortcut("ctrl+c", Platform::Mac), "ctrl+c");
-        assert_eq!(cell_keys("Microsoft Excel", Platform::Mac), "ctrl+g");
+        assert_eq!(cell_keys("Invented Sheets", Platform::Mac), "ctrl+g");
     }
     #[test]
     fn menus_keep_screen_order_and_stay_bounded() {
@@ -488,6 +564,49 @@ mod tests {
         assert!(!l.text.contains("Line Numbers"));
         assert_eq!(make_list_for(&s, "scroll down").text, make_list(&s).text);
     }
+    #[test]
+    fn app_entries_become_rows_with_stable_id_in_value() {
+        let e = crate::apps::AppEntry {
+            id: "fixture.example.Quuxpad".into(),
+            names: vec!["Quuxpad".into()],
+            launch: "/opt/quuxpad/Quuxpad".into(),
+            ..Default::default()
+        };
+        let s = Screen { app_entries: vec![e], ..Default::default() };
+        let l = make_list(&s);
+        assert_eq!(l.rows.len(), 1);
+        assert_eq!(l.rows[0].role, "app");
+        assert_eq!(l.rows[0].name, "Quuxpad");
+        assert_eq!(l.rows[0].value, "fixture.example.Quuxpad");
+        assert_eq!(l.text, "001 app Quuxpad");
+
+        // Candidate rows keep stable ids and rank order.
+        let entries = vec![
+            crate::apps::AppEntry {
+                id: "fixture.a".into(),
+                names: vec!["Alpha Tool".into()],
+                ..Default::default()
+            },
+            crate::apps::AppEntry {
+                id: "fixture.b".into(),
+                names: vec!["Beta Tool".into()],
+                ..Default::default()
+            },
+        ];
+        let ranked = crate::apps::rank_entries_at(
+            "beta",
+            &entries,
+            &std::collections::BTreeMap::new(),
+            &crate::apps::AppDefaults::default(),
+            100,
+            10,
+        );
+        let rows = app_rows_from_candidates(&ranked, 10);
+        assert_eq!(rows[0].name, "Beta Tool");
+        assert_eq!(rows[0].value, "fixture.b");
+        assert_eq!(app_rows(&["Legacy".into()], &[], &[], 10)[0].value, "");
+    }
+
     #[test]
     fn blanks_are_left_out() {
         let mut b = Blanks::default();

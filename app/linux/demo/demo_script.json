@@ -3,34 +3,34 @@
     {
       "id": "long-horizon-task",
       "role": "human",
-      "voice": "af_heart",
-      "text": "Okay, open the browser and go to Wikipedia, search for the Eiffel Tower, scroll down a little, and open the first article. Then open YouTube, search for a short piano lesson, and play the first video."
+      "voice": "bf_emma",
+      "text": "Okay, open the browser and go to YouTube, search for a short piano lesson, and scroll down a little."
     },
     {
       "id": "mid-sentence-stop",
       "role": "human",
-      "voice": "af_heart",
+      "voice": "bf_emma",
       "segments": [
         {
-          "text": "Open the browser and go to Wikipedia, search for the Eiffel Tower and...",
-          "pause_after": 0.15
+          "text": "Okay, please open the browser and go to YouTube. I would like you to find a short piano lesson for a complete beginner, scroll down a little, and play the first video. Please take your time and make sure the video actually starts playing. I want something calm and easy to listen to while I tidy up the kitchen, so pick a gentle lesson that is not too fast or too complicated.",
+          "pause_after": 0.0
         },
         {
-          "text": "Wait, stop. Cancel that."
+          "text": "Wait, stop. Cancel that. Please don't do anything else."
         }
       ]
     },
     {
       "id": "mid-sentence-change",
       "role": "human",
-      "voice": "af_heart",
+      "voice": "bf_emma",
       "segments": [
         {
-          "text": "Open the browser and go to Wikipedia, search for the Eiffel Tower and...",
-          "pause_after": 0.12
+          "text": "Okay, please open the browser and go to YouTube. I would like you to find a short piano lesson for a complete beginner, scroll down a little, and play the first video. Please take your time and make sure the video actually starts playing. I want something calm and easy to listen to while I tidy up the kitchen, so pick a gentle lesson that is not too fast or too complicated.",
+          "pause_after": 0.0
         },
         {
-          "text": "Actually, no. Open YouTube instead, search for a short piano lesson, and play the first video."
+          "text": "Actually, no. Cancel that. Open Wikipedia instead, search for the Eiffel Tower, and open the first article."
         }
       ]
     }

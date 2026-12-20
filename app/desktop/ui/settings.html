@@ -18,6 +18,15 @@
     </div>
   </details>
 
+  <details class="section" id="sec-check" hidden>
+    <summary><span class="sec-title">System &amp; permission check</span><span class="sec-meta" id="check_meta"></span></summary>
+    <div class="group">
+      <p class="hint" id="check_notice" hidden></p>
+      <div id="check_rows"></div>
+      <div class="test"><button id="check_again">Re-check</button><span id="check_when" role="status"></span></div>
+    </div>
+  </details>
+
   <details class="section" id="sec-model" open>
     <summary><span class="sec-title">Model</span><span class="sec-meta" id="model_meta"></span></summary>
     <div class="switch" role="radiogroup" aria-label="Which model">
@@ -46,16 +55,18 @@
     <div class="group">
       <div class="row"><label for="classifier">Decision model<small>Built-in ours is always on. An open-source model can add caution</small></label><select id="classifier">
         <option value="">Built-in (ours, local)</option>
+        <option value="julia">Julia 1 (local /v1/systemone)</option>
         <option value="laya">Laya (local /v1/systemone)</option>
         <option value="nanojev">NanoJev (local /api/evaluate)</option>
         <option value="openai">Open model (OpenAI-compatible)</option>
       </select></div>
-      <div class="row"><label for="classifier_url">Address<small>Runs on this computer</small></label><input id="classifier_url" spellcheck="false" autocomplete="off" inputmode="url" placeholder="http://127.0.0.1:8000"></div>
-      <div class="row"><label for="classifier_model">Model<small>Optional for Laya; needed for OpenAI-compatible</small></label><input id="classifier_model" spellcheck="false" autocomplete="off" placeholder="optional"></div>
+      <div class="row"><label for="classifier_url">Address<small>Runs on this computer</small></label><input id="classifier_url" spellcheck="false" autocomplete="off" inputmode="url" placeholder="http://127.0.0.1:18002"></div>
+      <div class="row"><label for="classifier_model">Model<small>Optional for Julia and Laya; needed for OpenAI-compatible</small></label><input id="classifier_model" spellcheck="false" autocomplete="off" placeholder="optional"></div>
       <div class="subhead">Local open-source models — downloaded here, no cloud</div>
+      <div class="row"><span>Julia 1<small id="local_julia_status">Not downloaded · 588 MB · 144M params · runs locally on CPU</small></span><span class="pair"><button id="local_julia_get">Download</button><button id="local_julia_use">Use</button></span></div>
       <div class="row"><span>Laya<small id="local_laya_status">Not downloaded · 843 MB · runs locally on CPU</small></span><span class="pair"><button id="local_laya_get">Download</button><button id="local_laya_use">Use</button></span></div>
       <div class="row"><span>NanoJev<small id="local_nanojev_status">Not downloaded · 2.4 GB · 0.6B local model</small></span><span class="pair"><button id="local_nanojev_get">Download</button><button id="local_nanojev_use">Use</button></span></div>
-      <p class="hint" id="classifier_note">Laya, NanoJev and self-hosted open models run on this computer. Downloading stores the model in Swooplet's local folder; nothing is sent to a cloud service. If the local server is off, the built-in classifier keeps working.</p>
+      <p class="hint" id="classifier_note">Julia 1, Laya, NanoJev and self-hosted open models run on this computer. Julia 1 is the smallest local option (matching decision API, 144M parameters). Downloading stores the model in Swooplet's local folder; nothing is sent to a cloud service. If the local server is off, the built-in classifier keeps working.</p>
     </div>
   </details>
 
@@ -108,7 +119,7 @@
       <label class="row"><span>Practice<small>Only shows what it would do and presses nothing</small></span><input type="checkbox" id="practice" role="switch"></label>
       <label class="row"><span>Listen as soon as it opens</span><input type="checkbox" id="listen" role="switch"></label>
       <label class="row"><span>Sounds</span><input type="checkbox" id="sounds" role="switch"></label>
-      <label class="row"><span>Speak replies<small>Kokoro TTS · af_heart voice · runs locally; the result is read back naturally</small></span><input type="checkbox" id="speak" role="switch"></label>
+      <label class="row"><span>Speak replies<small>Kokoro TTS · bf_emma voice · runs locally; the result is read back naturally</small></span><input type="checkbox" id="speak" role="switch"></label>
       <div class="row"><span>Shortcut<small>Tap to open, hold to talk</small></span><button id="key"></button></div>
     </div>
   </details>

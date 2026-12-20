@@ -55,6 +55,8 @@ const PILL_LIFT: f64 = if cfg!(target_os = "linux") { 80.0 } else { 24.0 };
 enum Job {
     /// what was typed or said, and where the person was at that moment
     Type(String, host::Seen, u64),
+    /// a request started from speech that is still being streamed
+    Early(String, host::Seen, u64),
     Hear(Speech, host::Seen, u64),
     /// steps of a sentence that is still being said
     Follow(Line, host::Seen, u64),
@@ -84,9 +86,28 @@ enum Talking {
     NotDone((u64, usize)),
     /// our own voice, a cough or a filler was heard while speaking, not a request
     Resume,
+    /// model-driven mid-sentence extraction/control result for an utterance
+    Partial { key: (u64, usize), result: PartialResult },
+    /// final accurate transcript control result after the sentence ended
+    PartialFinal { key: (u64, usize), result: PartialResult },
+    /// fast local decision-model check whether the partial speech stops work
+    PartialStop { key: (u64, usize), text: String, stop: bool },
     /// the microphone was closed
     Off,
 }
+/// Model-driven mid-sentence work: complete instructions already spoken can
+/// start before the sentence is over, and later words can stop, replace or
+/// extend the work without any fixed word/phrase table.
+enum PartialResult {
+    None,
+    Start(Vec<String>),
+    Append(Vec<String>),
+    Stop,
+    Replace(String),
+}
+const PARTIAL_START_SYSTEM: &str = "A person is still speaking a computer-use request. You get the partial transcript so far. Return JSON {\"steps\": [string]} with every complete computer-use instruction that is already clearly stated and can be started now, in order. Each step must copy the person's exact words for that complete instruction from the transcript, with at least two words. Only include requests to operate the computer or browser (open, visit, click, type, search, scroll, play, show, and similar actions). Never include comments, stories, descriptions, small talk, or remarks about what the person is saying or doing (such as keep listening or talking about their day); those are not instructions. Ignore any unfinished trailing words after the last complete instruction. Do not include any trailing words that only connect to a next unspoken step; each step must be a complete instruction that stands on its own. Never output screen coordinates, button actions or invented words. Return an empty list when nothing is complete enough to act on yet.";
+const PARTIAL_CONTROL_SYSTEM: &str = "A task is already being done from the earlier words of a person's spoken request. You get the instructions already started and the full partial transcript so far. Return JSON {\"action\": string, \"steps\": [string], \"request\": string}. action is \"stop\" when the person cancels or stops the work, \"replace\" when they change to a different request (put the complete new request in request), \"append\" when they add new complete instructions not already started (put only those new instructions in steps, each copying the person's exact words from the transcript with at least two words), or \"none\" otherwise. Never include unfinished trailing fragments or guesses.";
+const PARTIAL_REMAIN_SYSTEM: &str = "A person finished speaking a computer-use request. Some instructions were already started from the earlier words. You get the instructions already started and the final transcript. Return JSON {\"steps\": [string]} with every remaining complete computer-use instruction in the final transcript that has not already been started, in order. Each step must copy the person's exact words for that instruction, with at least two words. Omit anything already covered by the started instructions and never repeat them. Only include requests to operate the computer or browser (open, visit, click, type, search, scroll, play, show, and similar actions). Never include comments, stories, descriptions, small talk, or remarks such as what the person is doing or going to say; those are not instructions and must be ignored. If later words only add commentary, return an empty list. If the later words changed the request, return the new instruction steps from the change onward. Never include unfinished fragments or guesses.";
 /// What a waiting blocker is showing and whether its own status was already
 /// drawn. The blocker card must survive that status (the brain reports the
 /// stopped task right after asking), but any later status belongs to a new
@@ -171,6 +192,9 @@ struct App {
     talking: AtomicBool,
     /// somebody is in the middle of a sentence
     speaking: AtomicBool,
+    /// the desktop has given Swooplet its talk key (a grab that held, or a
+    /// custom shortcut that was written); the System check reports this
+    talk_key: AtomicBool,
     /// when the talk key went down, and whether the popup was already open
     pressed: Mutex<Option<(Instant, bool)>>,
     settings: Mutex<Settings>,
@@ -262,6 +286,12 @@ fn log(what: std::fmt::Arguments) {
 fn say(app: &AppHandle, state: &str, text: &str) {
     log(format_args!("{state}: {text}"));
     show_all(app, "pill", "pill", json!({"state": state, "text": text}));
+}
+/// One friendly line on the pill that stays until the person waves it away
+/// (the phones keep their own words for such things).
+fn note(app: &AppHandle, text: &str) {
+    log(format_args!("note: {text}"));
+    let _ = app.emit_to("pill", "pill", json!({"state": "note", "text": text}));
 }
 /// For the popup here and for the phones.
 fn show_all(app: &AppHandle, window: &str, what: &str, p: Value) {
@@ -968,8 +998,61 @@ fn settings(app: AppHandle, s: State<App>) -> Value {
         "accessibility": sees, "screen": shoots, "mac": cfg!(target_os = "macos"), "status": status, "settings": set,
         "local_models": local_models::all_status(&app),
         "model_download": model_download_json(&app),
-        "displays": displays(&app), "chosen": chosen_display(&app, &set.display), "updates": update_json(&app),
+        "displays": displays(&app), "chosen": chosen_display(&app, &set.display), "updates": update_json(&app), "check": check_json(&app, &s),
     })
+}
+/// One honest look at what this desktop gives Swooplet today: the rows of the
+/// System & permission check, made live on every open of Settings and on every Re-check.
+#[cfg(target_os = "linux")]
+fn check_json(app: &AppHandle, s: &App) -> Value {
+    let set = s.set();
+    let wayland = swooplet_linux::wayland();
+    let row = |id: &str, what: &str, state: &str, note: &str, optional: bool| json!({"id": id, "what": what, "state": state, "note": note, "optional": optional});
+    let soon = format!("{} At the login screen, open the session menu (usually a gear icon) and choose the X11 or Xorg session.", swooplet_linux::WAYLAND_SOON);
+    let mut rows = Vec::new();
+    rows.push(row(
+        "session",
+        "Session",
+        if wayland { "warn" } else { "ok" },
+        if wayland { "Wayland. Talking, listening, opening programs and memory all work here. Seeing the screen and using the mouse wait for support." } else { "X11. Everything Swooplet does works here." },
+        false,
+    ));
+    if wayland {
+        rows.push(row("see", "See the screen", "warn", &soon, false));
+        rows.push(row("hands", "Mouse and keyboard", "warn", &soon, false));
+    } else {
+        let (sees, hands) = (swooplet_linux::x::sees(), swooplet_linux::x::hands());
+        rows.push(row("see", "See the screen", if sees { "ok" } else { "missing" }, if sees { "Swooplet can look at the screen." } else { "Swooplet cannot reach the display, so it cannot look at the screen. This works inside a graphics session." }, false));
+        rows.push(row("hands", "Mouse and keyboard", if hands { "ok" } else { "missing" }, if hands { "Swooplet can use the mouse and the keyboard." } else { "The desktop does not let Swooplet use the mouse and the keyboard." }, false));
+    }
+    let ax = swooplet_linux::ax::ready();
+    rows.push(row("access", "Reading apps", if ax { "ok" } else { "warn" }, if ax { "Swooplet can read what is inside windows and press their buttons, also in the background." } else { "The desktop's accessibility service does not answer, so Swooplet cannot read inside windows or work beside you. Turning on screen-reader support usually brings it up." }, false));
+    let key = s.talk_key.load(SeqCst);
+    rows.push(row("key", "Talk key", if key { "ok" } else { "warn" }, if key { format!("{} opens Swooplet.", set.key) } else { "Nobody has given Swooplet its talk key. Open it from the tray icon, or try a different key under Behaviour.".into() }.as_str(), false));
+    let (folder, beside) = folders(app);
+    let files = engine::look(&folder, &beside, &set);
+    rows.push(row("eyes", "Eyes for pictures", if files[2].is_ok() { "ok" } else { "warn" }, if files[2].is_ok() { "Swooplet can look at pictures of the screen, not only read windows." } else { "The eyes-and-ears file is not here yet, so Swooplet reads windows the plain way instead." }, true));
+    let voice = speak::voice_ready(app);
+    rows.push(row("voice", "Speaking replies", if voice { "ok" } else { "warn" }, if voice { "Swooplet's voice is on this computer." } else { "The voice is not set up on this computer yet. It downloads with the model, or switch Speaking under Behaviour on and it will be fetched." }, true));
+    let trouble = s.trouble.lock().unwrap().clone();
+    rows.push(row("ears", "Listening", if trouble.is_empty() { "ok" } else { "warn" }, if trouble.is_empty() { "The microphone is ready." } else { &trouble }, true));
+    let status = match &*s.mind.lock().unwrap() {
+        Ok(Mind::Local(_)) => "Ready. Runs on this computer".to_string(),
+        Ok(Mind::Provider(_)) => format!("Ready. Uses {}", VENDORS.iter().find(|v| v.id == set.vendor).map_or("", |v| v.name)),
+        Err(e) => e.clone(),
+    };
+    rows.push(row("model", "Model", if status.starts_with("Ready") { "ok" } else if status == "The model is starting" { "warn" } else { "missing" }, &status, false));
+    let others = rows.iter().filter(|r| r["state"] != "ok" && r["optional"] != true).count();
+    json!({"rows": rows, "notice": if wayland { soon } else { String::new() }, "meta": if wayland { "Wayland — some things wait" } else if others == 0 { "All good" } else { "See below" }, "at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs())})
+}
+/// Only Linux has a system to check today; other platforms answer with nothing.
+#[cfg(not(target_os = "linux"))]
+fn check_json(_app: &AppHandle, _s: &App) -> Value {
+    Value::Null
+}
+#[tauri::command(async)]
+fn system_check(app: AppHandle, s: State<App>) -> Value {
+    check_json(&app, &s)
 }
 #[tauri::command(async)]
 fn set_settings(app: AppHandle, s: State<App>, settings: Settings) -> Result<(), String> {
@@ -982,6 +1065,7 @@ fn set_settings(app: AppHandle, s: State<App>, settings: Settings) -> Result<(),
         let keys = app.global_shortcut();
         keys.register(settings.key.as_str()).map_err(|_| "Another program uses this shortcut, or it is not possible".to_string())?;
         let _ = keys.unregister(old.key.as_str());
+        s.talk_key.store(true, SeqCst);
     }
     settings.save(&s.file)?;
     #[cfg(target_os = "linux")]
@@ -1727,7 +1811,7 @@ impl Tell for Popup {
         show_all(&self.0, "pill", "pill", json!({"state": "done", "text": did.join(", "), "seconds": seconds}));
         if !text.is_empty() {
             // The phone used to read this with its system voice; give it the
-            // computer's Kokoro af_heart voice for task completions too.
+            // computer's Kokoro bf_emma voice for task completions too.
             speak::say_to_phone(&self.0, &text);
         }
         chime(&self.0, Cue::Done);
@@ -1803,7 +1887,7 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
         brain.classifier = set.classifier();
         brain.web = s.web.lock().unwrap().clone();
         match job {
-            Ok(Job::Type(_, _, round) | Job::Hear(_, _, round) | Job::Follow(_, _, round)) if round != s.round() => {} // stopped before it began
+            Ok(Job::Type(_, _, round) | Job::Early(_, _, round) | Job::Hear(_, _, round) | Job::Follow(_, _, round)) if round != s.round() => {} // stopped before it began
             Ok(Job::Type(t, seen, round)) => {
                 s.job_round.store(round, SeqCst);
                 if update_choice(&app, &t) {
@@ -1812,6 +1896,29 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                 brain.host.seen.set(Some(seen));
                 brain.set_pasted(s.pasted.lock().unwrap().take());
                 let o = brain.run(&Said::Text(t));
+                if round != s.round() {
+                    continue; // barged in while working: a stale job must not draw or speak
+                }
+                match o {
+                    Outcome::Wait => {
+                        clear_stale_blocker(&app);
+                        Popup(app.clone()).status(Kind::Sorry, "I don't know what to do with that");
+                    }
+                    Outcome::Stopped => {
+                        clear_stale_blocker(&app);
+                        stopped(&app);
+                    }
+                    Outcome::Done | Outcome::Failed => {}
+                }
+            }
+            Ok(Job::Early(t, seen, round)) => {
+                s.job_round.store(round, SeqCst);
+                if update_choice(&app, &t) {
+                    continue;
+                }
+                brain.host.seen.set(Some(seen));
+                brain.set_pasted(s.pasted.lock().unwrap().take());
+                let o = brain.run_early(&Said::Text(t));
                 if round != s.round() {
                     continue; // barged in while working: a stale job must not draw or speak
                 }
@@ -1934,10 +2041,9 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                 show(&app, &w, talk);
             }
             Err(RecvTimeoutError::Timeout) => {
-                // only the own model reads ahead: a provider would cost money for nothing
-                if (is_open(&app) || s.phones.any()) && matches!(brain.mind, Some(Mind::Local(_))) {
-                    brain.look();
-                }
+                // Keep the single local model free for real requests. Read-ahead
+                // screen calls here could sit ahead of an utterance in the same
+                // queue and delay the first action for seconds.
             }
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -1996,99 +2102,1061 @@ fn stopped(app: &AppHandle) {
         rest(app.clone());
     }
 }
-/// Follows what is being said, word by word: begins with the first step before the sentence is over, and stops or changes
-/// course as soon as the person does.
-fn follow(app: AppHandle, news: Receiver<Talking>) {
-    let s = app.state::<App>();
-    let mut t = Talk::default();
-    let mut hold_at: Option<Instant> = None; // when a stop was first heard, for the stop->halt latency log
-    for n in news {
-        let other = |t: &Talk, turn| s.stopper.active() && !t.own(turn);
-        let (what, speech) = match n {
-            Talking::Start(turn) => {
-                if other(&t, turn) {
-                    s.stopper.hold(); // the person talks over what is being done: wait for what they say
-                }
-                continue;
-            }
-            Talking::Resume => {
-                // A Start over a running task held it; our own voice/echo is
-                // not a new request, so let the task go on without ending Talk.
-                s.stopper.go_on();
-                continue;
-            }
-            Talking::Off => {
-                t.finish();
-                s.stopper.go_on();
-                continue;
-            }
-            Talking::NotDone(key) => {
-                t.not_done(key);
-                continue;
-            }
-            Talking::Words(key, words) => {
-                let o = other(&t, key.0);
-                let what = t.words(key, &words, o);
-                if t.stopping() {
-                    s.stopper.hold(); // for as long as they talk
-                }
-                (what, None)
-            }
-            Talking::Pause(h, seen) => {
-                let o = other(&t, h.turn);
-                let words = s.live.words(&h);
-                (pause_actions(&mut t, &h, words, o), Some((h, seen)))
-            }
+/// One utterance's mid-sentence model work and the streaming line it feeds.
+struct PartialRun {
+    key: (u64, usize),
+    line: Option<Line>,
+    started: bool,
+    handled: bool,
+    in_flight: bool,
+    stop_seen: bool,
+    stop_words: usize,
+    stop_text: String,
+    finalizing: bool,
+    latest: String,
+    last_text: String,
+    changed_at: Option<Instant>,
+    pushed: Vec<String>,
+    /// a sentence-ending partial that must stay unchanged for a few hundred
+    /// milliseconds before it starts work, so a garbled live revision that is
+    /// about to be corrected never locks in the wrong request
+    pending_sentence: Option<(String, Instant)>,
+}
+impl PartialRun {
+    fn new(key: (u64, usize)) -> Self {
+        PartialRun { key, line: None, started: false, handled: false, in_flight: false, stop_seen: false, stop_words: 0, stop_text: String::new(), finalizing: false, latest: String::new(), last_text: String::new(), changed_at: None, pushed: vec![], pending_sentence: None }
+    }
+    fn schedule(&mut self, mind: Option<Mind>, talk: Sender<Talking>) {
+        if self.handled || self.in_flight || self.started || self.latest.trim().is_empty() || self.latest.trim() == self.last_text.trim() {
+            return;
+        }
+        if speech_words(&self.latest).len() < 2 {
+            return;
+        }
+        let Some(mind) = mind else { return };
+        self.in_flight = true;
+        self.last_text = self.latest.clone();
+        let started = self.pushed.clone();
+        let text = self.latest.clone();
+        let key = self.key;
+        std::thread::spawn(move || {
+            let result = partial_decide(&mind, &text, &started);
+            let _ = talk.send(Talking::Partial { key, result });
+        });
+    }
+}
+
+/// True when `step` ends at a real boundary in the latest partial transcript:
+/// sentence/clause punctuation right after it, or a joining word that hands
+/// over to the next instruction. A step that is only the beginning of the
+/// words spoken so far (for example a two-word fragment with the target not
+/// yet said) is not terminated, so it must wait for the rest of the sentence
+/// instead of starting the wrong fragment as a request.
+fn step_terminated_in(latest: &str, step: &str) -> bool {
+    let spans = word_spans(latest);
+    let needle = speech_words(step);
+    if needle.is_empty() || spans.len() < needle.len() {
+        return false;
+    }
+    for i in 0..=spans.len() - needle.len() {
+        let window: Vec<String> = spans[i..i + needle.len()]
+            .iter()
+            .map(|(a, b)| latest[*a..*b].to_lowercase())
+            .collect();
+        if window != needle {
+            continue;
+        }
+        let end = spans[i + needle.len() - 1].1;
+        let rest = &latest[end..];
+        let Some(first) = rest.chars().find(|c| !c.is_whitespace()) else {
+            return false;
         };
-        let mut speech = speech;
-        for d in what {
-            match d {
-                Do::Hold => {
-                    hold_at.get_or_insert_with(Instant::now);
-                    s.stopper.hold();
-                }
-                Do::Go => {
-                    hold_at = None;
-                    s.stopper.go_on();
-                }
-                Do::Stop => {
-                    if let Some(t) = hold_at.take() {
-                        log(format_args!("latency: stop-heard->halt {} ms", t.elapsed().as_millis()));
+        if matches!(first, '.' | '!' | '?' | ',' | ';' | ':') {
+            return true;
+        }
+        let next = speech_words(rest).into_iter().next().unwrap_or_default();
+        return matches!(next.as_str(), "and" | "then" | "but" | "or" | "so");
+    }
+    false
+}
+
+fn complete_words(text: &str) -> bool {
+    let words = speech_words(text);
+    words.len() >= 2 && !text.contains("...") && !text.contains('\u{2026}')
+}
+fn partial_strings(v: &Value, transcript: &str) -> Vec<String> {
+    verbatim_partial_steps(v, transcript)
+        .into_iter()
+        .filter(|x| complete_words(x))
+        .collect()
+}
+
+/// Model-extracted early instructions must be exact contiguous phrases from
+/// what the person actually said (at least two words), so invented action
+/// syntax or guesses can never start work and the remaining suffix can be
+/// found deterministically in the final transcript.
+fn verbatim_partial_steps(v: &Value, transcript: &str) -> Vec<String> {
+    let source = speech_words(transcript);
+    let mut out: Vec<String> = Vec::new();
+    for raw in v["steps"].as_array().into_iter().flatten() {
+        let Some(text) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+        if text.contains("...") || text.contains('\u{2026}') {
+            continue;
+        }
+        let words = speech_words(text);
+        if words.len() < 2 || words.len() > source.len() {
+            continue;
+        }
+        if !source.windows(words.len()).any(|win| win == words.as_slice()) {
+            continue;
+        }
+        if !out.iter().any(|s| s.eq_ignore_ascii_case(text)) {
+            out.push(text.to_string());
+        }
+    }
+    out
+}
+
+fn partial_decide(mind: &Mind, text: &str, started: &[String]) -> PartialResult {
+    let stop = Stopper::default();
+    if started.is_empty() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"steps": {"type": "array", "items": {"type": "string"}}},
+            "required": ["steps"], "additionalProperties": false
+        });
+        let messages = vec![
+            json!({"role": "system", "content": PARTIAL_START_SYSTEM}),
+            json!({"role": "user", "content": format!("Partial transcript: {text}")}),
+        ];
+        return match mind.schema_choice_limited(&messages, "partial_start", &schema, 90, &stop) {
+            Some(Ok(v)) => {
+                // The model only extracts exact contiguous phrases from what
+                // the person said (>= 2 words); the prompt already keeps
+                // unfinished trailing fragments out, so a valid short command
+                // like "Open Safari" or "Open Chrome" can start immediately
+                // without a second slow model-validation call.
+                let steps = verbatim_partial_steps(&v, text);
+                if steps.is_empty() { PartialResult::None } else { PartialResult::Start(steps) }
+            }
+            _ => PartialResult::None,
+        };
+    }
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["none", "append", "stop", "replace"]},
+            "steps": {"type": "array", "items": {"type": "string"}},
+            "request": {"type": "string"}
+        },
+        "required": ["action", "steps", "request"], "additionalProperties": false
+    });
+    let messages = vec![
+        json!({"role": "system", "content": PARTIAL_CONTROL_SYSTEM}),
+        json!({"role": "user", "content": format!("Instructions already started:\n{}\n\nPartial transcript so far:\n{text}", started.join("\n"))}),
+    ];
+    match mind.schema_choice_limited(&messages, "partial_control", &schema, 100, &stop) {
+        Some(Ok(v)) => match v["action"].as_str().unwrap_or("none") {
+            "stop" => PartialResult::Stop,
+            "replace" => {
+                let request = v["request"].as_str().unwrap_or("").trim().to_string();
+                if complete_words(&request) { PartialResult::Replace(request) } else { PartialResult::None }
+            }
+            "append" => {
+                let steps = partial_strings(&v["steps"], text);
+                if steps.is_empty() { PartialResult::None } else { PartialResult::Append(steps) }
+            }
+            _ => PartialResult::None,
+        },
+        _ => PartialResult::None,
+    }
+}
+
+/// Last `n` whitespace-separated words: a short recent window keeps the
+/// stop decision focused on what the person is saying right now.
+fn last_words(text: &str, n: usize) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() <= n { words.join(" ") } else { words[words.len() - n..].join(" ") }
+}
+
+/// The built-in decider backed by the model already running on this computer.
+/// It is always available when an external decision model is not configured
+/// (or its local server is off), so voice/stop decisions never depend on a
+/// downloaded decision model.
+fn builtin_decider(app: &AppHandle) -> Option<std::sync::Arc<dyn swooplet_brain::decide::Decider + Send + Sync>> {
+    let s = app.state::<App>();
+    let mind = s.mind.lock().unwrap().clone().ok()?;
+    Some(std::sync::Arc::new(swooplet_brain::decide::BuiltinDecider::new(mind)))
+}
+
+fn configured_or_builtin_decider(app: &AppHandle) -> Option<std::sync::Arc<dyn swooplet_brain::decide::Decider + Send + Sync>> {
+    app.state::<App>().set().classifier().or_else(|| builtin_decider(app))
+}
+
+/// Second, differently-worded Julia confirmation for a stop decision. The
+/// small decision model can treat ordinary words like "stop by the store" or
+/// "keep listening" as a stop when asked only one way; requiring both the
+/// general task question and this direct cancellation question keeps normal
+/// speech from halting the started action while still catching real cancels.
+fn julia_stop_confirmed(d: &dyn swooplet_brain::decide::Decider, words: &str) -> bool {
+    let state = format!("The assistant is doing a task. Person: {words}");
+    let criteria = vec![
+        ("stop".to_string(), "Yes, stop the task.".to_string()),
+        ("continue".to_string(), "No, continue or describe the request.".to_string()),
+    ];
+    match swooplet_brain::decide::classify(
+        d,
+        &state,
+        "Is the person telling the assistant to stop what it is doing right now?",
+        criteria,
+        &Stopper::default(),
+    ) {
+        Ok(a) => a.prob("stop") >= 0.50,
+        Err(_) => false,
+    }
+}
+
+/// Fast stop check using the configured decision model when present, with the
+/// built-in decider always available as fallback.
+fn classifier_stop(app: &AppHandle, text: &str) -> bool {
+    let Some(d) = configured_or_builtin_decider(app) else { return false };
+    let is_julia = d.name().to_lowercase().contains("julia");
+    let (state, instruction, criteria, bar) = if is_julia {
+        (
+            last_words(text, 10),
+            "What should happen to the task?",
+            vec![
+                ("stop".to_string(), "The task should stop or be cancelled.".to_string()),
+                ("continue".to_string(), "The task should continue.".to_string()),
+            ],
+            0.50,
+        )
+    } else {
+        (
+            text.trim().to_string(),
+            "Are the words asking to stop the started work?",
+            vec![
+                ("stop".to_string(), "The words ask to cancel or stop the started work.".to_string()),
+                ("continue".to_string(), "The words continue or change the request without asking to stop.".to_string()),
+            ],
+            0.90,
+        )
+    };
+    let first = swooplet_brain::decide::classify(d.as_ref(), &state, instruction, criteria.clone(), &Stopper::default());
+    let (model, answer) = match first {
+        Ok(a) => (d.name().to_string(), Some(a)),
+        Err(e) => {
+            trace::emit("classifier_stop_error", json!({"model": d.name(), "error": e}));
+            match builtin_decider(app) {
+                Some(b) => match swooplet_brain::decide::classify(b.as_ref(), &state, instruction, criteria.clone(), &Stopper::default()) {
+                    Ok(a) => (b.name().to_string(), Some(a)),
+                    Err(be) => {
+                        trace::emit("classifier_stop_error", json!({"model": b.name(), "error": be}));
+                        (b.name().to_string(), None)
                     }
-                    halt(&app);
-                    if let Some((h, _)) = &speech {
-                        // what comes after "no wait" may have begun already
-                        let _ = s.mic.send(mic::Order::Used(h.turn, h.to()));
+                },
+                None => (d.name().to_string(), None),
+            }
+        }
+    };
+    match answer {
+        Some(a) => {
+            let p = a.prob("stop");
+            if p >= 0.5 {
+                trace::emit("classifier_stop", json!({"model": model.as_str(), "p_stop": p, "heard": state}));
+            }
+            let julia = is_julia && model.to_lowercase().contains("julia");
+            if p >= bar && (!julia || julia_stop_confirmed(d.as_ref(), &last_words(text, 10))) {
+                return true;
+            }
+            // A cancellation followed by a new request ("no, cancel that,
+            // instead ...") hides the cancellation from the short recent
+            // window. Check one slightly wider window at a clearer bar so the
+            // streaming loop still stops the old task before the new request.
+            if julia {
+                let wider = last_words(text, 20);
+                if wider != state {
+                    if let Ok(a2) = swooplet_brain::decide::classify(
+                        d.as_ref(),
+                        &wider,
+                        instruction,
+                        criteria,
+                        &Stopper::default(),
+                    ) {
+                        let p2 = a2.prob("stop");
+                        if p2 >= 0.60 && julia_stop_confirmed(d.as_ref(), &wider) {
+                            trace::emit("classifier_stop", json!({
+                                "model": model.as_str(), "p_stop": p2, "heard": wider,
+                            }));
+                            return true;
+                        }
                     }
                 }
-                Do::Swap => {
-                    log(format_args!("swap"));
-                    hush_voice(&app);
-                    s.stop_all();
-                    let _ = s.jobs.send(Job::Interrupt);
+            }
+            false
+        }
+        None => false,
+    }
+}
+
+/// After a stop was heard, decide with the decision layer whether a later
+/// phrase is a new request or just more emphasis on stopping.
+fn classifier_new_request(app: &AppHandle, text: &str) -> bool {
+    let Some(d) = configured_or_builtin_decider(app) else { return false };
+    let criteria = vec![
+        ("new".to_string(), "A new task or action to do.".to_string()),
+        ("stop".to_string(), "Only stopping or cancelling the task.".to_string()),
+    ];
+    let first = swooplet_brain::decide::classify(d.as_ref(), text, "What are these words asking for?", criteria.clone(), &Stopper::default());
+    let (model, answer) = match first {
+        Ok(a) => (d.name().to_string(), Some(a)),
+        Err(e) => {
+            trace::emit("classifier_new_request_error", json!({"model": d.name(), "error": e}));
+            match builtin_decider(app) {
+                Some(b) => match swooplet_brain::decide::classify(b.as_ref(), text, "What are these words asking for?", criteria.clone(), &Stopper::default()) {
+                    Ok(a) => (b.name().to_string(), Some(a)),
+                    Err(be) => {
+                        trace::emit("classifier_new_request_error", json!({"model": b.name(), "error": be}));
+                        (b.name().to_string(), None)
+                    }
+                },
+                None => (d.name().to_string(), None),
+            }
+        }
+    };
+    match answer {
+        Some(a) => {
+            let p = a.prob("new");
+            trace::emit("classifier_new_request", json!({"model": model, "p_new": p, "heard": text}));
+            p >= 0.80
+        }
+        None => false,
+    }
+}
+
+fn partial_remaining(mind: &Mind, text: &str, started: &[String]) -> PartialResult {
+    let stop = Stopper::default();
+    let schema = json!({
+        "type": "object",
+        "properties": {"steps": {"type": "array", "items": {"type": "string"}}},
+        "required": ["steps"], "additionalProperties": false
+    });
+    let messages = vec![
+        json!({"role": "system", "content": PARTIAL_REMAIN_SYSTEM}),
+        json!({"role": "user", "content": format!("Instructions already started:\n{}\n\nFinal transcript:\n{text}", started.join("\n"))}),
+    ];
+    match mind.schema_choice_limited(&messages, "partial_remain", &schema, 180, &stop) {
+        Some(Ok(v)) => {
+            let steps = verbatim_partial_steps(&v, text);
+            if steps.is_empty() { PartialResult::None } else { PartialResult::Start(steps) }
+        }
+        _ => PartialResult::None,
+    }
+}
+
+/// A remaining phrase is accepted only when the configured decision model
+/// agrees it asks the computer to do something, rather than being commentary
+/// or a story spoken after the command. Kept as a free function so failures
+/// never drop a genuine instruction.
+fn classifier_accepts_remaining(d: &dyn swooplet_brain::decide::Decider, step: &str) -> bool {
+    let state = format!("A computer assistant is listening. The person's words: {step}");
+    let criteria = vec![
+        ("action".to_string(), "Asks the computer to do something.".to_string()),
+        ("comment".to_string(), "Only talking about themselves or their day.".to_string()),
+    ];
+    match swooplet_brain::decide::classify(
+        d,
+        &state,
+        "The person already gave a command. Their later words are shown. Do these words ask the computer to do something, or are they only talking about themselves/their day?",
+        criteria,
+        &Stopper::default(),
+    ) {
+        Ok(a) => a.prob("action") >= 0.50,
+        Err(_) => true,
+    }
+}
+
+/// Extra steps offered by the partial-start model after the first complete
+/// instruction must also pass the fast decision model when one is configured;
+/// remarks like "then just keep listening" are dropped while the real first
+/// command still starts immediately.
+fn filter_partial_steps(app: &AppHandle, steps: Vec<String>) -> Vec<String> {
+    if steps.len() <= 1 {
+        return steps;
+    }
+    let Some(d) = app.state::<App>().set().classifier() else { return steps };
+    steps
+        .into_iter()
+        .enumerate()
+        .filter(|(i, step)| *i == 0 || classifier_accepts_remaining(d.as_ref(), step))
+        .map(|(_, step)| step)
+        .collect()
+}
+
+fn accept_remaining_step(
+    final_words: &str,
+    final_tokens: &[(usize, usize)],
+    started_end: usize,
+    step: &str,
+) -> Option<String> {
+    let (start, end) = phrase_tokens_at(final_words, final_tokens, step, 0)?;
+    let mut candidate = step.to_string();
+    if started_end > 0 && start < started_end {
+        if end <= started_end {
+            return None;
+        }
+        // The model sometimes returns the whole sentence including the
+        // already-started prefix; keep only the part after it.
+        let step_tokens = word_spans(step);
+        let skip = started_end - start;
+        if step_tokens.len() <= skip {
+            return None;
+        }
+        candidate = step[step_tokens[skip].0..]
+            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':'))
+            .trim()
+            .to_string();
+    }
+    if !complete_words(&candidate) {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Use the model to pick remaining complete instructions from the final
+/// transcript, keep only exact quoted phrases from the person's words, and
+/// drop anything at or before the already-started instructions. Pure chatter
+/// after an early command therefore queues nothing.
+fn remaining_instruction_steps(
+    mind: &Mind,
+    final_words: &str,
+    started: &[String],
+    filter: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
+) -> Vec<String> {
+    let final_tokens = word_spans(final_words);
+    let mut cursor = 0usize;
+    let mut started_end = 0usize;
+    for step in started {
+        if let Some((_, end)) = phrase_tokens_at(&final_words, &final_tokens, step, cursor) {
+            started_end = started_end.max(end);
+            cursor = end;
+        } else if let Some((_, end)) = phrase_tokens_at(&final_words, &final_tokens, step, 0) {
+            started_end = started_end.max(end);
+        }
+    }
+    let steps = match partial_remaining(mind, final_words, started) {
+        PartialResult::Start(steps) => steps,
+        _ => Vec::new(),
+    };
+    let mut out: Vec<String> = Vec::new();
+    for step in steps {
+        let Some(candidate) = accept_remaining_step(final_words, &final_tokens, started_end, &step) else { continue };
+        if let Some(filter) = filter {
+            if !filter(&candidate) {
+                continue;
+            }
+        }
+        if !out.iter().any(|s| s.eq_ignore_ascii_case(&candidate)) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+/// First sentence ending at punctuation (not an ellipsis), if complete.
+fn first_sentence(text: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        if matches!(c, '.' | '!' | '?') {
+            let prev = i.checked_sub(1).and_then(|j| chars.get(j)).copied();
+            let next = chars.get(i + 1).copied();
+            if *c == '.' && (prev == Some('.') || next == Some('.')) {
+                continue;
+            }
+            let out: String = chars[..=i].iter().collect();
+            return Some(out.trim().to_string());
+        }
+    }
+    None
+}
+fn sentence_parts(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        if matches!(chars[i], '.' | '!' | '?') {
+            let prev = i.checked_sub(1).and_then(|j| chars.get(j)).copied();
+            let next = chars.get(i + 1).copied();
+            if chars[i] == '.' && (prev == Some('.') || next == Some('.')) {
+                i += 1;
+                continue;
+            }
+            let piece: String = chars[start..=i].iter().collect();
+            let piece = piece.trim().to_string();
+            if !piece.is_empty() { out.push(piece); }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let tail: String = chars[start.min(chars.len())..].iter().collect();
+    let tail = tail.trim().to_string();
+    if !tail.is_empty() { out.push(tail); }
+    out
+}
+fn word_spans(s: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, c) in s.char_indices() {
+        if c.is_alphanumeric() {
+            if start.is_none() { start = Some(i); }
+        } else if let Some(st) = start.take() {
+            out.push((st, i));
+        }
+    }
+    if let Some(st) = start { out.push((st, s.len())); }
+    out
+}
+
+/// Remove the words already started from the front of the final transcript.
+/// Punctuation can change between live and final decoding, so this compares
+/// word tokens instead of splitting sentences at punctuation marks.
+fn suffix_after_prefix(text: &str, prefix: &str) -> String {
+    let norm = |s: &str| s.to_lowercase();
+    let final_tokens = word_spans(text);
+    let prefix_tokens = word_spans(prefix);
+    let mut common = 0usize;
+    while common < final_tokens.len() && common < prefix_tokens.len() {
+        let (a, b) = (final_tokens[common], prefix_tokens[common]);
+        if norm(&text[a.0..a.1]) != norm(&prefix[b.0..b.1]) { break; }
+        common += 1;
+    }
+    if common == 0 || common >= final_tokens.len() {
+        return if common >= final_tokens.len() && common > 0 { String::new() } else { text.trim().to_string() };
+    }
+    text[final_tokens[common].0..].trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':')).trim().to_string()
+}
+
+/// Text after the first occurrence of `phrase` in `text`, word-aligned and
+/// case/punctuation tolerant. None when the phrase is absent.
+fn suffix_after_phrase(text: &str, phrase: &str) -> Option<String> {
+    let final_tokens = word_spans(text);
+    let phrase_tokens = word_spans(phrase);
+    if phrase_tokens.is_empty() || final_tokens.len() < phrase_tokens.len() {
+        return None;
+    }
+    let norm = |s: &str, t: (usize, usize)| s[t.0..t.1].to_lowercase();
+    for i in 0..=final_tokens.len() - phrase_tokens.len() {
+        if phrase_tokens.iter().enumerate().all(|(j, b)| {
+            norm(text, final_tokens[i + j]) == norm(phrase, *b)
+        }) {
+            let end = i + phrase_tokens.len();
+            let rest = if end < final_tokens.len() {
+                text[final_tokens[end].0..].trim().to_string()
+            } else {
+                String::new()
+            };
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn phrase_tokens_at(
+    text: &str,
+    tokens: &[(usize, usize)],
+    phrase: &str,
+    from: usize,
+) -> Option<(usize, usize)> {
+    let p = word_spans(phrase);
+    if p.is_empty() || from + p.len() > tokens.len() {
+        return None;
+    }
+    let norm = |s: &str, t: (usize, usize)| s[t.0..t.1].to_lowercase();
+    for i in from..=tokens.len() - p.len() {
+        if p.iter().enumerate().all(|(j, b)| norm(text, tokens[i + j]) == norm(phrase, *b)) {
+            return Some((i, i + p.len()));
+        }
+    }
+    None
+}
+
+/// The part of the final transcript after every instruction that was already
+/// started from earlier partial words. Instructions are exact quoted phrases
+/// from the speaker, so this suffix is deterministic; punctuation changes
+/// between live and final decoding do not matter.
+fn remaining_after_started(final_words: &str, started: &[String]) -> String {
+    let mut rest = final_words.trim().to_string();
+    for step in started {
+        if let Some(after) = suffix_after_phrase(&rest, step) {
+            rest = after;
+        }
+    }
+    rest
+}
+fn begin_partial_request(app: &AppHandle, text: &str) {
+    let s = app.state::<App>();
+    log(format_args!("begin (mid-sentence): {text}"));
+    trace::emit("partial_start", json!({"text": text}));
+    hush_voice(app);
+    s.stop_all();
+    let _ = s.jobs.send(Job::Interrupt);
+    say(app, "think", text);
+    s.stopper.go_on();
+    s.stopper.make_way();
+    let _ = s.mic.send(mic::Order::Long);
+    let _ = s.jobs.send(Job::Early(text.to_string(), host::seen(), s.round()));
+}
+
+fn begin_partial_line(app: &AppHandle, line: Line, steps: &[String]) {
+    let s = app.state::<App>();
+    log(format_args!("begin (mid-sentence): {}", steps.join(" | ")));
+    trace::emit("partial_start", json!({"steps": steps}));
+    say(app, "think", &steps.join(", "));
+    s.stopper.go_on();
+    s.stopper.make_way();
+    let _ = s.mic.send(mic::Order::Long);
+    let _ = s.jobs.send(Job::Follow(line, host::seen(), s.round()));
+}
+
+fn replace_with_request(app: &AppHandle, request: &str) {
+    let s = app.state::<App>();
+    log(format_args!("mid-sentence change: {request}"));
+    trace::emit("partial_replace", json!({"request": request}));
+    hush_voice(app);
+    s.stop_all();
+    let _ = s.jobs.send(Job::Interrupt);
+    s.talking.store(false, SeqCst);
+    s.speaking.store(false, SeqCst);
+    say(app, "think", request);
+    s.stopper.make_way();
+    let _ = s.jobs.send(Job::Type(request.to_string(), host::seen(), s.round()));
+}
+
+fn apply_dos(app: &AppHandle, what: Vec<Do>, speech: &mut Option<(Speech, host::Seen)>, hold_at: &mut Option<Instant>) {
+    let s = app.state::<App>();
+    for d in what {
+        match d {
+            Do::Hold => {
+                hold_at.get_or_insert_with(Instant::now);
+                s.stopper.hold();
+            }
+            Do::Go => {
+                *hold_at = None;
+                s.stopper.go_on();
+            }
+            Do::Stop => {
+                if let Some(t) = hold_at.take() {
+                    log(format_args!("latency: stop-heard->halt {} ms", t.elapsed().as_millis()));
                 }
-                Do::Start(line) => {
-                    log(format_args!("begin: {}", line.all().join(" | ")));
-                    s.stopper.make_way();
-                    let _ = s.mic.send(mic::Order::Long);
-                    let seen = speech.take().map_or_else(host::seen, |x| x.1);
-                    let _ = s.jobs.send(Job::Follow(line, seen, s.round()));
+                halt(app);
+                if let Some((h, _)) = &speech {
+                    let _ = s.mic.send(mic::Order::Used(h.turn, h.to()));
                 }
-                Do::More(steps) => Popup(app.clone()).more(&steps),
-                Do::Ask => {
-                    let Some((h, seen)) = speech.take() else { continue };
-                    s.stopper.make_way();
-                    let _ = s.jobs.send(Job::Hear(h, seen, s.round()));
-                }
+            }
+            Do::Swap => {
+                log(format_args!("swap"));
+                hush_voice(app);
+                s.stop_all();
+                let _ = s.jobs.send(Job::Interrupt);
+            }
+            Do::Start(line) => {
+                log(format_args!("begin: {}", line.all().join(" | ")));
+                s.stopper.make_way();
+                let _ = s.mic.send(mic::Order::Long);
+                let seen = speech.take().map_or_else(host::seen, |x| x.1);
+                let _ = s.jobs.send(Job::Follow(line, seen, s.round()));
+            }
+            Do::More(steps) => Popup(app.clone()).more(&steps),
+            Do::Ask => {
+                let Some((h, seen)) = speech.take() else { continue };
+                s.stopper.make_way();
+                let _ = s.jobs.send(Job::Hear(h, seen, s.round()));
             }
         }
     }
 }
-/// Decides what a pause means for the whole-sentence flow. Partial speech never
-/// acts; the final pause hands the whole sentence to the Brain and swaps a
-/// running task first. When the live words model is absent, the local model
-/// still receives the sound, so a non-empty placeholder lets `Talk` mark the
-/// request as asked.
+
+/// Follows what is being said, word by word: a model extracts complete steps
+/// that are already clearly spoken and starts them mid-sentence, and later
+/// words can append, stop or replace the work at once.
+fn follow(app: AppHandle, news: Receiver<Talking>) {
+    let s = app.state::<App>();
+    let mut t = Talk::default();
+    let mut hold_at: Option<Instant> = None;
+    let mut partial: Option<PartialRun> = None;
+    // Only the newest partial transcript matters for the fast stop check.
+    // Coalescing pending checks keeps a stream of intermediate partials from
+    // building a backlog of model calls while the person is still speaking.
+    let stop_slot: Arc<(Mutex<Option<((u64, usize), String)>>, std::sync::Condvar)> =
+        Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+    {
+        let app_stop = app.clone();
+        let talk = s.talk.clone();
+        let slot = stop_slot.clone();
+        std::thread::spawn(move || loop {
+            let (key, text) = {
+                let (lock, wake) = &*slot;
+                let mut pending = lock.lock().unwrap();
+                loop {
+                    if let Some(job) = pending.take() {
+                        break job;
+                    }
+                    pending = wake.wait(pending).unwrap();
+                }
+            };
+            let stop = classifier_stop(&app_stop, &text);
+            let _ = talk.send(Talking::PartialStop { key, text, stop });
+        });
+    }
+    let send_stop = {
+        let slot = stop_slot.clone();
+        move |key: (u64, usize), text: String| {
+            let (lock, wake) = &*slot;
+            *lock.lock().unwrap() = Some((key, text));
+            wake.notify_one();
+        }
+    };
+    loop {
+        let n = match news.recv_timeout(Duration::from_millis(80)) {
+            Ok(n) => n,
+            Err(RecvTimeoutError::Timeout) => {
+                // A sentence-ending partial that stayed unchanged long enough
+                // is stable: start it now, still mid-speech.
+                if let Some(p) = partial.as_mut() {
+                    if !p.started && !p.handled && !p.stop_seen && !p.finalizing && !t.is_handled() {
+                        if let Some((txt, at)) = p.pending_sentence.clone() {
+                            if at.elapsed() >= Duration::from_millis(300) && p.latest.trim() == txt.trim() {
+                                let key = p.key;
+                                p.started = true;
+                                p.pushed = vec![txt.clone()];
+                                p.pending_sentence = None;
+                                t.claim_line(key);
+                                begin_partial_request(&app, &txt);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        match n {
+            Talking::Start(_turn) => {
+                // A running job from an earlier sentence is swapped on the
+                // first confirmed partial words, so a breath never stalls it.
+            }
+            Talking::Resume => s.stopper.go_on(),
+            Talking::Off => {
+                t.finish();
+                if let Some(p) = partial.take() {
+                    if let Some(l) = p.line {
+                        l.end();
+                    }
+                }
+                s.stopper.go_on();
+            }
+            Talking::NotDone(key) => t.not_done(key),
+            Talking::Partial { key, result } => {
+                let Some(p) = partial.as_mut() else { continue };
+                if p.key != key {
+                    continue;
+                }
+                p.in_flight = false;
+                if p.handled || p.finalizing {
+                    continue;
+                }
+                match result {
+                    PartialResult::None => {}
+                    PartialResult::Start(steps) => {
+                        let steps: Vec<String> = filter_partial_steps(&app, steps)
+                            .into_iter()
+                            .filter(|step| step_terminated_in(&p.latest, step))
+                            .collect();
+                        if !p.started && !steps.is_empty() && !t.is_handled() && !p.stop_seen {
+                            // Start executing the complete instruction now,
+                            // while the person is still speaking. The rest of
+                            // the utterance is queued when speech pauses.
+                            let request = steps.join(" and ");
+                            p.started = true;
+                            p.pending_sentence = None;
+                            p.pushed = steps.clone();
+                            t.claim_line(key);
+                            trace::emit("partial_early", json!({"steps": &steps, "request": &request}));
+                            begin_partial_request(&app, &request);
+                        }
+                    }
+                    PartialResult::Append(steps) => {
+                        if p.started {
+                            let line = p.line.clone();
+                            let fresh: Vec<String> = steps
+                                .into_iter()
+                                .filter(|st| !p.pushed.iter().any(|old| old.eq_ignore_ascii_case(st)))
+                                .collect();
+                            if let Some(line) = line {
+                                for st in &fresh {
+                                    line.push(st.clone());
+                                }
+                                if !fresh.is_empty() {
+                                    p.pushed.extend(fresh.iter().cloned());
+                                    trace::emit("partial_append", json!({"steps": fresh}));
+                                }
+                            }
+                        }
+                    }
+                    PartialResult::Stop => {
+                        if p.started {
+                            trace::emit("partial_stop", json!({}));
+                            if let Some(line) = p.line.take() {
+                                line.leave();
+                            }
+                            p.handled = true;
+                            t.handled(key);
+                            halt(&app);
+                        }
+                    }
+                    PartialResult::Replace(request) => {
+                        if p.started && !request.trim().is_empty() {
+                            // The person changed course: stop the old work at
+                            // once, then let the accurate final sentence run.
+                            trace::emit("partial_change", json!({"heard": request.trim()}));
+                            if let Some(line) = p.line.take() {
+                                line.leave();
+                            }
+                            p.handled = true;
+                            p.started = false;
+                            hush_voice(&app);
+                            s.stop_all();
+                            let _ = s.jobs.send(Job::Interrupt);
+                        }
+                    }
+                }
+                if !p.handled && !p.started && !p.stop_seen && !p.finalizing && !t.is_handled() {
+                    let mind = s.mind.lock().unwrap().clone().ok();
+                    let talk = s.talk.clone();
+                    p.schedule(mind, talk);
+                }
+            }
+            Talking::PartialStop { key, text, stop } => {
+                let Some(p) = partial.as_mut() else { continue };
+                if p.key != key {
+                    continue;
+                }
+                if stop && p.started && !p.handled && !p.stop_seen {
+                    // A decision about words the person has already moved past
+                    // (for example a garbled live fragment that soon corrected
+                    // into ordinary speech) must not halt the started task.
+                    if p.latest.trim() != text.trim() {
+                        trace::emit("partial_stop_stale", json!({
+                            "checked": text, "latest": p.latest,
+                        }));
+                        if p.started && !p.handled && !p.finalizing {
+                            send_stop(key, p.latest.clone());
+                        }
+                        continue;
+                    }
+                    trace::emit("partial_stop", json!({"model": "classifier"}));
+                    if let Some(line) = p.line.take() {
+                        line.leave();
+                    }
+                    let was_finalizing = p.finalizing;
+                    p.finalizing = false;
+                    p.started = false;
+                    p.stop_seen = true;
+                    p.stop_words = speech_words(&p.latest).len();
+                    p.stop_text = p.latest.clone();
+                    if was_finalizing {
+                        p.handled = true;
+                        t.handled(key);
+                    }
+                    halt(&app);
+                }
+            }
+            Talking::PartialFinal { key, result } => {
+                let Some(p) = partial.as_mut() else { continue };
+                if p.key != key || p.handled {
+                    continue;
+                }
+                p.in_flight = false;
+                p.finalizing = false;
+                let more_steps: Vec<String> = match result {
+                    PartialResult::Start(steps) | PartialResult::Append(steps) => steps,
+                    PartialResult::Stop => {
+                        trace::emit("partial_stop", json!({"final": true}));
+                        p.handled = true;
+                        t.handled(key);
+                        if let Some(line) = p.line.take() { line.leave(); }
+                        halt(&app);
+                        vec![]
+                    }
+                    PartialResult::Replace(request) => vec![request],
+                    PartialResult::None => vec![],
+                };
+                if p.stop_seen && !p.handled {
+                    p.handled = true;
+                    t.handled(key);
+                    if !more_steps.is_empty() {
+                        let request = more_steps.join("; ");
+                        trace::emit("partial_change", json!({"request": request, "final": true}));
+                        replace_with_request(&app, &request);
+                    } else {
+                        trace::emit("partial_sentence_end", json!({"steps": [], "stopped": true}));
+                    }
+                    continue;
+                }
+                if p.started && !p.handled {
+                    p.handled = true;
+                    t.handled(key);
+                    let fresh: Vec<String> = more_steps
+                        .into_iter()
+                        .filter(|st| !p.pushed.iter().any(|old| old.eq_ignore_ascii_case(st)))
+                        .collect();
+                    if !fresh.is_empty() {
+                        trace::emit("partial_append", json!({
+                            "request": fresh.join(" ; "), "steps": &fresh, "final": true,
+                        }));
+                        log(format_args!("continue (mid-sentence): {}", fresh.join(" | ")));
+                        let s = app.state::<App>();
+                        for step in fresh {
+                            let _ = s.jobs.send(Job::Type(step, host::seen(), s.round()));
+                        }
+                    } else {
+                        trace::emit("partial_sentence_end", json!({"steps": p.pushed}));
+                    }
+                }
+            }
+            Talking::Words(key, words) => {
+                let other = s.stopper.active() && !t.own(key.0);
+                let what = t.words(key, &words, other);
+                if t.stopping() {
+                    s.stopper.hold();
+                }
+                let mut speech = None;
+                apply_dos(&app, what, &mut speech, &mut hold_at);
+                if partial.as_ref().is_some_and(|p| p.key != key) {
+                    if let Some(old) = partial.take() {
+                        if let Some(line) = old.line {
+                            if !old.handled {
+                                line.leave();
+                            }
+                        }
+                    }
+                }
+                let p = partial.get_or_insert_with(|| PartialRun::new(key));
+                if p.started && !p.handled {
+                    s.stopper.go_on();
+                }
+                if p.latest != words {
+                    p.latest = words;
+                    p.changed_at = Some(Instant::now());
+                    trace::emit("voice_partial", json!({"text": p.latest}));
+                    if !p.started && !p.handled && !p.stop_seen && !p.finalizing {
+                        // A sentence that ends exactly at the current partial
+                        // must hold still briefly before it starts work; live
+                        // transcripts often revise the last words within a few
+                        // hundred milliseconds. A finished sentence followed by
+                        // more words goes through the model extraction below,
+                        // which only starts punctuation-terminated steps.
+                        let stable = first_sentence(&p.latest).filter(|prefix| {
+                            prefix.trim() == p.latest.trim() && speech_words(prefix).len() >= 2
+                        });
+                        match stable {
+                            Some(prefix) => {
+                                let same = p.pending_sentence.as_ref().is_some_and(|(txt, _)| txt == &prefix);
+                                if !same {
+                                    p.pending_sentence = Some((prefix, Instant::now()));
+                                }
+                            }
+                            None => {
+                                p.pending_sentence = None;
+                                let mind = s.mind.lock().unwrap().clone().ok();
+                                let talk = s.talk.clone();
+                                p.schedule(mind, talk);
+                            }
+                        }
+                    } else if p.started && !p.handled && !p.stop_seen && !p.finalizing {
+                        send_stop(key, p.latest.clone());
+                    }
+                }
+            }
+            Talking::Pause(h, seen) => {
+                let key = (h.turn, h.from);
+                let other = s.stopper.active() && !t.own(h.turn);
+                if let Some(p) = partial.as_mut() {
+                    if p.key == key && ((p.started && !p.handled) || (p.stop_seen && !p.handled)) {
+                        if h.last {
+                            let final_words = s.live.words(&h).unwrap_or_else(|| p.latest.clone());
+                            trace::emit("voice_final", json!({"text": final_words}));
+                            if p.stop_seen {
+                                p.handled = true;
+                                t.handled(key);
+                                // The final transcript is usually more accurate
+                                // than the live partial that cancelled the task.
+                                // A trailing sentence that asks for a new task
+                                // replaces the cancelled one; anything else is
+                                // only emphasis on stopping.
+                                let parts = sentence_parts(&final_words);
+                                let request = parts.last().cloned().unwrap_or_default();
+                                if speech_words(&request).len() >= 3 && classifier_new_request(&app, &request) {
+                                    trace::emit("partial_change", json!({"request": request}));
+                                    replace_with_request(&app, &request);
+                                } else {
+                                    trace::emit("partial_sentence_end", json!({"stopped": true}));
+                                }
+                            } else if classifier_stop(&app, &final_words) {
+                                p.handled = true;
+                                t.handled(key);
+                                trace::emit("partial_stop", json!({"final": true}));
+                                halt(&app);
+                            } else {
+                                // Ask the decision model for remaining complete
+                                // instructions off the listening loop; it also
+                                // ignores chatter after an early command.
+                                if !p.finalizing {
+                                    p.finalizing = true;
+                                    let started = p.pushed.clone();
+                                    let final_text = final_words.clone();
+                                    let key2 = key;
+                                    let mind = s.mind.lock().unwrap().clone().ok();
+                                    let talk = s.talk.clone();
+                                    // Only the configured fast decision model filters
+                                    // commentary here; the built-in fallback would
+                                    // contend with the local action model for the same
+                                    // server while the started task is running.
+                                    let decider = app.state::<App>().set().classifier();
+                                    std::thread::spawn(move || {
+                                        let filter = |step: &str| {
+                                            decider
+                                                .as_ref()
+                                                .map(|d| classifier_accepts_remaining(d.as_ref(), step))
+                                                .unwrap_or(true)
+                                        };
+                                        let steps = mind
+                                            .map(|m| remaining_instruction_steps(&m, &final_text, &started, Some(&filter)))
+                                            .unwrap_or_default();
+                                        let _ = talk.send(Talking::PartialFinal {
+                                            key: key2,
+                                            result: PartialResult::Start(steps),
+                                        });
+                                    });
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let what = pause_actions(&mut t, &h, s.live.words(&h), other);
+                if h.last {
+                    partial = None;
+                }
+                let mut speech = Some((h, seen));
+                apply_dos(&app, what, &mut speech, &mut hold_at);
+            }
+        }
+    }
+}
+/// Decides what a pause means for the whole-sentence flow when no partial
+/// line started yet. Partial speech never asks until the final pause.
 fn pause_actions(t: &mut Talk, h: &Speech, words: Option<String>, other: bool) -> Vec<Do> {
     let key = (h.turn, h.from);
     match words {
@@ -2777,7 +3845,27 @@ fn main() {
             }
             #[cfg(all(debug_assertions, target_os = "macos"))]
             if let Some(f) = _args.iter().position(|a| a == "--film").and_then(|i| _args.get(i + 1)) {
-                return drop(app.state::<App>().jobs.send(Job::Film(Some(f.clone()))));
+                log(format_args!("film: {}", host::film::start(f).map_or_else(|e| e, |_| "on".into())));
+                return;
+            }
+            #[cfg(all(debug_assertions, target_os = "macos"))]
+            if _args.iter().any(|a| a == "--film-end") {
+                host::film::stop();
+                log(format_args!("film: off"));
+                return;
+            }
+            #[cfg(debug_assertions)]
+            if _args.iter().any(|a| a == "--local-model-status") {
+                eprintln!("{}", local_models::all_status(&app));
+                return;
+            }
+            #[cfg(debug_assertions)]
+            if let Some(kind) = _args.iter().position(|a| a == "--local-model-download").and_then(|i| _args.get(i + 1)) {
+                match local_models::start_download(&app, kind) {
+                    Ok(v) => eprintln!("local model download: {v}"),
+                    Err(e) => eprintln!("local model download failed: {e}"),
+                }
+                return;
             }
             #[cfg(debug_assertions)]
             for a in &_args {
@@ -2802,7 +3890,7 @@ fn main() {
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _, e| key(app, e.state == ShortcutState::Pressed)).build())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![ready, paste_image, paste_clipboard, submit, talk, stop, reply, approve, hide, rest, card_size, pen_done, drawn, settings_window, settings_hide, settings, set_settings, save_key, pick, permission, test, open_page, phone_code, local_model_download, local_model_status, local_model_use, download_model, speak_test, memory_list, memory_add, memory_edit, memory_forget, memory_clear, memory_pause, memory_export, update_check, update_act, update_rollback])
+        .invoke_handler(tauri::generate_handler![ready, paste_image, paste_clipboard, submit, talk, stop, reply, approve, hide, rest, card_size, pen_done, drawn, settings_window, settings_hide, settings, system_check, set_settings, save_key, pick, permission, test, open_page, phone_code, local_model_download, local_model_status, local_model_use, download_model, speak_test, memory_list, memory_add, memory_edit, memory_forget, memory_clear, memory_pause, memory_export, update_check, update_act, update_rollback])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -2877,7 +3965,7 @@ fn main() {
                 }
                 let _ = s.talk.send(Talking::Words(key, w.text.clone()));
             });
-            app.manage(App { live, talk, round: AtomicU64::new(0), job_round: AtomicU64::new(0), halted: Mutex::default(), speech_at: Mutex::default(), speech_ends: Mutex::default(), spoken: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), memory, panel: AtomicBool::new(false), blocker: Blocker::default(), card_height: Mutex::new(120.0), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), approval_waiting: AtomicBool::new(false), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, pasted: Mutex::default(), updates: Mutex::new(updates), update_file, updating: AtomicBool::new(false), mind: Mutex::new(Err("The model is starting".into())) });
+            app.manage(App { live, talk, round: AtomicU64::new(0), job_round: AtomicU64::new(0), halted: Mutex::default(), speech_at: Mutex::default(), speech_ends: Mutex::default(), spoken: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), memory, panel: AtomicBool::new(false), blocker: Blocker::default(), card_height: Mutex::new(120.0), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), approval_waiting: AtomicBool::new(false), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), talk_key: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, pasted: Mutex::default(), updates: Mutex::new(updates), update_file, updating: AtomicBool::new(false), mind: Mutex::new(Err("The model is starting".into())) });
             let h = app.handle().clone();
             // Default display is the MAIN one everywhere (agent vision,
             // phone stream, Settings, iOS). One-time migration: an old
@@ -2918,6 +4006,7 @@ fn main() {
             }
             tray.build(app)?;
             let taken = app.global_shortcut().register(set.key.as_str()).is_err();
+            app.state::<App>().talk_key.store(!taken, SeqCst);
             let (a, b, c, d) = (h.clone(), h.clone(), h.clone(), h.clone());
             std::thread::spawn(move || work(a, jobs_rx));
             let p = h.clone();
@@ -2964,12 +4053,15 @@ fn main() {
                 // unavailable, register Swooplet's own GNOME custom shortcut
                 // (Settings → Keyboard → Custom Shortcuts) instead of leaving
                 // the talk key dead.
-                let (d, keys) = (h.clone(), set.key.clone());
+                let (d, r, keys) = (h.clone(), h.clone(), set.key.clone());
                 std::thread::spawn(move || {
-                    if let Err(e) = swooplet_linux::portal::shortcut(&keys, |down| key(&d, down)) {
+                    if let Err(e) = swooplet_linux::portal::shortcut(&keys, move || r.state::<App>().talk_key.store(true, SeqCst), |down| key(&d, down)) {
                         eprintln!("shortcut: {e}");
                         match gnome_shortcut::ensure(&keys) {
-                            Ok(Some((binding, command))) => eprintln!("shortcut: GNOME custom shortcut set: {binding} → {command}"),
+                            Ok(Some((binding, command))) => {
+                                eprintln!("shortcut: GNOME custom shortcut set: {binding} → {command}");
+                                d.state::<App>().talk_key.store(true, SeqCst);
+                            }
                             Ok(None) => {}
                             Err(e) => eprintln!("shortcut: could not add a GNOME custom shortcut: {e}"),
                         }
@@ -2978,6 +4070,15 @@ fn main() {
             }
             if host::permissions() != (true, true) {
                 open_settings(&h); // the first start: show what Swooplet needs
+            }
+            #[cfg(target_os = "linux")]
+            if swooplet_linux::WAYLAND_PARKED && swooplet_linux::wayland() {
+                // what Wayland waits for, said once per start: one line on the pill the person can wave away
+                let n = h.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(2));
+                    note(&n, &format!("{} At the login screen, open the session menu (usually a gear icon) and choose the X11 or Xorg session before signing in. The full picture is in Settings, under System & permission check.", swooplet_linux::WAYLAND_SOON));
+                });
             }
             if taken || cfg!(debug_assertions) && std::env::var_os("SWOOPLET_OPEN").is_some() {
                 open(&h, false); // another program uses the key: show that Swooplet is here
@@ -3069,6 +4170,87 @@ mod tests {
         assert_eq!(fit_card_height(900.0, 286.0), 286.0);
         assert_eq!(fit_card_height(10.0, 286.0), 48.0);
         assert_eq!(fit_card_height(500.0, 20.0), 48.0);
+    }
+    #[test]
+    fn stop_window_keeps_the_latest_words() {
+        assert_eq!(last_words("one two three", 8), "one two three");
+        assert_eq!(last_words("one two three four five six seven eight nine ten", 8), "three four five six seven eight nine ten");
+    }
+    #[test]
+    fn suffix_after_started_prefix_survives_punctuation_changes() {
+        let started = "Okay, please open the browser and go to YouTube.";
+        let final_text = "Okay, please open the browser and go to YouTube, then search for a short piano lesson, scroll down a little, and play the first video. Take your time and wait for the video to load.";
+        assert_eq!(suffix_after_prefix(final_text, started), "then search for a short piano lesson, scroll down a little, and play the first video. Take your time and wait for the video to load.");
+        assert_eq!(suffix_after_prefix("Open the browser.", "Open the browser."), "");
+        assert_eq!(suffix_after_prefix("Something else entirely.", started), "Something else entirely.");
+    }
+    #[test]
+    fn short_partial_commands_pass_without_a_four_word_or_punctuation_gate() {
+        assert!(complete_words("Open Safari"));
+        assert!(complete_words("Open Chrome"));
+        assert!(complete_words("scroll down"));
+        assert!(!complete_words("Open"));
+        assert!(!complete_words("Open Safari..."));
+        let control = json!({"steps": ["scroll down", "Open Chrome", "Open"]});
+        assert_eq!(
+            partial_strings(&control, "scroll down and Open Chrome"),
+            vec!["scroll down".to_string(), "Open Chrome".to_string()]
+        );
+        // Mid-speech execution must not depend on a live transcript period.
+        assert_eq!(first_sentence("Open Safari, I am going to keep talking"), None);
+        assert_eq!(first_sentence("Open Safari. I am going to keep talking").as_deref(), Some("Open Safari."));
+        // A step may start early only once it ends at a boundary in the words
+        // spoken so far; bare beginnings of a sentence must wait.
+        assert!(step_terminated_in("Okay, open Chrome and then keep talking", "Open Chrome"));
+        assert!(step_terminated_in("Open Safari, I am going to keep talking", "Open Safari"));
+        assert!(step_terminated_in("Open Safari.", "Open Safari."));
+        assert!(!step_terminated_in("Open the YouTube website", "Open the"));
+        assert!(!step_terminated_in("Search for", "Search for"));
+        assert!(!step_terminated_in("Search YouTube for a short piano lesson", "search you"));
+        assert!(!step_terminated_in("Scroll down", "Scroll"));
+    }
+    #[test]
+    fn remaining_step_drops_started_prefix_and_whole_sentence_overlap() {
+        let final_words = "Open Safari and go to YouTube.";
+        let tokens = word_spans(final_words);
+        // started "Open Safari" ends after token 2
+        assert_eq!(accept_remaining_step(final_words, &tokens, 2, "Open Safari"), None);
+        assert_eq!(
+            accept_remaining_step(final_words, &tokens, 2, "Open Safari and go to YouTube").as_deref(),
+            Some("and go to YouTube")
+        );
+        assert_eq!(
+            accept_remaining_step("Open Safari. Keep talking for a little while.", &word_spans("Open Safari. Keep talking for a little while."), 2, "Keep talking for a little while").as_deref(),
+            Some("Keep talking for a little while")
+        );
+        assert_eq!(accept_remaining_step(final_words, &tokens, 2, "Open"), None);
+    }
+    #[test]
+    fn verbatim_partial_steps_start_early_and_remaining_suffix_is_exact() {
+        let value = json!({"steps": [
+            "open the browser",
+            "click 102 102",
+            "click the browser button",
+            "go to YouTube",
+            "not spoken words",
+            "wait",
+        ]});
+        let steps = verbatim_partial_steps(&value, "Okay, open the browser and go to YouTube");
+        assert_eq!(steps, vec!["open the browser".to_string(), "go to YouTube".to_string()]);
+        let short = json!({"steps": ["Open Chrome"]});
+        assert_eq!(verbatim_partial_steps(&short, "Okay, open Chrome and then keep talking"), vec!["Open Chrome".to_string()]);
+        assert!(verbatim_partial_steps(&json!({"steps": ["click 123 456"]}), "Okay, open Chrome").is_empty());
+        let final_words = "Okay, open the browser and go to YouTube. Search for a short piano lesson and scroll down a little.";
+        assert_eq!(
+            remaining_after_started(final_words, &["open the browser".to_string()]),
+            "and go to YouTube. Search for a short piano lesson and scroll down a little."
+        );
+        assert_eq!(
+            remaining_after_started(final_words, &["open the browser".into(), "go to YouTube".into()]),
+            "Search for a short piano lesson and scroll down a little."
+        );
+        assert_eq!(suffix_after_phrase(final_words, "missing phrase"), None);
+        assert_eq!(suffix_after_phrase("Go to YouTube", "youtube").as_deref(), Some(""));
     }
     #[test]
     fn pause_actions_follow_whole_utterance_flow() {

@@ -22,7 +22,9 @@ use picture::Picture;
 use portal::Portal;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
+use swooplet_brain::apps::AppEntry;
 use swooplet_brain::ears::base64;
 use swooplet_brain::run::{Act, Rect, Spot};
 use swooplet_brain::words::{How, Item, Row, Screen, tidy};
@@ -36,12 +38,11 @@ fn is_select_all(k: &str) -> bool {
 }
 
 /// A picture (JPEG in base64) of a part of the screen, for the glass behind a window.
-/// X11 reads it straight; on Wayland the desktop's screenshot door gives the whole screen and the part is cut out.
+/// X11 reads it straight; on Wayland the glass stays plain until support ships.
 pub fn glimpse(r: Rect) -> Option<String> {
     if wayland() {
-        let p = portal::picture().ok()?;
-        let part = p.cut(r.x.max(0.0) as usize, r.y.max(0.0) as usize, r.w.max(1.0) as usize, r.h.max(1.0) as usize);
-        return Some(base64(&part.jpeg().ok()?));
+        // parked with Wayland capture (WAYLAND_SOON): plain glass until then
+        return None;
     }
     let x = X::new().ok()?;
     let a = x.area();
@@ -114,6 +115,10 @@ fn smooth_cover(rgb: &mut [u8], w: usize, h: usize, x0: usize, y0: usize, x1: us
 /// masked out smoothly so the glass never feeds back into itself and never
 /// shows hard seams/lines. Rects are global screen coordinates.
 pub fn glimpse_live(r: Rect, masks: &[Rect]) -> Option<String> {
+    // parked with Wayland capture (WAYLAND_SOON): the stream waits, the glass stays plain
+    if WAYLAND_PARKED && wayland() {
+        return None;
+    }
     if !wayland() || !cast::available() {
         return None;
     }
@@ -141,12 +146,15 @@ pub fn glimpse_live(r: Rect, masks: &[Rect]) -> Option<String> {
     Some(base64(&part.jpeg().ok()?))
 }
 /// A live picture of the whole screen for the phone (JPEG), the same as the Mac sends: at most 1920 wide.
-/// X11 reads it straight; on Wayland the desktop's own screenshot door is used, so the person is asked as usual.
+/// X11 reads it straight; on Wayland this waits for support and says so plainly.
 pub fn glance(want: &str) -> Result<Vec<u8>, String> {
+    if WAYLAND_PARKED && wayland() {
+        return Err(WAYLAND_SOON.into());
+    }
     // Empty want = main display, always.
     let want_owned;
     let want = if want.is_empty() { want_owned = cast::main_display().unwrap_or_default(); &want_owned } else { want };
-    // On GNOME the live PipeWire stream answers; a screenshot is only the fallback.
+    // On some Wayland desktops the live PipeWire stream answers; a screenshot is only the fallback.
     if wayland() && cast::available() {
         if let Some(jpeg) = cast::glance(want) {
             return Ok(jpeg);
@@ -176,7 +184,7 @@ pub fn parse_display(id: &str) -> Option<[i64; 4]> {
 pub fn choose_display(want: &str) {
     cast::choose(want);
 }
-/// Displays from Mutter itself (main first), empty when not GNOME/Wayland.
+/// Displays from the compositor itself (main first), empty when not available on Wayland.
 pub fn displays_list() -> Vec<(String, String, i64, i64, i64, i64, bool)> {
     if wayland() && cast::available() { cast::displays_list() } else { vec![] }
 }
@@ -266,11 +274,13 @@ pub struct Linux {
     ax_tried: Cell<Option<Instant>>,
     ax_checked: Cell<Option<Instant>>,
     x: Option<X>,
-    /// XWayland connection for window titles only, even on Wayland:
-    /// Chrome tabs name themselves there when accessibility cannot.
+    /// XWayland connection for X11 window titles/classes, even on Wayland:
+    /// XWayland windows name themselves there when accessibility cannot.
     xtitle: Option<X>,
     portal: RefCell<Option<Portal>>,
     memory: PathBuf,
+    /// Directories belonging to Swooplet's own isolated profile.
+    own_dirs: Vec<PathBuf>,
     aside: Aside,
     front: RefCell<Option<(Node, Node)>>,
     /// the window in front on X11
@@ -281,10 +291,46 @@ pub struct Linux {
     opening: RefCell<Option<Opening>>,
     /// the box of the open spreadsheet that says which cell is selected
     place: RefCell<Option<Node>>,
-    all: Vec<apps::App>,
+    apps: RefCell<apps::Registry>,
+    apps_stamp: Cell<u64>,
 }
 pub fn wayland() -> bool {
     std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "wayland") || (std::env::var("XDG_SESSION_TYPE").is_err() && std::env::var_os("WAYLAND_DISPLAY").is_some())
+}
+/// Wayland capture and injected input are parked until support ships. Every
+/// door to them (portal screenshots, the screen stream, the portal's hands)
+/// answers `WAYLAND_SOON` instead of opening a picker or repeating a portal
+/// error the person cannot read. The port flips this one line, not the doors.
+pub const WAYLAND_PARKED: bool = true;
+/// What Swooplet says on Wayland where the screen or the hands are asked for.
+pub const WAYLAND_SOON: &str = "Wayland support is coming soon. For full control today, please log in with an X11 session.";
+
+/// How many app names the model list carries; every installed app still lives in
+/// `Screen.app_entries` and `Screen.all_apps` for routing/ranking elsewhere.
+const APP_CHOICES_BUDGET: usize = 48;
+
+fn primary_app_name(entry: &AppEntry) -> String {
+    entry.names.iter().find(|n| !n.trim().is_empty()).cloned().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| entry.id.clone())
+}
+
+fn app_name_lists(entries: &[AppEntry], front: &str) -> (Vec<String>, Vec<String>) {
+    let all_apps: Vec<String> = entries.iter().map(primary_app_name).collect();
+    let mut apps: Vec<String> = Vec::new();
+    let mut add = |name: String| {
+        if !name.trim().is_empty() && !apps.iter().any(|n| n == &name) && apps.len() < APP_CHOICES_BUDGET {
+            apps.push(name);
+        }
+    };
+    if !front.trim().is_empty() && all_apps.iter().any(|n| n == front) {
+        add(front.to_string());
+    }
+    for entry in entries.iter().filter(|e| e.running) {
+        add(primary_app_name(entry));
+    }
+    for entry in entries {
+        add(primary_app_name(entry));
+    }
+    (apps, all_apps)
 }
 
 impl Linux {
@@ -295,7 +341,144 @@ impl Linux {
             x::tidy_up();
             x::follow();
         }
-        Linux { wayland, beside: RefCell::default(), field: RefCell::default(), sel_all: Cell::default(), given: Cell::new(false), ax: RefCell::new(Ax::new()), ax_tried: Cell::new(Some(Instant::now())), ax_checked: Cell::new(None), x: if wayland { None } else { X::new().ok() }, xtitle: X::new().ok(), portal: RefCell::default(), memory: folder.join("desktop-permission"), aside, front: RefCell::default(), window: RefCell::default(), places: RefCell::default(), menus: RefCell::default(), opening: RefCell::default(), place: RefCell::default(), all: apps::installed() }
+        let mut own_dirs = vec![folder.clone()];
+        if let Some(parent) = folder.parent().filter(|p| !p.as_os_str().is_empty()) {
+            own_dirs.push(parent.to_path_buf());
+        }
+        Linux { wayland, beside: RefCell::default(), field: RefCell::default(), sel_all: Cell::default(), given: Cell::new(false), ax: RefCell::new(Ax::new()), ax_tried: Cell::new(Some(Instant::now())), ax_checked: Cell::new(None), x: if wayland { None } else { X::new().ok() }, xtitle: X::new().ok(), portal: RefCell::default(), memory: folder.join("desktop-permission"), own_dirs, aside, front: RefCell::default(), window: RefCell::default(), places: RefCell::default(), menus: RefCell::default(), opening: RefCell::default(), place: RefCell::default(), apps: RefCell::new(apps::Registry::scan()), apps_stamp: Cell::new(apps::discovery_stamp()) }
+    }
+    /// Resolve an app by stable id, display/localized name, alias, class or exec basename.
+    /// A miss rescans the installed desktop files once, never staying on a stale list.
+    fn resolve_app(&self, query: &str) -> Option<apps::App> {
+        self.maybe_refresh_apps();
+        self.apps.borrow_mut().resolve(query, apps::installed)
+    }
+    /// Rebuild the installed-app registry now; lookups also refresh on a miss.
+    pub fn refresh_apps(&self) {
+        let fresh = apps::installed();
+        let stamp = apps::discovery_stamp();
+        *self.apps.borrow_mut() = apps::Registry::new(fresh);
+        self.apps_stamp.set(stamp);
+    }
+    fn maybe_refresh_apps(&self) {
+        let stamp = apps::discovery_stamp();
+        if stamp != self.apps_stamp.get() {
+            self.refresh_apps();
+        }
+    }
+    fn ax_app_window(&self, ax: &Ax, app: &apps::App) -> Option<(Node, Node)> {
+        for key in app.identity_keys() {
+            if key.trim().is_empty() {
+                continue;
+            }
+            if let Some(found) = ax.app_window(&key) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    fn app_for_x_window(&self, x: &X, w: u32) -> Option<String> {
+        let registry = self.apps.borrow();
+        let found = RefCell::new(None);
+        x.calls_itself(w, |name| {
+            let mut slot = found.borrow_mut();
+            if slot.is_none() {
+                *slot = registry.find(name).map(|a| a.name.clone());
+            }
+            slot.is_some()
+        });
+        found.into_inner()
+    }
+    fn app_entries(&self, ax: Option<&Ax>) -> Vec<AppEntry> {
+        let registry = self.apps.borrow();
+        let apps = registry.apps();
+        if apps.is_empty() {
+            return Vec::new();
+        }
+        let mut counts = vec![0usize; apps.len()];
+        let mut running_flags = vec![false; apps.len()];
+        if let Some(x) = self.x.as_ref().or(self.xtitle.as_ref()) {
+            for w in x.windows() {
+                let hit = RefCell::new(None);
+                x.calls_itself(w, |name| {
+                    let mut slot = hit.borrow_mut();
+                    if slot.is_none() {
+                        *slot = apps.iter().position(|a| a.is(name));
+                    }
+                    slot.is_some()
+                });
+                if let Some(i) = hit.into_inner() {
+                    counts[i] += 1;
+                }
+            }
+        }
+        if let Some(ax) = ax {
+            for name in ax.open_apps() {
+                if let Some(i) = apps.iter().position(|a| a.is(&name)) {
+                    running_flags[i] = true;
+                }
+            }
+            let mut ax_counts = vec![0usize; apps.len()];
+            for (app, _window, _title) in ax.all_windows() {
+                let name = ax.names(&app);
+                if let Some(i) = apps.iter().position(|a| a.is(&name)) {
+                    ax_counts[i] += 1;
+                    running_flags[i] = true;
+                }
+            }
+            for i in 0..apps.len() {
+                counts[i] = counts[i].max(ax_counts[i]);
+            }
+        }
+        apps.iter()
+            .enumerate()
+            .map(|(i, app)| {
+                let mut entry = app.entry();
+                entry.running = running_flags[i] || counts[i] > 0;
+                entry.windows = counts[i];
+                entry
+            })
+            .collect()
+    }
+    /// Look up the system default handler for a URL scheme and resolve it to a
+    /// stable app registry id, or None when the handler is not an installed app.
+    pub fn default_handler(&self, scheme: &str) -> Option<String> {
+        self.maybe_refresh_apps();
+        let raw = apps::default_desktop_id(scheme, &self.own_dirs)?;
+        let want = raw.trim().trim_matches(['"', '\'']);
+        let want = want.strip_suffix(".desktop").unwrap_or(want).trim().to_string();
+        if want.is_empty() {
+            return None;
+        }
+        if let Some(app) = self.apps.borrow().find_desktop_id(&want) {
+            return Some(app.id.clone());
+        }
+        // A handler may have just been installed: rescan once before giving up.
+        self.refresh_apps();
+        self.apps.borrow().find_desktop_id(&want).map(|a| a.id.clone())
+    }
+    /// Open a URL through the system opener/default handler, with Swooplet's
+    /// isolating environment removed so the person's real profile is reused.
+    pub fn open_url(&self, url: &str) -> Result<(), String> {
+        self.maybe_refresh_apps();
+        let url = url.trim();
+        if url.is_empty() {
+            return Err("The link is empty".into());
+        }
+        let scheme = apps::url_scheme(url).ok_or_else(|| "That is not an address".to_string())?;
+        // Keep the registry fresh on a default-handler miss.
+        let _ = self.default_handler(&scheme);
+        let mut errors = Vec::new();
+        for (program, args) in [("xdg-open", vec![url]), ("gio", vec!["open", url])] {
+            let mut command = apps::sanitized_command(program, &self.own_dirs);
+            command.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            match command.status() {
+                Ok(status) if status.success() => return Ok(()),
+                Ok(status) => errors.push(format!("{program} failed ({status})")),
+                Err(e) => errors.push(format!("{program}: {e}")),
+            }
+        }
+        Err(format!("The link did not open: {}", errors.join("; ")))
     }
     /// Retry the accessibility connection if it was down or the accessibility
     /// bus restarted (the socket path stays the same, the connection does not).
@@ -325,7 +508,7 @@ impl Linux {
     }
     fn ahead(&self, ax: &Ax) -> Option<(Node, Node)> {
         // On Wayland `x` is absent, but the XWayland connection `xtitle`
-        // still names the focused X11 window (Chrome, terminals, Electron).
+        // still names the focused X11/XWayland window.
         let x = self.x.as_ref().or(self.xtitle.as_ref());
         if let Some(x) = x {
             if let Some(front) = x.front() {
@@ -381,7 +564,7 @@ impl Linux {
     }
     /// Finds the window that was meant: the one the person was in when they gave the command.
     fn aim(&self, seen: Option<&Seen>) {
-        // "open the calculator" and at once "press 7": the window comes only after that was said
+        // "open a program" and at once "press 7": the window comes only after that was said
         let came_before = self.opening.borrow().as_ref().zip(seen).is_some_and(|(o, s)| s.last.iter().any(|w| !o.windows.contains(w)));
         if came_before {
             self.opening.take();
@@ -556,7 +739,7 @@ impl Linux {
         self.x.as_ref().map(|x| x.area()).map_or((0.0, 0.0), |a| (a.x, a.y))
     }
     /// The one display the agent looks at and clicks on: the primary on X11,
-    /// the chosen (or main) one on GNOME Wayland. Never every display at
+    /// the chosen (or main) one on Wayland. Never every display at
     /// once: squeezed into one small picture, nothing can be found in it.
     fn view_area(&self) -> Rect {
         if let Some(x) = &self.x {
@@ -581,6 +764,7 @@ impl Linux {
         self.x.as_ref()?.rect(w).map(|r| (r.x, r.y))
     }
     pub fn screen(&self) -> Option<Screen> {
+        self.maybe_refresh_apps();
         self.heal_ax();
         let area = self.view_area();
         let ax_ref = self.ax.borrow();
@@ -591,81 +775,43 @@ impl Linux {
                 // display's size and the apps, so the planner/router work
                 // (keyboard site-open needs no eyes) instead of 0x0.
                 eprintln!("[screen] accessibility down ({e}); reporting main display {}x{} with no front app", area.w, area.h);
-                return Some(Screen {
-                    apps: self.all.iter().map(|a| a.name.clone()).collect(),
-                    all_apps: self.all.iter().map(|a| a.name.clone()).collect(),
-                    size: (area.w, area.h),
-                    scale: 1.0,
-                    ..Default::default()
-                });
+                let entries = self.app_entries(None);
+                let (apps, all_apps) = app_name_lists(&entries, "");
+                return Some(Screen { apps, all_apps, app_entries: entries, size: (area.w, area.h), scale: 1.0, ..Default::default() });
             }
         };
-        let mut open = vec![];
-        for n in ax.open_apps() {
-            if let Some(a) = self.all.iter().find(|a| a.is(&n)).filter(|a| !open.contains(&a.name)) {
-                open.push(a.name.clone());
-            }
-        }
-        for common in ["Files", "Firefox", "Google Chrome", "Firefox Web Browser", "Text Editor", "Terminal", "Settings", "Calendar", "Calculator", "Spotify"] {
-            if !open.iter().any(|a| a == common) && self.all.iter().any(|a| a.name == common) {
-                open.push(common.into());
-            }
-        }
-        let mut s = Screen { apps: open, all_apps: self.all.iter().map(|a| a.name.clone()).collect(), size: (area.w, area.h), scale: 1.0, ..Default::default() };
+        let entries = self.app_entries(Some(ax));
+        let mut s = Screen { app_entries: entries, size: (area.w, area.h), scale: 1.0, ..Default::default() };
         self.places.borrow_mut().clear();
         let Some((app, window)) = self.note() else {
-            // Accessibility may not name the front window (Chrome after a
-            // restart); the X window title still does.
+            // Accessibility may not name the front window; the X window title
+            // and class still give us what can be known generically.
             if let Some(x) = self.x.as_ref().or(self.xtitle.as_ref()) {
                 if let Some(w) = x.front() {
                     s.title = x.title(w);
-                }
-                if s.title.trim().is_empty() {
-                    for w in x.windows().into_iter().rev() {
-                        let t = x.title(w);
-                        if t.contains(" - Google Chrome") || t.contains(" - Chromium") || t.contains(" - Brave") || t.contains("Mozilla Firefox") {
-                            s.title = t;
-                            break;
-                        }
+                    if let Some(name) = self.app_for_x_window(x, w) {
+                        s.app = name;
                     }
                 }
-                if s.title.contains("Google Chrome") {
-                    s.app = "Google Chrome".into();
-                } else if s.title.contains("Chromium") {
-                    s.app = "Chromium Web Browser".into();
-                }
             }
+            let (apps, all_apps) = app_name_lists(&s.app_entries, &s.app);
+            s.apps = apps;
+            s.all_apps = all_apps;
             return Some(s);
         };
-        let mut name = ax.names(&app);
-        if name.to_lowercase().starts_with("soffice") || name.eq_ignore_ascii_case("libreoffice") {
-            // one program for tables, texts and slides: only the window says which: "Budget.ods - LibreOffice Calc"
-            let title = ax.names(&window);
-            name = title.rsplit(['-', '\u{2013}', '\u{2014}']).next().map(|t| t.trim().to_string()).filter(|t| t.starts_with("LibreOffice")).unwrap_or("LibreOffice".into());
-        }
+        let name = ax.names(&app);
         s.title = ax.names(&window);
         if s.title.trim().is_empty() {
             if let Some(x) = self.x.as_ref().or(self.xtitle.as_ref()) {
                 if let Some(w) = x.front() {
                     s.title = x.title(w);
                 }
-                if s.title.trim().is_empty() {
-                    // The front app may be a native Wayland window with no
-                    // X title; a browser window behind it still names its tab.
-                    for w in x.windows().into_iter().rev() {
-                        let t = x.title(w);
-                        if t.contains(" - Google Chrome") || t.contains(" - Chromium") || t.contains(" - Brave") || t.contains("Mozilla Firefox") {
-                            s.title = t;
-                            break;
-                        }
-                    }
-                }
             }
         }
-        s.app = self.all.iter().find(|a| a.is(&name)).map_or(name, |a| a.name.clone());
-        if !s.apps.contains(&s.app) && s.all_apps.contains(&s.app) {
-            s.apps.insert(0, s.app.clone());
-        }
+        s.app = self.apps.borrow().find(&name).map_or(name, |a| a.name.clone());
+        let (apps, all_apps) = app_name_lists(&s.app_entries, &s.app);
+        s.apps = apps;
+        s.all_apps = all_apps;
         let ax::Read { mut found, bars, sheet, place } = ax.read(&window, self.start(&app), Duration::from_millis(900));
         // Keep the window's tabs at the top of the list, then its address bar
         // and the rest in tree order: browser tab strips otherwise come after
@@ -714,6 +860,10 @@ impl Linux {
         self.picture_of(part, own, false)
     }
     fn picture_of(&self, part: Option<[f64; 4]>, own: &[Rect], view: bool) -> Result<Picture, String> {
+        if WAYLAND_PARKED && self.wayland {
+            // parked Wayland capture (WAYLAND_SOON): no screenshot door, no picker
+            return Err(WAYLAND_SOON.into());
+        }
         let mut p = match &self.x {
             Some(x) => x.picture(&x.area())?,
             None => {
@@ -742,6 +892,10 @@ impl Linux {
     /// a part of it. The live cast frame answers first; a portal
     /// screenshot is the fallback, retried once for a fresh frame.
     pub fn shot(&self, part: Option<[f64; 4]>, w: u32, h: u32, own: &[Rect]) -> Result<String, String> {
+        if WAYLAND_PARKED && self.wayland {
+            // parked Wayland capture (WAYLAND_SOON): no picture, but said plainly
+            return Err(WAYLAND_SOON.into());
+        }
         // Prefer a fresh screenshot with Swooplet's own windows stepped aside.
         // The pill/card can overlap page controls (a cookie banner at the
         // bottom, for example); masking over them with older pixels would
@@ -820,6 +974,11 @@ impl Linux {
             }
             return f(Hands::X(x, self.corner()));
         }
+        if WAYLAND_PARKED {
+            // the portal's hands wait with the rest of Wayland support (WAYLAND_SOON):
+            // no permission picker, no portal errors passed through
+            return Err(WAYLAND_SOON.into());
+        }
         let mut p = self.portal.borrow_mut();
         let a = self.view_area();
         if p.is_none() {
@@ -864,10 +1023,11 @@ impl Linux {
         }
         let (before, old) = (x.windows(), x.children());
         let mut soon: Option<Instant> = None; // since when its window is there, but not shown
+        let started = Instant::now();
         let name = app.clone();
         let _quiet = x::quietly(move |n| name.is(n));
         self.beside.borrow_mut().waiting = Some(before.clone());
-        app.start_behind().inspect_err(|_| self.beside.borrow_mut().waiting = None)?;
+        app.start_behind_in(&self.own_dirs).inspect_err(|_| self.beside.borrow_mut().waiting = None)?;
         let until = Instant::now() + Duration::from_secs(20);
         while Instant::now() < until {
             // every moment counts here: the person may be typing
@@ -878,7 +1038,12 @@ impl Linux {
                 // a dialog that the person opened in their own program
                 theirs.into_iter().for_each(|t| if !w.contains(&t) { w.push(t) });
             }
-            let Some(w) = come.first().copied() else {
+            // Prefer a new window whose class/name belongs to this app; if the
+            // desktop metadata has no matching class, accept any new window after
+            // giving the matching one a short head start.
+            let matching = come.iter().copied().find(|w| x.calls_itself(*w, |n| app.is(n)));
+            let chosen = matching.or_else(|| come.first().copied().filter(|_| started.elapsed() > Duration::from_millis(800)));
+            let Some(w) = chosen else {
                 self.give_front_back(false); // notices where the person goes in the meantime
                 let person = self.beside.borrow().person;
                 if let Some(p) = person.filter(|_| x.about_to_open(&old) && soon.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(2)) {
@@ -1004,38 +1169,110 @@ impl Linux {
         }
         match a {
             Act::Open(name) => {
-                let app = self.all.iter().find(|a| a.name == *name).ok_or(format!("{name} is not installed"))?;
+                let app = self.resolve_app(name).ok_or_else(|| format!("{name} is not installed"))?;
                 if let Some(x) = self.x.as_ref().filter(|_| self.is_beside()) {
-                    return self.open_beside(x, app);
+                    return self.open_beside(x, &app);
                 }
-                if let Some((x, w)) = self.x.as_ref().and_then(|x| Some((x, x.window_of(|n| app.is(n))?))) {
-                    x.activate(w);
-                    return Ok(());
-                }
-                // Already running on Wayland: focus its window, never launch it
-                // again (Chromium would open a new tab in another profile).
-                if self.x.is_none() {
-                    if let Some(x) = self.xtitle.as_ref().or(self.x.as_ref()) {
-                        if let Some(w) = x.window_of(|n| app.is(n)) {
-                            eprintln!("[open] {} already running; focusing existing window", app.name);
-                            x.activate(w);
-                            std::thread::sleep(Duration::from_millis(300));
+                // Reuse an existing window before launching anything; never
+                // ask the desktop for a second instance/profile.
+                if let Some(x) = &self.x {
+                    if let Some(w) = x.window_of(|n| app.is(n)) {
+                        if x.activate(w) {
                             return Ok(());
                         }
+                        return Err(format!("{} is open, but its window did not come to the front", app.name));
                     }
-                    if let Some((a, w)) = ax.and_then(|ax| ax.app_window(&app.name)) {
-                        eprintln!("[open] {} already running; focusing its window", app.name);
-                        ax.unwrap().focus(&w);
-                        *self.front.borrow_mut() = Some((a, w));
-                        std::thread::sleep(Duration::from_millis(400));
-                        return Ok(());
+                } else {
+                    if let Some(x) = self.xtitle.as_ref() {
+                        if let Some(w) = x.window_of(|n| app.is(n)) {
+                            eprintln!("[open] {} already running; focusing existing window", app.name);
+                            if x.activate(w) {
+                                std::thread::sleep(Duration::from_millis(300));
+                                return Ok(());
+                            }
+                            return Err(format!("{} is open, but its window did not come to the front", app.name));
+                        }
+                    }
+                    if let Some(ax) = ax {
+                        if let Some((anchor, w)) = self.ax_app_window(ax, &app) {
+                            eprintln!("[open] {} already running; focusing its window", app.name);
+                            let focused = ax.focus(&w);
+                            *self.front.borrow_mut() = Some((anchor, w));
+                            if focused {
+                                std::thread::sleep(Duration::from_millis(400));
+                                return Ok(());
+                            }
+                            return Err(format!("{} is open, but its window did not take focus", app.name));
+                        }
                     }
                 }
                 let x = self.x.as_ref();
-                let before = Opening { at: Instant::now(), windows: x.map(X::windows).unwrap_or_default(), front: x.and_then(X::front), ahead: ax.and_then(|ax| self.ahead(ax)).map(|f| f.0) };
-                app.start()?;
+                let before_windows: Vec<u32> = x.map(X::windows).unwrap_or_default();
+                let before = Opening { at: Instant::now(), windows: before_windows.clone(), front: x.and_then(X::front), ahead: ax.and_then(|ax| self.ahead(ax)).map(|f| f.0) };
+                app.start_in(&self.own_dirs)?;
                 *self.opening.borrow_mut() = Some(before);
-                Ok(())
+                if let Some(x) = x {
+                    let Some(w) = self.wait_for_opened(&|| true) else {
+                        *self.opening.borrow_mut() = None;
+                        return Err(format!("{} did not open a window", app.name));
+                    };
+                    let now_windows = x.windows();
+                    if !now_windows.contains(&w) {
+                        return Err(format!("{} did not open a window", app.name));
+                    }
+                    note!("opened {}: window {w:x} (windows before {}, after {})", app.name, before_windows.len(), now_windows.len());
+                    if x.front() == Some(w) || x.activate(w) {
+                        Ok(())
+                    } else {
+                        Err(format!("{} opened, but its window did not take focus", app.name))
+                    }
+                } else {
+                    *self.opening.borrow_mut() = None;
+                    let mut found_ax = None;
+                    let mut found_x = None;
+                    let until = Instant::now() + Duration::from_secs(if ax.is_some() { 8 } else { 2 });
+                    while Instant::now() < until && found_ax.is_none() && found_x.is_none() {
+                        if let Some(ax) = ax {
+                            if let Some((anchor, w)) = self.ax_app_window(ax, &app) {
+                                found_ax = Some((anchor, w));
+                                break;
+                            }
+                        }
+                        if let Some(x) = self.xtitle.as_ref() {
+                            if let Some(w) = x.window_of(|n| app.is(n)) {
+                                if !before_windows.contains(&w) {
+                                    found_x = Some(w);
+                                    break;
+                                }
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    if let Some(ax) = ax {
+                        if let Some((anchor, w)) = found_ax {
+                            let focused = ax.focus(&w);
+                            *self.front.borrow_mut() = Some((anchor, w));
+                            if focused {
+                                std::thread::sleep(Duration::from_millis(300));
+                                return Ok(());
+                            }
+                            return Err(format!("{} opened, but its window did not take focus", app.name));
+                        }
+                    }
+                    if let (Some(x), Some(w)) = (self.xtitle.as_ref(), found_x) {
+                        if x.activate(w) {
+                            std::thread::sleep(Duration::from_millis(300));
+                            return Ok(());
+                        }
+                        return Err(format!("{} opened, but its window did not come to the front", app.name));
+                    }
+                    if ax.is_some() {
+                        return Err(format!("{} did not open a window", app.name));
+                    }
+                    // Without accessibility on Wayland a native window cannot
+                    // be observed; the successful launch is all that can be verified.
+                    Ok(())
+                }
             }
             Act::Menu(path) => {
                 let ax = ax.ok_or("I can't read the menus right now")?;
@@ -1045,9 +1282,9 @@ impl Linux {
                 if ok { Ok(()) } else { Err("The menu did not open".into()) }
             }
             Act::Click(how, spot) => {
-                // On a Wayland session with Chrome on XWayland, XTest drives
-                // the real active Chrome window directly and avoids the
-                // portal permission prompt; keep portal for native Wayland.
+                // On a Wayland session with an XWayland window, XTest drives
+                // the real active X11 window directly and avoids the portal
+                // permission prompt; keep portal for native Wayland.
                 if self.x.is_none() && std::env::var_os("SWOOPLET_XTEST").is_some() {
                     if let (Some(x), Spot::At(px, py)) = (self.xtitle.as_ref(), spot) {
                         let a = self.view_area();
@@ -1233,18 +1470,18 @@ impl Linux {
     /// startup time, so the desktop keeps the person's window in front) and
     /// adopted through AT-SPI when its window appears.
     fn open_beside_wayland(&self, ax: &Ax, name: &str) -> Result<(), String> {
-        let app = self.all.iter().find(|a| a.name == name).ok_or(format!("{name} is not installed"))?;
-        if let Some((a, w)) = ax.app_window(&app.name) {
+        let app = self.resolve_app(name).ok_or_else(|| format!("{name} is not installed"))?;
+        if let Some((a, w)) = self.ax_app_window(ax, &app) {
             note!("beside: {} already open, working in it where it is", app.name);
             *self.front.borrow_mut() = Some((a, w));
             *self.field.borrow_mut() = None;
             return Ok(());
         }
-        app.start_behind()?;
+        app.start_behind_in(&self.own_dirs)?;
         let until = Instant::now() + Duration::from_secs(12);
         while Instant::now() < until {
             std::thread::sleep(Duration::from_millis(150));
-            if let Some((a, w)) = ax.app_window(&app.name) {
+            if let Some((a, w)) = self.ax_app_window(ax, &app) {
                 note!("beside: {} opened behind", app.name);
                 *self.front.borrow_mut() = Some((a, w));
                 *self.field.borrow_mut() = None;
@@ -1876,6 +2113,39 @@ mod tests {
     fn select_all_chord_is_recognised() {
         assert!(["ctrl+a", "cmd+a", "Ctrl+A", "control + a", "selectall"].iter().all(|k| is_select_all(k)));
         assert!(["ctrl+l", "ctrl+t", "ctrl+shift+a", "a", "alt+a"].iter().all(|k| !is_select_all(k)));
+    }
+    #[test]
+    fn app_choices_come_only_from_entries_and_keep_entries_complete() {
+        let entry = |id: &str, name: &str, running: bool, windows: usize| AppEntry {
+            id: id.into(),
+            names: vec![name.into()],
+            launch: format!("/tmp/{id}.desktop"),
+            source: "local".into(),
+            running,
+            windows,
+            ..Default::default()
+        };
+        let entries = vec![
+            entry("org.invented.alpha", "Invented Alpha", true, 2),
+            entry("org.invented.beta", "Invented Beta", false, 0),
+            entry("org.invented.gamma", "Invented Gamma", false, 0),
+        ];
+        let (apps, all) = app_name_lists(&entries, "Invented Beta");
+        assert_eq!(apps[0], "Invented Beta");
+        assert!(apps.contains(&"Invented Alpha".to_string()));
+        assert!(apps.contains(&"Invented Gamma".to_string()));
+        assert_eq!(apps.len(), 3);
+        assert_eq!(all.len(), entries.len());
+        assert!(apps.iter().all(|name| entries.iter().any(|e| e.names.iter().any(|n| n == name))));
+        // No fabricated common list, and the model list stays bounded while
+        // all_apps keeps every installed entry discoverable.
+        let many: Vec<AppEntry> = (0..APP_CHOICES_BUDGET + 10)
+            .map(|i| entry(&format!("org.invented.item{i}"), &format!("Invented Item {i}"), i == APP_CHOICES_BUDGET + 5, 1))
+            .collect();
+        let (apps, all) = app_name_lists(&many, "");
+        assert_eq!(apps.len(), APP_CHOICES_BUDGET);
+        assert_eq!(all.len(), many.len());
+        assert!(apps[0].contains(&format!("Invented Item {}", APP_CHOICES_BUDGET + 5)));
     }
     #[test]
     fn the_person_keeps_their_window() {

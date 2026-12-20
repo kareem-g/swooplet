@@ -2704,6 +2704,8 @@ impl<H: Host, T: Tell> Brain<H, T> {
         };
         let steps = parse(&answer);
         if matches!(steps.as_slice(), [Step::Look | Step::Wait]) {
+            let (list, rows) = (ahead.list.clone(), ahead.rows.clone());
+            self.choose_ahead(list, rows);
             return Some(answer);
         }
         let [Step::Click(how, To::Row(n))] = steps.as_slice() else { return None };
@@ -4320,7 +4322,6 @@ impl<H: Host, T: Tell> Brain<H, T> {
         if std::env::var_os("SWOOPLET_TRACE").is_some() {
             eprintln!("[model] list ({} rows):\n{}\n[model] answer: {:?}", self.list.rows.len(), list_text, a);
         }
-        self.read = self.list.text.clone();
         let raw_parsed = parse(&a);
         // A live desktop asks the action model first. Only an answer that is no
         // plain action (or a click on a page, which may mean a video) is worth

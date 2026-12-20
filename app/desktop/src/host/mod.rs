@@ -233,6 +233,10 @@ impl Host for Computer {
     fn responsive_actions(&self) -> bool {
         true
     }
+    #[cfg(target_os = "macos")]
+    fn digits(&self, words: &str) -> Option<String> {
+        native::digits(words)
+    }
 }
 
 /// The displays this computer has, main one first, with labels for Settings and the phone.

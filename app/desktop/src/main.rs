@@ -149,6 +149,8 @@ impl Blocker {
     }
 }
 struct App {
+    /// the words split last while they were being said, and their steps
+    heard: Arc<Mutex<Option<(String, Vec<String>)>>>,
     jobs: Sender<Job>,
     talk: Sender<Talking>,
     /// goes up whenever everything is stopped: jobs from before do not count any more
@@ -1807,6 +1809,10 @@ impl Tell for Popup {
         self.panel_ends();
         let text = did.iter().filter(|d| d.as_str() != "Answered").cloned().collect::<Vec<_>>().join(", ");
         log(format_args!("done: {} ({seconds:.3} s)", did.join(", ")));
+        if did.is_empty() {
+            // "never mind", or only a remark: nothing was done, so nothing is shown
+            return rest(self.0.clone());
+        }
         show_all(&self.0, "pill", "pill", json!({"state": "done", "text": did.join(", "), "seconds": seconds}));
         if !text.is_empty() {
             // The phone used to read this with its system voice; give it the
@@ -1875,6 +1881,7 @@ impl Popup {
 fn work(app: AppHandle, jobs: Receiver<Job>) {
     let s = app.state::<App>();
     let mut brain = Brain::new(host::Computer::new(app.clone()), Popup(app.clone()), None);
+    brain.heard = app.state::<App>().heard.clone();
     brain.stopper = s.stopper.clone();
     brain.memory = s.memory.clone();
     web_search(&s);
@@ -2197,6 +2204,9 @@ impl<T> Latest<T> {
         *lock.lock().unwrap() = Some(v);
         wake.notify_one();
     }
+    fn clear(&self) {
+        *self.0.0.lock().unwrap() = None;
+    }
     fn take(&self) -> Option<T> {
         let (lock, wake) = &*self.0;
         let mut slot = lock.lock().unwrap();
@@ -2300,10 +2310,13 @@ fn partial_steps(mind: &Mind, rest: &str, started: &[String], system: &str, name
 
 /// The steps in the words not started yet. The model on this computer splits
 /// them in the person's own words; a model elsewhere is asked for a list.
-fn heard_steps(mind: &Mind, rest: &str, started: &[String], system: &str, name: &str, most: u32) -> Vec<String> {
-    let t = Instant::now();
-    let steps = swooplet_brain::planner::split_words(mind, rest, !started.is_empty(), &Stopper::default())
-        .unwrap_or_else(|| partial_steps(mind, rest, started, system, name, most));
+fn heard_steps(mind: &Mind, rest: &str, started: &[String], system: &str, name: &str, most: u32, stop: &Stopper) -> Vec<String> {
+    let (t, job) = (Instant::now(), stop.job());
+    let steps = match swooplet_brain::planner::split_words(mind, rest, !started.is_empty(), stop) {
+        Some(steps) => steps,
+        None if stop.job() != job => return vec![], // newer words are there
+        None => partial_steps(mind, rest, started, system, name, most),
+    };
     trace::emit("heard_steps", json!({"words": rest, "steps": steps, "ms": t.elapsed().as_millis() as u64}));
     steps
 }
@@ -2311,7 +2324,7 @@ fn heard_steps(mind: &Mind, rest: &str, started: &[String], system: &str, name: 
 /// Runs off the listening loop. Mid-sentence: the steps spoken so far that
 /// the judge calls whole. Final: the steps left after the started ones, and
 /// after a cancel only when the words ask for something.
-fn extract(app: &AppHandle, job: &Extract) -> Vec<String> {
+fn extract(app: &AppHandle, job: &Extract, hurry: &Stopper) -> Vec<String> {
     let mind = app.state::<App>().mind.lock().unwrap().clone().ok();
     let Some(mind) = mind else { return vec![] };
     let rest = rest_of(&job.text, &job.cursor);
@@ -2328,10 +2341,13 @@ fn extract(app: &AppHandle, job: &Extract) -> Vec<String> {
                 return vec![];
             }
         }
-        let steps = heard_steps(&mind, &rest, &job.started, PARTIAL_REMAIN_SYSTEM, "partial_remain", 96);
+        let steps = heard_steps(&mind, &rest, &job.started, PARTIAL_REMAIN_SYSTEM, "partial_remain", 96, &stop);
         return last_steps(&job.cursor, &words, &steps).into_iter().map(|(step, _)| step).collect();
     }
-    let steps = heard_steps(&mind, &rest, &job.started, PARTIAL_START_SYSTEM, "partial_start", 64);
+    let steps = heard_steps(&mind, &rest, &job.started, PARTIAL_START_SYSTEM, "partial_start", 64, hurry);
+    if job.started.is_empty() && !steps.is_empty() {
+        *app.state::<App>().heard.lock().unwrap() = Some((rest.clone(), steps.clone()));
+    }
     let located = fresh_steps(&job.cursor, &words, &steps);
     // A step the person went on from is whole. Only one at the very end may be
     // cut off, so that one is judged; if it is held back, the next words or the
@@ -2498,12 +2514,15 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
     let mut hold_at: Option<Instant> = None;
     let mut partial: Option<PartialRun> = None;
     let extract_slot: Latest<Extract> = Latest::default();
+    // stops a look at half a sentence once the whole one is there: the model
+    // does one thing at a time, and now it has the real work to do
+    let hurry = Stopper::default();
     let cancel_slot: Latest<CancelCheck> = Latest::default();
     {
-        let (slot, talk, app2) = (extract_slot.clone(), s.talk.clone(), app.clone());
+        let (slot, talk, app2, hurry) = (extract_slot.clone(), s.talk.clone(), app.clone(), hurry.clone());
         std::thread::spawn(move || {
             while let Some(job) = slot.take() {
-                let steps = extract(&app2, &job);
+                let steps = extract(&app2, &job, &hurry);
                 let _ = talk.send(if job.last { Talking::Final { key: job.key, steps } } else { Talking::Extracted { key: job.key, text: job.text, steps } });
             }
         });
@@ -2644,6 +2663,7 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
                             trace::emit("voice_final", json!({"text": final_words}));
                             p.latest = final_words;
                             advance(&app, p, &mut t, true);
+                            hurry.stop();
                             extract_slot.put(Extract { key, text: p.latest.clone(), cursor: p.cursor.clone(), started: p.started.clone(), stopped: p.stopped, last: true });
                         }
                         continue;
@@ -2651,6 +2671,8 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
                 }
                 let what = pause_actions(&mut t, &h, s.live.words(&h), other);
                 if h.last {
+                    extract_slot.clear();
+                    hurry.stop();
                     partial = None;
                 }
                 let mut speech = Some((h, seen));
@@ -3485,7 +3507,7 @@ fn main() {
                 }
                 let _ = s.talk.send(Talking::Words(key, w.text.clone()));
             });
-            app.manage(App { live, talk, round: AtomicU64::new(0), job_round: AtomicU64::new(0), halted: Mutex::default(), speech_at: Mutex::default(), speech_ends: Mutex::default(), spoken: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), memory, panel: AtomicBool::new(false), blocker: Blocker::default(), card_height: Mutex::new(120.0), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), plan_steps: Mutex::default(), approval_waiting: AtomicBool::new(false), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), talk_key: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, pasted: Mutex::default(), updates: Mutex::new(updates), update_file, updating: AtomicBool::new(false), mind: Mutex::new(Err("The model is starting".into())) });
+            app.manage(App { heard: Arc::default(), live, talk, round: AtomicU64::new(0), job_round: AtomicU64::new(0), halted: Mutex::default(), speech_at: Mutex::default(), speech_ends: Mutex::default(), spoken: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), memory, panel: AtomicBool::new(false), blocker: Blocker::default(), card_height: Mutex::new(120.0), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), plan_steps: Mutex::default(), approval_waiting: AtomicBool::new(false), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), talk_key: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, pasted: Mutex::default(), updates: Mutex::new(updates), update_file, updating: AtomicBool::new(false), mind: Mutex::new(Err("The model is starting".into())) });
             let h = app.handle().clone();
             // Default display is the MAIN one everywhere (agent vision,
             // phone stream, Settings, iOS). One-time migration: an old

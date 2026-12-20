@@ -150,6 +150,9 @@ pub trait Host {
     /// paying the full vision-analysis round trip. Scripted/mock hosts keep
     /// the complete inspect/decision flow.
     fn responsive_actions(&self) -> bool { false }
+    /// The words with the numbers in them written in digits, when there are at
+    /// least two ("twelve times fifteen"). None when this computer can't tell.
+    fn digits(&self, _words: &str) -> Option<String> { None }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -367,6 +370,12 @@ pub struct Brain<H: Host, T: Tell> {
     /// action starts while the person is still speaking
     /// steps of a request that still wait behind a question to the person
     later: Vec<String>,
+    /// the words split last while they were being said, and their steps
+    pub heard: Arc<Mutex<Option<(String, Vec<String>)>>>,
+    /// what was going on when the person cut in, and when
+    cut: Option<(String, Instant)>,
+    /// the step was only a remark: nothing to do and nothing wrong
+    remark: bool,
     early_start: bool,
     /// the last screenshot saved by the screenshot action
     last_shot: Option<String>,
@@ -439,6 +448,8 @@ const ACT_TIMEOUT: Duration = Duration::from_secs(45);
 /// the person means. Measured on 26 requests: right ones 0.11 and up (but for
 /// two), wrong ones up to 0.05 (but for one).
 const FITS: f64 = 0.1;
+/// For so long after cutting in, "never mind" is about what was cut.
+const CUT: Duration = Duration::from_secs(12);
 const SCHEMA_TIMEOUT: Duration = Duration::from_secs(20);
 const DECISION_TIMEOUT: Duration = Duration::from_secs(6);
 const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -447,7 +458,7 @@ const VERIFY_TIMEOUT: Duration = Duration::from_secs(25);
 
 impl<H: Host, T: Tell> Brain<H, T> {
     pub fn new(host: H, tell: T, mind: Option<Mind>) -> Self {
-        Brain { host, tell, mind, coordinator: Coordinator::new(""), planner: None, planner_job: None, planner_hint: None, options: Options::default(), retry_policy: Some(RetryPolicy::default()), classifier: None, web: None, memory: None, last_failure: String::new(), context: Context::default(), context_tried: false, flushed: 0, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), last_analysis: String::new(), did: vec![], last_did: vec![], learned: None, drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0, pending: None, selected_all: false, blocked: None, goal: String::new(), ledger: ProgressLedger::new(), permissions: PermissionStore::new(), seen_tasks: Vec::new(), continuations: 0, next_remaining: None, early_start: false, last_shot: None, pasted: None, plan: None, obs_seq: 0, intent_cache: None, field_cache: None, last_focus: None, in_plan: false, typed_this_turn: false, default_ids: None, route_choice: None, later: vec![] }
+        Brain { host, tell, mind, coordinator: Coordinator::new(""), planner: None, planner_job: None, planner_hint: None, options: Options::default(), retry_policy: Some(RetryPolicy::default()), classifier: None, web: None, memory: None, last_failure: String::new(), context: Context::default(), context_tried: false, flushed: 0, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), last_analysis: String::new(), did: vec![], last_did: vec![], learned: None, drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0, pending: None, selected_all: false, blocked: None, goal: String::new(), ledger: ProgressLedger::new(), permissions: PermissionStore::new(), seen_tasks: Vec::new(), continuations: 0, next_remaining: None, early_start: false, last_shot: None, pasted: None, plan: None, obs_seq: 0, intent_cache: None, field_cache: None, last_focus: None, in_plan: false, typed_this_turn: false, default_ids: None, route_choice: None, later: vec![], heard: Arc::default(), cut: None, remark: false }
     }
     /// Start a fresh approval session: Session grants are dropped, while
     /// Surface/Always grants remain bound to their exact surface keys.
@@ -1026,6 +1037,10 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// every word of the request in order; one retry explains the rejection,
     /// then None (the caller uses the deterministic plan).
     fn split_request(&mut self, goal: &str, job: u64) -> Result<Option<Vec<String>>, Stop> {
+        let heard = self.heard.lock().unwrap().clone();
+        if let Some((_, steps)) = heard.filter(|(words, _)| phrase_key(words) == phrase_key(goal)) {
+            return Ok(Some(steps));
+        }
         if let Some(steps) = self.mind().ok().and_then(|m| planner::split_words(m, goal, false, &self.stopper)) {
             if let Ok(steps) = plan::validate_split(goal, &steps) {
                 return Ok(Some(steps));
@@ -1054,6 +1069,14 @@ impl<H: Host, T: Tell> Brain<H, T> {
             }
         }
         Ok(None)
+    }
+
+    /// Is this a remark, with nothing in it for the computer to do?
+    fn only_talk(&self, said: &Said) -> bool {
+        let Ok(Mind::Local(m)) = self.mind() else { return false };
+        let p = crate::judge::asks_by(m, said.words(), &self.stopper);
+        self.tell.trace("asks", json!({"said": said.words(), "p": p}));
+        p.is_some_and(|p| p < crate::judge::TALK_BY)
     }
 
     /// The control that does what the person said under another name, as the
@@ -2165,6 +2188,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 }
                 self.drop_blocked();
                 self.context.barge_in("");
+                self.cut = Some((task_goal.to_string(), Instant::now()));
             }
             Ok(false) if self.did.is_empty() => {
                 let _ = self.coordinator.apply_intent(ControlIntent::Quiet);
@@ -4039,6 +4063,18 @@ impl<H: Host, T: Tell> Brain<H, T> {
             return Ok(false);
         }
         let quick = self.host.responsive_actions();
+        self.remark = false;
+        // "Never mind" right after cutting in: what it is about has already
+        // stopped, so there is nothing left to do.
+        if let Some((doing, _)) = self.cut.take().filter(|(_, at)| quick && deep == 0 && self.alone && at.elapsed() < CUT) {
+            if let Ok(Mind::Local(m)) = self.mind() {
+                if crate::judge::cancels_by(m, &doing, said.words(), &self.stopper).is_some_and(|p| p >= crate::judge::CANCEL_BY) {
+                    self.tell.trace("cancel_heard", json!({"said": said.words(), "doing": doing}));
+                    return Ok(true);
+                }
+            }
+            if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
+        }
         let mut own_step = None;
         if quick && deep == 0 && self.plan.is_none() {
             // The action model does one thing at a time, so a request with
@@ -4109,6 +4145,15 @@ impl<H: Host, T: Tell> Brain<H, T> {
         // Action decision: native model over the raw numbered screen list.
         let list_text = self.action_list_text(said);
         let mut a = self.act_model(said, &list_text, job)?;
+        // A small model misreads numbers that are spoken out, so a sum is
+        // asked once more in digits.
+        if let Some(digits) = self.host.digits(said.words()).filter(|d| quick && d != said.words()) {
+            let sum = self.act_model(&Said::Text(digits), &list_text, job)?;
+            if matches!(parse(&sum).first(), Some(Step::Type(t)) if crate::sums::formula(t).is_some()) {
+                a = sum;
+            }
+            if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
+        }
         // "wait" means that the sentence sounds unfinished ("type hello").
         // Here it is finished, so say so the way writing does: with a full stop.
         if quick && matches!(parse(&a).first(), None | Some(Step::Wait)) && said.words().trim_end().ends_with(char::is_alphanumeric) {
@@ -4118,7 +4163,13 @@ impl<H: Host, T: Tell> Brain<H, T> {
         // "look" means that no name on the screen is what the person said. The
         // control can have another name ("times" for Multiply), so ask which
         // one it would be before searching the picture.
-        if quick && matches!(parse(&a).first(), Some(Step::Look)) {
+        let unsure = quick && matches!(parse(&a).first(), None | Some(Step::Look | Step::Wait));
+        let talk = unsure && self.only_talk(said);
+        if talk && deep > 0 {
+            self.remark = true;
+            return Ok(true);
+        }
+        if unsure && !talk && matches!(parse(&a).first(), Some(Step::Look)) {
             if let Some(found) = self.named_otherwise(said, &list_text, job) {
                 a = found;
             }
@@ -5062,7 +5113,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
             ok = self.one(&Said::Text(p.into()), deep + 1, job);
             // The app may still have been opening: look again once, but never
             // repeat a step that already did something.
-            let nothing = self.did.len() == before && !matches!(&ok, Ok(false));
+            let nothing = self.did.len() == before && !matches!(&ok, Ok(false)) && !self.remark;
             if !nothing || attempt > 0 || self.blocked.is_some() || !self.stopper.alive(job) { break; }
             self.tell.trace("step_retry", json!({"step": p, "why": ok.as_ref().err().map(|Stop(why)| why.clone())}));
             let _ = self.sleep_alive(700, job);
@@ -5086,6 +5137,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                         .collect();
                     self.tell.step(i, Progress::Done, &lines.join(", "))
                 }
+                Ok(_) if self.remark => self.tell.step(i, Progress::Done, ""),
                 Ok(_) => {}
             }
         }
@@ -5105,7 +5157,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 }
                 return Err(Stop(why.clone()));
             }
-            _ if self.did.len() == before => {
+            _ if self.did.len() == before && !self.remark => {
                 let why = format!("I don't know how to do this step: {p}");
                 if top {
                     self.tell.step(i, Progress::Wrong, &why);
@@ -6211,6 +6263,8 @@ mod tests {
         frozen: bool,
         human: std::cell::Cell<bool>,
         released: std::cell::Cell<bool>,
+        /// what the computer makes of a sentence with numbers in it
+        in_digits: Option<String>,
         /// stop the current job when its next status arrives, to model a barge-in racing a reply
         stop_on_status: RefCell<Option<Stopper>>,
         app_entries: RefCell<Vec<crate::apps::AppEntry>>,
@@ -6257,6 +6311,7 @@ mod tests {
         Frame::from_rgb(width, height, rgb).unwrap()
     }
     impl Host for std::rc::Rc<Pretend> {
+        fn digits(&self, _words: &str) -> Option<String> { self.in_digits.clone() }
         fn platform(&self) -> Platform { Platform::Mac }
         fn screen(&self) -> Option<Screen> {
             let i = |id, role, name: &str, value: &str| Item { id, role, name: name.into(), value: value.into() };
@@ -7886,12 +7941,12 @@ mod tests {
     #[test]
     fn a_button_with_another_name_is_found_before_the_picture_is_searched() {
         let split = r#"ONLY:{"steps":["keep this"]}"#;
-        let (p, mut b) = live(&["look", "yes ~ 0.1", split, "ONLY:click 003"], &[]);
+        let (p, mut b) = live(&["look", "yes ~ 0.1", "yes ~ 0.1", split, "ONLY:click 003"], &[]);
         assert_eq!(b.run(&Said::Text("keep this".into())), Outcome::Done, "{:?}", p.events.borrow());
         let did = p.did.borrow().clone();
         assert!(matches!(&did[..], [Act::Click(How::Click, Spot::Row(_))]), "{did:?}");
         // Named, but it does not do what was said: nothing is pressed for it.
-        let (p, mut b) = live(&["look", "no ~ 0.1", split, "ONLY:click 003"], &[]);
+        let (p, mut b) = live(&["look", "yes ~ 0.1", "no ~ 0.1", split, "ONLY:click 003"], &[]);
         let _ = b.run(&Said::Text("keep this".into()));
         assert!(!p.did.borrow().iter().any(|a| matches!(a, Act::Click(_, Spot::Row(_)))), "{:?}", p.did.borrow());
         assert!(p.events.borrow().iter().any(|(e, d)| e == "named_otherwise" && d["fits"] == 0.0));
@@ -7922,6 +7977,34 @@ mod tests {
         assert_eq!(b.run(&Said::Text("what is 509 times 100".into())), Outcome::Done);
         assert!(p.did.borrow().is_empty(), "{:?}", p.did.borrow());
         assert!(p.told.borrow().contains("50,900"), "{:?}", p.told.borrow());
+    }
+
+    #[test]
+    fn a_sum_said_in_words_is_worked_out_from_the_digits() {
+        let p = std::rc::Rc::new(Pretend { responsive: true, in_digits: Some("What is 509 times 100?".into()), ..Default::default() });
+        // the model misreads the words, and reads the digits right
+        let (m, _) = pretend(script(&["type 5+9*100", "type =509*100\nkey enter"], &[]));
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        assert_eq!(b.run(&Said::Text("What is five hundred and nine times one hundred?".into())), Outcome::Done);
+        assert!(p.told.borrow().contains("50,900"), "{:?}", p.told.borrow());
+    }
+
+    #[test]
+    fn a_remark_among_the_steps_does_nothing_and_is_not_a_failure() {
+        let split = r#"ONLY:{"steps":["open Quuxpad","I really like numbers"]}"#;
+        let (p, mut b) = live(&["click 006", "look", "no ~ 0.1", split, "ONLY:click 003"], &[]);
+        assert_eq!(b.run(&Said::Text("Open Quuxpad. I really like numbers.".into())), Outcome::Done, "{:?}", p.events.borrow());
+        assert_eq!(p.did.borrow().clone(), vec![Act::Open("org.example.quuxpad".into())]);
+    }
+
+    #[test]
+    fn never_mind_right_after_cutting_in_does_nothing() {
+        let (p, mut b) = live(&["yes ~ 0.1"], &[]);
+        b.cut = Some(("write a long story".into(), Instant::now()));
+        assert_eq!(b.run(&Said::Text("Never mind.".into())), Outcome::Done, "{:?}", p.events.borrow());
+        assert!(p.did.borrow().is_empty(), "{:?}", p.did.borrow());
+        assert!(!p.events.borrow().iter().any(|(e, _)| e == "tool_route" || e == "decision"));
+        assert!(p.events.borrow().iter().any(|(e, _)| e == "cancel_heard"));
     }
 
     #[test]

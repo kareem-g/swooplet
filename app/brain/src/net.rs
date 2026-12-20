@@ -201,7 +201,8 @@ impl Stopper {
         self.go_on();
         self.0.phase.store(IDLE, SeqCst);
     }
-    pub(crate) fn job(&self) -> u64 {
+    /// Changes with every `stop` and every new job.
+    pub fn job(&self) -> u64 {
         self.0.job.load(SeqCst)
     }
     /// Is this job still wanted? Waits while everything is held.

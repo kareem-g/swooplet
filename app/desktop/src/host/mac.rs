@@ -944,6 +944,59 @@ fn discover_apps() -> Vec<AppEntry> {
     finalize_entries(drafts)
 }
 
+/// Writes spoken-out numbers in digits ("five hundred and nine" is 509), with
+/// the reader of written-out numbers that macOS has for many languages. None
+/// with fewer than two numbers, so that "press one" stays as it was said.
+pub fn digits(words: &str) -> Option<String> {
+    use objc2_foundation::{NSLocale, NSNumberFormatter, NSNumberFormatterStyle, NSRange};
+    thread_local!(static READERS: Vec<Retained<NSNumberFormatter>> = {
+        let mut langs: Vec<String> = NSLocale::preferredLanguages().iter().take(3).map(|l| l.to_string()).collect();
+        if !langs.iter().any(|l| l.starts_with("en")) {
+            langs.push("en".into());
+        }
+        langs.iter().map(|l| {
+            let f = NSNumberFormatter::new();
+            f.setNumberStyle(NSNumberFormatterStyle::SpellOutStyle);
+            f.setLocale(Some(&NSLocale::localeWithLocaleIdentifier(&NSString::from_str(l))));
+            f.setLenient(true);
+            f
+        }).collect()
+    });
+    fn bare(w: &str) -> &str { w.trim_matches(|c: char| !c.is_alphanumeric()) }
+    let read = |f: &NSNumberFormatter, part: &[&str]| -> Option<i64> {
+        let last = part.len() - 1;
+        // a comma or stop inside: two things, not one number
+        if part[..last].iter().any(|w| bare(w).len() != w.len()) {
+            return None;
+        }
+        let text = NSString::from_str(&part.iter().map(|w| bare(w).to_lowercase()).collect::<Vec<_>>().join(" "));
+        let mut range = NSRange::new(0, text.length());
+        let mut out: Option<Retained<AnyObject>> = None;
+        unsafe { f.getObjectValue_forString_range_error(Some(&mut out), &text, &mut range) }.ok()?;
+        let n = out?.downcast::<NSNumber>().ok()?;
+        (range.length == text.length() && n.as_f64().fract() == 0.0 && n.as_i64() >= 0).then(|| n.as_i64())
+    };
+    let words: Vec<&str> = words.split_whitespace().collect();
+    READERS.with(|all| all.iter().find_map(|f| {
+        let (mut out, mut found, mut i) = (Vec::new(), 0, 0);
+        while i < words.len() {
+            let hit = (i + 1..=words.len().min(i + 10)).rev().find_map(|j| read(f, &words[i..j]).map(|n| (j, n)));
+            match hit {
+                Some((j, n)) => {
+                    let end = words[j - 1];
+                    out.push(format!("{n}{}", &end[end.trim_end_matches(|c: char| !c.is_alphanumeric()).len()..]));
+                    (found, i) = (found + 1, j);
+                }
+                None => {
+                    out.push(words[i].to_string());
+                    i += 1;
+                }
+            }
+        }
+        (found >= 2).then(|| out.join(" "))
+    }))
+}
+
 fn window_counts() -> HashMap<i32, usize> {
     use core_graphics::window::*;
     let Some(all) = copy_window_info(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID) else {
@@ -2277,6 +2330,15 @@ pub mod film {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spoken_numbers_become_digits_when_there_are_two() {
+        assert_eq!(digits("What is five hundred and nine times one hundred?").as_deref(), Some("What is 509 times 100?"));
+        assert_eq!(digits("work out twelve times fifteen").as_deref(), Some("work out 12 times 15"));
+        assert_eq!(digits("press one"), None);
+        assert_eq!(digits("open the point of sale"), None);
+    }
+
 
     fn s(v: &str) -> Plist {
         Plist::Str(v.to_string())

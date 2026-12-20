@@ -109,6 +109,11 @@ impl Line {
             false
         }))
     }
+    /// The step after the one being done, if it is known already.
+    pub fn upcoming(&self) -> Option<String> {
+        let s = self.0.0.lock().unwrap();
+        s.all.get(s.next).filter(|_| !s.left).cloned()
+    }
     pub fn take(&self, step: &str) -> Option<usize> {
         self.change(|s| {
             let at = s.next;

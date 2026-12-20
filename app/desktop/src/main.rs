@@ -1890,7 +1890,7 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
     loop {
         let job = jobs.recv_timeout(Duration::from_millis(600));
         let set = s.set();
-        brain.options = Options { careful: set.careful, practice: set.practice, language: set.language.clone(), judge: false };
+        brain.options = Options { careful: set.careful, practice: set.practice, language: set.language.clone(), judge: false, ahead: true };
         brain.classifier = set.classifier();
         brain.web = s.web.lock().unwrap().clone();
         match job {

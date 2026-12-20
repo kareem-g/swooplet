@@ -257,11 +257,33 @@ pub struct Options {
     /// reserved: let a local model judge control labels in addition to the
     /// structural gate. The runtime never replaces the gate with keywords.
     pub judge: bool,
+    /// choose the next step of a request while this one is being done
+    pub ahead: bool,
 }
 impl Default for Options {
     fn default() -> Self {
-        Options { careful: true, practice: false, language: "en".into(), judge: false }
+        Options { careful: true, practice: false, language: "en".into(), judge: false, ahead: false }
     }
+}
+
+/// What the model chose for the next step from the list it had just read. Asking
+/// again about the same list takes a tenth of a second, reading a new one most
+/// of one. It counts only if the controls are still the same afterwards.
+struct Ahead {
+    said: String,
+    list: String,
+    rows: Vec<crate::words::Row>,
+    stop: Stopper,
+    answer: std::sync::mpsc::Receiver<Option<String>>,
+}
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.stop.stop();
+    }
+}
+/// The controls in a list, without the texts that only show something.
+fn controls(rows: &[crate::words::Row]) -> impl Iterator<Item = (usize, &crate::words::Row)> {
+    rows.iter().enumerate().filter(|(_, r)| r.role != "text")
 }
 
 /// Optional policy for adaptive visual-grounding retries. On a no-change
@@ -376,6 +398,9 @@ pub struct Brain<H: Host, T: Tell> {
     cut: Option<(String, Instant)>,
     /// the step was only a remark: nothing to do and nothing wrong
     remark: bool,
+    /// the steps being done, and what was chosen for the next of them
+    steps: Option<Line>,
+    ahead: Option<Ahead>,
     early_start: bool,
     /// the last screenshot saved by the screenshot action
     last_shot: Option<String>,
@@ -458,7 +483,7 @@ const VERIFY_TIMEOUT: Duration = Duration::from_secs(25);
 
 impl<H: Host, T: Tell> Brain<H, T> {
     pub fn new(host: H, tell: T, mind: Option<Mind>) -> Self {
-        Brain { host, tell, mind, coordinator: Coordinator::new(""), planner: None, planner_job: None, planner_hint: None, options: Options::default(), retry_policy: Some(RetryPolicy::default()), classifier: None, web: None, memory: None, last_failure: String::new(), context: Context::default(), context_tried: false, flushed: 0, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), last_analysis: String::new(), did: vec![], last_did: vec![], learned: None, drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0, pending: None, selected_all: false, blocked: None, goal: String::new(), ledger: ProgressLedger::new(), permissions: PermissionStore::new(), seen_tasks: Vec::new(), continuations: 0, next_remaining: None, early_start: false, last_shot: None, pasted: None, plan: None, obs_seq: 0, intent_cache: None, field_cache: None, last_focus: None, in_plan: false, typed_this_turn: false, default_ids: None, route_choice: None, later: vec![], heard: Arc::default(), cut: None, remark: false }
+        Brain { host, tell, mind, coordinator: Coordinator::new(""), planner: None, planner_job: None, planner_hint: None, options: Options::default(), retry_policy: Some(RetryPolicy::default()), classifier: None, web: None, memory: None, last_failure: String::new(), context: Context::default(), context_tried: false, flushed: 0, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), last_analysis: String::new(), did: vec![], last_did: vec![], learned: None, drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0, pending: None, selected_all: false, blocked: None, goal: String::new(), ledger: ProgressLedger::new(), permissions: PermissionStore::new(), seen_tasks: Vec::new(), continuations: 0, next_remaining: None, early_start: false, last_shot: None, pasted: None, plan: None, obs_seq: 0, intent_cache: None, field_cache: None, last_focus: None, in_plan: false, typed_this_turn: false, default_ids: None, route_choice: None, later: vec![], heard: Arc::default(), cut: None, remark: false, steps: None, ahead: None }
     }
     /// Start a fresh approval session: Session grants are dropped, while
     /// Surface/Always grants remain bound to their exact surface keys.
@@ -2638,6 +2663,47 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         text
     }
+    /// Lets the model choose the next step from the list it has just read.
+    fn choose_ahead(&mut self, list: String, rows: Vec<crate::words::Row>) {
+        self.ahead = None;
+        let Some(said) = self.steps.as_ref().filter(|_| self.options.ahead).and_then(Line::upcoming) else { return };
+        let Ok(mind @ Mind::Local(_)) = self.mind().cloned() else { return };
+        let (tx, answer) = std::sync::mpsc::channel();
+        let stop = Stopper::default();
+        let (words, text, halt) = (said.clone(), list.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(mind.act(&text, &Ask { words: &words, sound: None }, &halt).ok());
+        });
+        self.ahead = Some(Ahead { said, list, rows, stop, answer });
+    }
+    /// The click that was chosen ahead for these words, on the list as it is
+    /// now. None when anything but a shown text has changed since.
+    fn chosen_ahead(&mut self, said: &Said, job: u64) -> Option<String> {
+        let ahead = self.ahead.take().filter(|a| matches!(said, Said::Text(t) if *t == a.said))?;
+        let same = controls(&ahead.rows).map(|(_, r)| (r.role, &r.name, &r.value)).eq(controls(&self.list.rows).map(|(_, r)| (r.role, &r.name, &r.value)));
+        if !same {
+            return None;
+        }
+        let until = Instant::now() + Duration::from_millis(500);
+        let answer = loop {
+            match ahead.answer.recv_timeout(Duration::from_millis(10)) {
+                Ok(answer) => break answer?,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < until && self.stopper.alive(job) => {}
+                Err(_) => return None,
+            }
+        };
+        let steps = parse(&answer);
+        let [Step::Click(how, To::Row(n))] = steps.as_slice() else { return None };
+        if *how != How::Click {
+            return None;
+        }
+        let nth = controls(&ahead.rows).position(|(i, r)| i + 1 == *n && r.role != "app")?;
+        let now = controls(&self.list.rows).nth(nth)?.0 + 1;
+        self.tell.trace("chosen_ahead", json!({"said": ahead.said, "control": self.list.rows[now - 1].name}));
+        let (list, rows) = (ahead.list.clone(), ahead.rows.clone());
+        self.choose_ahead(list, rows);
+        Some(format!("click {now:03}"))
+    }
     fn act_model(&self, said: &Said, list: &str, job: u64) -> Result<String, Stop> {
         let mind = self.mind()?.clone();
         let list = list.to_string();
@@ -4180,7 +4246,14 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         // Action decision: native model over the raw numbered screen list.
         let list_text = self.action_list_text(said);
-        let mut a = self.act_model(said, &list_text, job)?;
+        let mut a = match self.chosen_ahead(said, job) {
+            Some(a) => a,
+            None => {
+                let a = self.act_model(said, &list_text, job)?;
+                self.choose_ahead(list_text.clone(), self.list.rows.clone());
+                a
+            }
+        };
         // A small model misreads numbers that are spoken out, so a sum is
         // asked once more in digits.
         if let Some(digits) = self.host.digits(said.words()).filter(|d| quick && d != said.words()) {
@@ -5095,6 +5168,12 @@ impl<H: Host, T: Tell> Brain<H, T> {
     }
     /// Steps that arrive while the person is still talking.
     fn along(&mut self, line: &Line, job: u64) -> Go {
+        self.steps = Some(line.clone());
+        let done = self.each_step(line, job);
+        (self.steps, self.ahead) = (None, None);
+        done
+    }
+    fn each_step(&mut self, line: &Line, job: u64) -> Go {
         let mut shown = false;
         let stopper = self.stopper.clone();
         while let Some(n) = line.next(|| stopper.job() == job) {
@@ -6616,6 +6695,28 @@ mod tests {
         b.barge_in("something else");
         assert_eq!(line.next(|| true), None, "stale line steps are fenced");
         assert!(b.line.is_none());
+    }
+    #[test]
+    fn the_next_step_is_chosen_while_this_one_is_done_if_the_controls_stay() {
+        let item = |id, role, name: &str| Item { id, role, name: name.into(), value: String::new() };
+        let two = || {
+            let line = Line::default();
+            line.push("press the first".into());
+            line.push("press the second".into());
+            line.end();
+            line
+        };
+        for (after, asked) in [("text", 2), ("button", 3)] {
+            let (p, mut b) = live(&["click 002", "click 003", "click 003"], &[]);
+            b.options.ahead = true;
+            *p.override_items.borrow_mut() = Some(vec![item(1, "text", "0"), item(2, "button", "First"), item(3, "button", "Second")]);
+            // another text is shown after the first step, or there is another control
+            let first = Row { id: 2, role: "button", name: "First".into(), value: String::new(), same: 0 };
+            p.after_act.borrow_mut().push((Act::Click(How::Click, Spot::Row(first)), vec![item(1, after, "1"), item(2, "button", "First"), item(3, "button", "Second")]));
+            assert_eq!(b.follow(&two()), Outcome::Done, "{:?}", p.events.borrow());
+            assert_eq!(p.did.borrow().len(), 2, "{:?}", p.did.borrow());
+            assert_eq!(p.events.borrow().iter().filter(|e| e.0 == "chosen_ahead").count(), 3 - asked, "{after}: {:?}", p.events.borrow());
+        }
     }
     #[test]
     fn what_is_said_while_a_request_runs_is_done_after_it() {

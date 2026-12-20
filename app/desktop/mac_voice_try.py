@@ -193,6 +193,14 @@ def has_num(s, n):
     return re.search(rf"(?<![\d.]){n}(?![\d.])", s) is not None
 
 
+def calculator():
+    """Nothing left in it from before: digits would join the old ones."""
+    for what in ("open the calculator", "press escape", "press escape"):
+        n = len(read_trace())
+        tell("--do", what)
+        until(lambda: any(e["event"] == "goal_end" for e in read_trace()[n:]), 15)
+
+
 def save_text(f):
     """What is really in the file: waits until Swooplet has done the saving, which can queue behind other work."""
     n = len(read_trace())
@@ -268,9 +276,9 @@ def check_question(c):
 
 
 SCENARIOS = [
-    NS(name="mid", clip="mid", check=check_mid, timeout=90, setup=None),
-    NS(name="live-append", clip="late", check=check_late, timeout=90, setup=None),
-    NS(name="repeat", clip="repeat", check=check_repeat, timeout=60, setup=None),
+    NS(name="mid", clip="mid", check=check_mid, timeout=90, setup=lambda: calculator()),
+    NS(name="live-append", clip="late", check=check_late, timeout=90, setup=lambda: calculator()),
+    NS(name="repeat", clip="repeat", check=check_repeat, timeout=60, setup=lambda: calculator()),
     NS(name="cancel", clip="cancel", check=check_cancel, timeout=40, setup=lambda: paper()),
     NS(name="change", clip="change", check=check_change, timeout=60, setup=None),
     NS(name="long", clip="long", check=check_long, timeout=240, setup=lambda: paper()),

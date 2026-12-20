@@ -460,34 +460,20 @@ fn levenshtein(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-/// The words with `name` spelled the way the app spells it, where they have it
-/// in another form: "open text edit", or misheard, "open text at it", for
-/// TextEdit. None when it is not in there, or is spelled that way already.
-pub fn spelled_as(words: &str, name: &str) -> Option<String> {
+/// Do the words have `name` in them in another form: "open text edit", or
+/// misheard, "open text at it", for TextEdit? False when it is not in there,
+/// or is spelled that way already.
+pub fn named_in_another_form(words: &str, name: &str) -> bool {
     let bare = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
     let want = bare(name);
     let long = want.chars().count();
-    if long < 5 || words.contains(name) {
-        return None;
+    if long < 5 || words.to_lowercase().contains(&name.to_lowercase()) {
+        return false;
     }
     let all: Vec<&str> = words.split_whitespace().collect();
     let most = name.split_whitespace().count() + 2;
-    let (off, from, to) = (0..all.len())
-        .flat_map(|i| (i + 1..=(i + most).min(all.len())).map(move |j| (i, j)))
-        .map(|(i, j)| {
-            let part = bare(&all[i..j].concat());
-            (levenshtein(&part, &want), i, j)
-        })
-        .min()?;
     // at most one letter in four is another one
-    if off * 4 > long {
-        return None;
-    }
-    let end: String = all[to - 1].chars().rev().take_while(|c| !c.is_alphanumeric()).collect::<Vec<_>>().into_iter().rev().collect();
-    let mut out: Vec<String> = all[..from].iter().map(|w| w.to_string()).collect();
-    out.push(format!("{name}{end}"));
-    out.extend(all[to..].iter().map(|w| w.to_string()));
-    Some(out.join(" "))
+    (0..all.len()).any(|i| (i + 1..=(i + most).min(all.len())).any(|j| levenshtein(&bare(&all[i..j].concat()), &want) * 4 <= long))
 }
 
 fn compact(s: &str) -> String {

@@ -648,6 +648,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
     }
     /// Attach a pasted image (data URL) to the next request.
     pub fn set_pasted(&mut self, image: Option<String>) { self.pasted = image; }
+    /// What was cut off was begun on words that were not said (a guess at
+    /// another language): what comes next is no reply to it.
+    pub fn forget_cut(&mut self) { self.cut = None; }
     /// Where screenshots are saved: ~/Pictures/Swooplet (or the temp folder).
     fn shot_folder() -> PathBuf {
         let home = std::env::var_os("HOME").map(PathBuf::from).or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
@@ -3331,7 +3334,11 @@ impl<H: Host, T: Tell> Brain<H, T> {
         let open = matches!(self.mind(), Ok(Mind::Local(m)) if crate::judge::opens_page(m, said.words(), &self.stopper) == Some(true));
         let wanted = if open {
             let about = topic.clone().map(Said::Text);
-            self.name_wanted(about.as_ref().unwrap_or(said), job)?.or(topic)
+            // "a piano lesson for beginners" has no name: then what to search for
+            match self.name_wanted(about.as_ref().unwrap_or(said), job)?.or(topic) {
+                Some(name) => Some(name),
+                None => self.search_query(said, job)?,
+            }
         } else {
             match topic { Some(t) => Some(t), None => self.search_query(said, job)? }
         };
@@ -3394,7 +3401,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         if let Some(query) = self.search_query(said, job)? {
             if !self.can_act(job) { return Ok(Some(false)); }
-            self.page_search(&query, false, job)?;
+            // on a website that is open, only its own search box is used
+            let own = self.on_site();
+            self.page_search(&query, own, job)?;
             let rest = self.remaining_after_step(said, &query, &format!("searching for {query}"), job)?;
             return Ok(Some(self.after_progress_with(said, deep, job, Some(rest))?));
         }

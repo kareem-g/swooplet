@@ -62,6 +62,8 @@ enum Job {
     Follow(Line, host::Seen, u64),
     /// explicit stop or override: drop stale blockers and fence running work
     Interrupt,
+    /// what was just stopped was begun on a wrong guess at the words
+    Misheard,
     /// the model, or the reason why there is none
     Mind(Result<Mind, String>),
     Clear,
@@ -1920,6 +1922,7 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                     Outcome::Done | Outcome::Failed => {}
                 }
             }
+            Ok(Job::Misheard) => brain.forget_cut(),
             Ok(Job::Follow(line, seen, round)) => {
                 s.job_round.store(round, SeqCst);
                 brain.host.seen.set(Some(seen));
@@ -1962,6 +1965,9 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                             continue;
                         }
                     },
+                    // Another language, written down and put into English: the
+                    // sound would only pull the model away from the English words.
+                    _ if s.live.written(&h) => Said::Text(words.unwrap_or_default()),
                     _ => Said::Sound { wav: base64(&wav(&h.sound)), words: words.unwrap_or_default(), last: h.last },
                 };
                 brain.host.seen.set(Some(seen));
@@ -2310,6 +2316,8 @@ struct PartialRun {
     cursor: Cursor,
     line: Option<Line>,
     started: Vec<String>,
+    /// how many of `started` came from the sentence before
+    before: usize,
     waiting: Vec<String>,
     cancel_checked: String,
     /// it goes on from what is being done, unless it turns out to cancel it
@@ -2328,6 +2336,7 @@ impl PartialRun {
             cursor: Cursor::default(),
             line: None,
             started: vec![],
+            before: 0,
             waiting: vec![],
             cancel_checked: String::new(),
             unsure: false,
@@ -2338,7 +2347,18 @@ impl PartialRun {
     }
     /// A new sentence while the line of the one before is still being done.
     fn joined(key: (u64, usize), line: Line, started: Vec<String>) -> Self {
-        PartialRun { line: Some(line), started, unsure: true, ..PartialRun::new(key) }
+        PartialRun { line: Some(line), before: started.len(), started, unsure: true, ..PartialRun::new(key) }
+    }
+    /// The sentence was in another language and its words were written down at
+    /// the end: what was begun on Earlybird's guesses is dropped, and the
+    /// written words are looked at from their start.
+    fn in_other_words(&mut self) {
+        if self.started.len() > self.before {
+            // a new line, which stops what the guesses started
+            (self.line, self.before, self.unsure) = (None, 0, false);
+            self.started.clear();
+        }
+        (self.cursor, self.waiting) = (Cursor::default(), vec![]);
     }
     /// What to look at next: the words that were not started yet.
     fn extract(&self) -> Extract {
@@ -2817,6 +2837,16 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
                     if p.key == key && p.streaming() {
                         if h.last {
                             let final_words = s.live.words(&h).unwrap_or_else(|| p.latest.clone());
+                            if s.live.written(&h) {
+                                trace::emit("voice_other_language", json!({"guessed": p.latest, "begun": p.started.len() - p.before}));
+                                if p.started.len() > p.before {
+                                    // stopped first, then forgotten, then the written words
+                                    s.stop_all();
+                                    let _ = s.jobs.send(Job::Interrupt);
+                                    let _ = s.jobs.send(Job::Misheard);
+                                }
+                                p.in_other_words();
+                            }
                             trace::emit("voice_final", json!({"text": final_words}));
                             p.latest = final_words;
                             advance(&app, p, &mut t, true);
@@ -3627,7 +3657,7 @@ fn main() {
             let pill = app.handle().clone();
             let (talk, talk_rx) = channel();
             let live_gate = Mutex::new(PartialGate::default());
-            let live = live::Live::start(vec![folder.join("voice"), beside.join("voice")], move |key, w, new| {
+            let live = live::Live::start(vec![folder.join("voice"), beside.join("voice")], move |key, w, new, foreign| {
                 let s = pill.state::<App>();
                 if s.asked.lock().unwrap().is_some() {
                     return;
@@ -3646,8 +3676,11 @@ fn main() {
                 };
                 // Partial words are visible while the person is still speaking,
                 // before the sentence is finished or acted on.
+                // Another language: Earlybird's guesses are not shown or acted on; the
+                // words are written down when the sentence is over.
                 if new && s.speaking.load(SeqCst) {
-                    show_all(&pill, "pill", "pill", json!({"state": "hear", "text": w.text, "guess": w.guess}));
+                    let (text, guess) = if foreign { ("", "") } else { (w.text.as_str(), w.guess.as_str()) };
+                    show_all(&pill, "pill", "pill", json!({"state": "hear", "text": text, "guess": guess}));
                 }
                 if !confirmed {
                     return;
@@ -3668,10 +3701,30 @@ fn main() {
                 if takeover {
                     s.stopper.hold();
                 }
-                let _ = s.talk.send(Talking::Words(key, w.text.clone()));
+                if !foreign {
+                    let _ = s.talk.send(Talking::Words(key, w.text.clone()));
+                }
             });
             app.manage(App { heard: Arc::default(), live, talk, round: AtomicU64::new(0), job_round: AtomicU64::new(0), halted: Mutex::default(), speech_at: Mutex::default(), speech_ends: Mutex::default(), spoken: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), memory, panel: AtomicBool::new(false), blocker: Blocker::default(), card_height: Mutex::new(120.0), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), plan_steps: Mutex::default(), approval_waiting: AtomicBool::new(false), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), talk_key: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, pasted: Mutex::default(), updates: Mutex::new(updates), update_file, updating: AtomicBool::new(false), mind: Mutex::new(Err("The model is starting".into())) });
             let h = app.handle().clone();
+            {
+                let h = h.clone();
+                h.clone().state::<App>().live.set_writer(move |sound| {
+                    let Ok(Mind::Local(m)) = h.state::<App>().mind.lock().unwrap().clone() else { return None };
+                    let t = Instant::now();
+                    let said = m.write_down(&base64(&wav(sound)), &Stopper::default()).ok().filter(|w| !w.is_empty())?;
+                    let written = t.elapsed().as_millis() as u64;
+                    // The rest of Swooplet reads English.
+                    let w = if said.chars().any(|c| c.is_alphabetic() && !c.is_ascii()) {
+                        m.to_english(&said, &Stopper::default()).ok().filter(|w| !w.is_empty()).unwrap_or_else(|| said.clone())
+                    } else {
+                        said.clone()
+                    };
+                    log(format_args!("written down: {said} = {w} ({written} + {} ms)", t.elapsed().as_millis() as u64 - written));
+                    trace::emit("voice_written", json!({"said": said, "text": w, "ms": t.elapsed().as_millis() as u64}));
+                    Some(w)
+                });
+            }
             // Default display is the MAIN one everywhere (agent vision,
             // phone stream, Settings, iOS). One-time migration: an old
             // chosen second display is moved to main once; after that a

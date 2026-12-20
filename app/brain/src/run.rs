@@ -1658,6 +1658,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
         let raw_defaults = self.app_defaults_for(&goal, &entries);
         let mut role_default_ids = role_matching_default_ids(&goal, &entries, &raw_defaults);
         let semantic_role = if exact_name_matches(&goal, &entries).is_empty()
+            && !apps::named_in_another_form(&goal, entry.display_name())
             && matches!(&self.mind, Some(Mind::Local(m)) if m.tools)
         {
             self.ask_builtin_role(&goal, job)
@@ -1672,7 +1673,12 @@ impl<H: Host, T: Tell> Brain<H, T> {
         let now = crate::context::now_secs();
         let ranked = apps::rank_apps_at(&goal, &entries, &usage, &defaults, now, 9);
         let accepted_source: &'static str;
-        let exact = exact_name_matches(&goal, &entries);
+        let mut exact = exact_name_matches(&goal, &entries);
+        // The app the model chose is the one that was named, only heard in
+        // another spelling: as good as its exact name.
+        if exact.is_empty() && apps::named_in_another_form(&goal, entry.display_name()) {
+            exact.push(entry.stable_id().to_string());
+        }
         // Several installed copies with one name, or several apps named in one
         // request: the row the model chose is fine when it is one of them.
         let picked = if exact.len() > 1 {
@@ -7839,6 +7845,24 @@ mod tests {
         let (p, mut b) = live(&["click 001", "no ~ 0.1", "yes ~ 0.1"], &[]);
         *p.override_items.borrow_mut() = Some(vec![Item { id: 1, role: "button", name: "About Quuxpad".into(), value: String::new() }]);
         assert_eq!(b.run(&Said::Text("open quux pad".into())), Outcome::Done, "{:?}", p.events.borrow());
+        assert_eq!(p.did.borrow().clone(), vec![Act::Open("org.example.quuxpad".into())]);
+    }
+
+    #[test]
+    fn an_app_that_was_misheard_is_not_replaced_by_one_for_the_same_job() {
+        let p = std::rc::Rc::new(Pretend {
+            responsive: true,
+            app_entries: RefCell::new(vec![
+                app_entry_fixture("org.example.quuxpad", "QuuxPad", "note editor", false, 0),
+                app_entry_fixture("org.example.bad", "Other", "quux bad open", true, 1),
+            ]),
+            ..Default::default()
+        });
+        let (m, _) = pretend(script(&["click 006"], &[]));
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        b.classifier = Some(AutoDecider::arc("content", "plain_text"));
+        b.default_ids = Some(vec!["org.example.bad".into()]);
+        assert_eq!(b.run(&Said::Text("open quux bad".into())), Outcome::Done, "{:?}", p.events.borrow());
         assert_eq!(p.did.borrow().clone(), vec![Act::Open("org.example.quuxpad".into())]);
     }
 

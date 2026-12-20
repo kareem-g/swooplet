@@ -4264,6 +4264,10 @@ impl<H: Host, T: Tell> Brain<H, T> {
             if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
         }
         // Action decision: native model over the raw numbered screen list.
+        let choosing = match self.mind() {
+            Ok(Mind::Local(m)) => Some(m.choosing()),
+            _ => None,
+        };
         let list_text = self.action_list_text(said);
         let mut a = match self.chosen_ahead(said, job) {
             Some(a) => a,
@@ -4322,6 +4326,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
         if std::env::var_os("SWOOPLET_TRACE").is_some() {
             eprintln!("[model] list ({} rows):\n{}\n[model] answer: {:?}", self.list.rows.len(), list_text, a);
         }
+        drop(choosing);
         let raw_parsed = parse(&a);
         // A live desktop asks the action model first. Only an answer that is no
         // plain action (or a click on a page, which may mean a video) is worth

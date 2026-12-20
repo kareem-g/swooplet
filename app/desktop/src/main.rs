@@ -2384,6 +2384,11 @@ fn partial_steps(mind: &Mind, rest: &str, started: &[String], system: &str, name
 /// them in the person's own words; a model elsewhere is asked for a list.
 fn heard_steps(mind: &Mind, rest: &str, started: &[String], system: &str, name: &str, most: u32, stop: &Stopper) -> Vec<String> {
     let (t, job) = (Instant::now(), stop.job());
+    if let Mind::Local(m) = mind {
+        if !m.after_choosing(Duration::from_millis(1500), stop) {
+            return vec![]; // newer words are there
+        }
+    }
     let steps = match swooplet_brain::planner::split_words(mind, rest, !started.is_empty(), stop) {
         Some(steps) => steps,
         None if stop.job() != job => return vec![], // newer words are there

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Makes Swooplet.app on a Mac.   ./mac_app.sh [--release]
 # SIGN: the name or number of a certificate in your keychain. With one, macOS remembers the permissions after the next build; without, they have to be given again.
+# KEYCHAIN: the keychain to take that certificate from, when it is in more than one.
 # ENGINE: a folder with llama-server (llama.cpp b13368 or newer) to put into the app. Without it, choose the engine in Swooplet's settings.
 # MODEL: a folder with the two model files to put into the app, in the same way.
 set -e
@@ -29,6 +30,6 @@ cat > "$A/Contents/Info.plist" <<P
 <key>NSAppleEventsUsageDescription</key><string>Swooplet opens the apps you ask for.</string>
 </dict></plist>
 P
-if [ -d "$A/Contents/Resources/engine" ]; then find "$A/Contents/Resources/engine" -type f \( -name "*.dylib" -o -perm +111 \) -exec codesign --force --sign "${SIGN:--}" {} + ; fi
-codesign --force --sign "${SIGN:--}" --identifier app.swooplet.desktop "$A"
+if [ -d "$A/Contents/Resources/engine" ]; then find "$A/Contents/Resources/engine" -type f \( -name "*.dylib" -o -perm +111 \) -exec codesign --force --sign "${SIGN:--}" ${KEYCHAIN:+--keychain "$KEYCHAIN"} {} + ; fi
+codesign --force --sign "${SIGN:--}" ${KEYCHAIN:+--keychain "$KEYCHAIN"} --identifier app.swooplet.desktop "$A"
 codesign --verify --strict "$A" && echo "ready: $PWD/$A"

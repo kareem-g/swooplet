@@ -354,7 +354,7 @@ pub fn parse_line(line: &str) -> Step {
             _ => unknown(),
         },
         "cell" if is_cell(rest) => Step::Cell(rest.to_uppercase()),
-        "window" if ["left", "right", "full", "minimize", "close", "next"].contains(&rest) => Step::Window(rest.to_string()),
+        "window" if ["left", "right", "full", "screen", "unscreen", "minimize", "close", "next"].contains(&rest) => Step::Window(rest.to_string()),
         "risk" => Step::Risk(crate::guard::parse_intent(rest)),
         "next" if !rest.is_empty() => Step::Next(rest.to_string()),
         "write" if rest.is_empty() => Step::Write,

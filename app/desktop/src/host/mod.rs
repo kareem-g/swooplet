@@ -246,6 +246,18 @@ impl Host for Computer {
         true
     }
     #[cfg(target_os = "macos")]
+    fn in_a_field(&self) -> Option<bool> {
+        Some(self.native.focused_field())
+    }
+    #[cfg(target_os = "macos")]
+    fn full_screen(&self) -> Option<bool> {
+        self.native.full_screen()
+    }
+    #[cfg(target_os = "macos")]
+    fn knows_key(&self, keys: &str) -> bool {
+        mac::knows_key(keys)
+    }
+    #[cfg(target_os = "macos")]
     fn digits(&self, words: &str) -> Option<String> {
         native::digits(words)
     }

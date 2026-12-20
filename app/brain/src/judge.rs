@@ -109,12 +109,21 @@ pub fn rather_app(m: &crate::net::Model, said: &str, app: &str, control: &str, s
 /// How much more the first of two actions fits what the person said than the
 /// second one, asked once in each order.
 fn rather(m: &crate::net::Model, said: &str, one: &str, other: &str, stop: &Stopper) -> Option<f64> {
+    rather_when(m, "", said, one, other, false, stop)
+}
+/// The same with something to know first, and with the empty thinking part
+/// (`blank`), which some questions need and others are worse with.
+fn rather_when(m: &crate::net::Model, known: &str, said: &str, one: &str, other: &str, blank: bool, stop: &Stopper) -> Option<f64> {
     let first = |a: &str, b: &str| {
-        let question = format!("The person said: {}\n\nA: {a}\nB: {b}\n\nWhich one does what the person said? Answer only A or B.", crate::words::safe(said));
-        let ask = format!("<|im_start|>system\nYou answer A or B.<|im_end|>\n<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n");
-        crate::decide::lean(&m.first_logits(&ask, stop).ok()?, "a", "b")
+        let question = format!("{known}The person said: {}\n\nA: {a}\nB: {b}\n\nWhich one does what the person said? Answer only A or B.", crate::words::safe(said));
+        lean_to_a(m, &question, blank, stop)
     };
     Some((first(one, other)? - first(other, one)?) / 2.0)
+}
+fn lean_to_a(m: &crate::net::Model, question: &str, blank: bool, stop: &Stopper) -> Option<f64> {
+    let think = if blank { "<think></think>" } else { "" };
+    let ask = format!("<|im_start|>system\nYou answer A or B.<|im_end|>\n<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n{think}");
+    crate::decide::lean(&m.first_logits(&ask, stop).ok()?, "a", "b")
 }
 /// Above this it is the app for `rather_app`: the model leans to the control.
 const APP_BY: f64 = -2.1;
@@ -131,6 +140,72 @@ pub fn names_site(m: &crate::net::Model, said: &str, name: &str, stop: &Stopper)
 /// videos? Measured on 19 requests, which the limit was also set on: 18 right.
 pub fn starts_video(m: &crate::net::Model, said: &str, stop: &Stopper) -> Option<bool> {
     Some(rather(m, said, "Start playing a video", "Click a button or a menu", stop)? > 0.6)
+}
+/// A video is open: go on with that one, or open another? Measured on 24
+/// requests in four languages, which the limit was also set on: all right,
+/// from 3.0 up for the one and to 2.1 for the other.
+pub fn resumes_video(m: &crate::net::Model, said: &str, stop: &Stopper) -> Option<bool> {
+    Some(rather(m, said, "Continue the video that is open", "Open another video", stop)? > 2.6)
+}
+/// Is the button with this name the one that starts a video? Measured on 10
+/// that are and 20 that are not, which the limit was also set on: 28 right.
+pub fn starts_playing(m: &crate::net::Model, button: &str, stop: &Stopper) -> Option<bool> {
+    let button = format!("Click the button {}", crate::words::safe(button));
+    Some(rather(m, "Press play", &button, "Click another button", stop)? > 4.0)
+}
+/// "Move it over to the left": the window, or what is in it? Measured on 18,
+/// which the limit was also set on: 16 right.
+pub fn moves_window(m: &crate::net::Model, said: &str, stop: &Stopper) -> Option<bool> {
+    Some(rather(m, said, "Put the window on that side of the screen", "Scroll what is in the window", stop)? > 2.4)
+}
+/// Does the person want to end up on one page, or to see what there is?
+/// Measured on 18, which the limit was also set on: all right.
+pub fn opens_page(m: &crate::net::Model, said: &str, stop: &Stopper) -> Option<bool> {
+    Some(rather_when(m, "", said, "Open one particular page", "Show search results", true, stop)? > -3.4)
+}
+/// A website was just opened for this very request. Is this part of it meant
+/// there, or on another website? `site` is what could be the name of another
+/// one. Measured on 25 parts, which the limits were also set on: 23 right.
+pub fn stays_on_site(m: &crate::net::Model, goal: &str, said: &str, site: Option<&str>, stop: &Stopper) -> Option<bool> {
+    let safe = crate::words::safe;
+    if let Some(site) = site {
+        let named = own_yes(m, &format!("The person said: {}\nIs “{}” the name of one particular website? Answer only yes or no.", safe(goal), safe(site)), stop)?;
+        if named >= 0.27 { return Some(false); }
+    }
+    Some(rather_when(m, "A website is open.\n", said, "Find it on the website that is open", "Go to another website", true, stop)? > 11.0)
+}
+/// A website was just opened for this request, and the name of an app is in the
+/// next part ("open the Notes dataset"): is it a page there that is meant?
+/// Measured on 24, which the limit was also set on: 22 right.
+pub fn page_not_app(m: &crate::net::Model, said: &str, app: &str, stop: &Stopper) -> Option<bool> {
+    let app = crate::words::safe(app);
+    Some(rather_when(m, "A website is open.\n", said, &format!("Open the web page of {app}"), &format!("Start the program {app}"), false, stop)? > -0.3)
+}
+/// Is this the control that brings up the search box of a website? On seven
+/// pages the right ones had 0.49 or more, and all others 0.17 or less.
+pub fn opens_search(m: &crate::net::Model, role: &str, name: &str, stop: &Stopper) -> Option<bool> {
+    Some(own_yes(m, &format!("A website is open. One of its controls is the {role} \"{}\".\n\nIs this the control to press to search the website? Answer only yes or no.", crate::words::safe(name)), stop)? > 0.3)
+}
+/// "Make it full screen", and not just larger: measured on 18 requests, which
+/// the limit was also set on: 16 right.
+pub fn full_screen(m: &crate::net::Model, said: &str, stop: &Stopper) -> Option<bool> {
+    Some(rather_when(m, "", said, "Show the window in full screen mode", "Make the window larger", false, stop)? > 2.0)
+}
+/// A window fills the screen: do they want out of that? On 7 ways to say so
+/// and 11 other requests, which the limit was also set on, all 18 were right.
+pub fn leaves_full_screen(m: &crate::net::Model, said: &str, stop: &Stopper) -> Option<bool> {
+    Some(rather_when(m, "A window is in full screen.\n", said, "Leave full screen", "Do something else", true, stop)? > 2.5)
+}
+/// Does the last word of what is looked for ("Swooplet model") only say what
+/// kind of thing it is? Then the search box is better off without it. Measured
+/// on 29, which the limit was also set on: 25 right.
+pub fn last_word_is_kind(m: &crate::net::Model, name: &str, stop: &Stopper) -> Option<bool> {
+    let (short, _) = name.trim().rsplit_once(char::is_whitespace)?;
+    let first = |a: &str, b: &str| {
+        let safe = crate::words::safe;
+        lean_to_a(m, &format!("Someone looks for the {} on a website. What is the name of it?\n\nA: {}\nB: {}\n\nAnswer only A or B.", safe(name), safe(a), safe(b)), false, stop)
+    };
+    Some((first(short, name)? - first(name, short)?) / 2.0 > -1.1)
 }
 fn own_yes(m: &crate::net::Model, question: &str, stop: &Stopper) -> Option<f64> {
     let ask = format!("<|im_start|>system\nYou answer yes or no.<|im_end|>\n<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n");

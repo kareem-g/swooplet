@@ -201,7 +201,10 @@ struct Found {
 fn read_window(window: &El, until: Instant) -> Found {
     let names = CFArray::from_CFTypes(&ASK.map(CFString::new));
     let view = window.rect().unwrap_or(Rect { x: 0.0, y: 0.0, w: 1e5, h: 1e5 });
-    let mut f = Found { items: vec![], places: vec![], dialog: window.get("AXModal").as_ref().and_then(number) == Some(1.0) };
+    // A video that fills the screen says that it is modal. No dialog is that large.
+    let b = CGDisplay::main().bounds();
+    let fills = view.w >= b.size.width && view.h >= b.size.height;
+    let mut f = Found { items: vec![], places: vec![], dialog: !fills && window.get("AXModal").as_ref().and_then(number) == Some(1.0) };
     walk(window, &names, &view, 0, "", false, until, &mut f);
     f
 }
@@ -1497,6 +1500,10 @@ fn press(keys: &str) -> Result<(), String> {
     }
     Ok(())
 }
+/// Does this keyboard have the key?
+pub fn knows_key(keys: &str) -> bool {
+    keys.split('+').all(|k| matches!(k, "cmd" | "ctrl" | "alt" | "shift") || code(k).is_some())
+}
 /// Types any letters in any language, a few at a time.
 /// `by`: how many letters at once. Apps without a text field only take the first letter of each piece.
 fn type_text(t: &str, soft: bool, by: usize) -> Result<(), String> {
@@ -2048,7 +2055,7 @@ impl Native {
     }
     /// Is a text field verified to hold the keyboard right now? Only
     /// then may a select-all chord be sent.
-    fn focused_field(&self) -> bool {
+    pub fn focused_field(&self) -> bool {
         self.target().and_then(|a| El::app(a.processIdentifier()).el("AXFocusedUIElement")).is_some_and(|e| matches!(e.text("AXRole").as_str(), "AXTextArea" | "AXTextField" | "AXComboBox" | "AXSearchField"))
     }
     /// The address of the web page in front, and whether it has loaded.
@@ -2181,12 +2188,35 @@ impl Native {
             }
         }
     }
+    /// Is the window in front in full screen?
+    pub fn full_screen(&self) -> Option<bool> {
+        self.front_window().ok()?.get("AXFullScreen").as_ref().and_then(number).map(|n| n != 0.0)
+    }
+    /// Into full screen or out of it. It takes about a second to get there.
+    fn set_full_screen(&self, w: &El, on: bool) -> Result<(), String> {
+        let is = || w.get("AXFullScreen").as_ref().and_then(number).map(|n| n != 0.0);
+        if is() == Some(on) { return Ok(()); }
+        w.set("AXFullScreen", &if on { CFBoolean::true_value() } else { CFBoolean::false_value() }.as_CFType());
+        let until = Instant::now() + Duration::from_millis(2500);
+        while Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+            if is() == Some(on) {
+                std::thread::sleep(Duration::from_millis(700)); // it still moves
+                return Ok(());
+            }
+        }
+        Err(if on { "This window has no full screen" } else { "This window stays in full screen" }.into())
+    }
     fn window(&self, what: &str) -> Result<(), String> {
         if what == "next" {
             return press("cmd+`");
         }
         let w = self.front_window()?;
+        if matches!(what, "left" | "right" | "full") && self.full_screen() == Some(true) {
+            self.set_full_screen(&w, false)?;
+        }
         match what {
+            "screen" | "unscreen" => self.set_full_screen(&w, what == "screen"),
             "close" | "minimize" => {
                 let b = w.el(if what == "close" { "AXCloseButton" } else { "AXMinimizeButton" });
                 if b.is_some_and(|b| b.do_it("AXPress")) { Ok(()) } else { press(if what == "close" { "cmd+w" } else { "cmd+m" }) }
@@ -2202,7 +2232,9 @@ impl Native {
                 // a window that keeps its size goes to that side as it is
                 let left = if what == "right" { x + wide - w.rect().map_or(half, |r| r.w.min(wide)) } else { left };
                 let moved = w.set("AXPosition", &point_value(left, y)); // some apps move when they change size
-                if sized || (moved && what != "full") { Ok(()) } else { Err("This window does not change its size".into()) }
+                // some windows say no and do it all the same
+                let wide_now = w.rect().is_some_and(|r| (r.w - half).abs() < 40.0);
+                if sized || wide_now || (moved && what != "full") { Ok(()) } else { Err("This window does not change its size".into()) }
             }
         }
     }

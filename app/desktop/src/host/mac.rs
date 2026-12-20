@@ -1065,17 +1065,11 @@ fn running_infos() -> Vec<RunningAppInfo> {
     out
 }
 
-fn running_match_index(entries: &[AppEntry], running: &RunningAppInfo) -> Option<usize> {
-    if let Some(path) = running.path.as_deref() {
-        let key = normalize_path_key(path);
-        if !key.is_empty() {
-            if let Some(i) = entries
-                .iter()
-                .position(|e| !e.launch.trim().is_empty() && normalize_path_key(&e.launch) == key)
-            {
-                return Some(i);
-            }
-        }
+/// `places` says which entry is at which path: looking a path up on the disk
+/// for every pair of apps took longer than everything else in a step.
+fn running_match_index(entries: &[AppEntry], places: &HashMap<String, usize>, running: &RunningAppInfo) -> Option<usize> {
+    if let Some(i) = running.path.as_deref().and_then(|path| places.get(&normalize_path_key(path))) {
+        return Some(*i);
     }
     if let Some(bid) = running.bundle_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(i) = entries
@@ -1104,8 +1098,18 @@ fn unique_entry_id(entries: &[AppEntry], base: String) -> String {
 
 fn merge_entries(registry: &[AppEntry], running: &[RunningAppInfo]) -> Vec<AppEntry> {
     let mut entries = registry.to_vec();
+    let mut places = HashMap::new();
+    let mut place = |path: &str, i: usize| {
+        let key = normalize_path_key(path);
+        if !key.is_empty() {
+            places.entry(key).or_insert(i);
+        }
+    };
+    for (i, e) in entries.iter().enumerate() {
+        place(&e.launch, i);
+    }
     for r in running {
-        if let Some(i) = running_match_index(&entries, r) {
+        if let Some(i) = running_match_index(&entries, &places, r) {
             entries[i].running = true;
             entries[i].windows += r.windows;
             if let Some(name) = r.name.as_deref() {
@@ -1129,6 +1133,10 @@ fn merge_entries(registry: &[AppEntry], running: &[RunningAppInfo]) -> Vec<AppEn
         let id = unique_entry_id(&entries, raw_id);
         let mut names = Vec::new();
         push_unique_ci(&mut names, name);
+        let key = normalize_path_key(&path);
+        if !key.is_empty() {
+            places.entry(key).or_insert(entries.len());
+        }
         entries.push(AppEntry {
             id,
             names,

@@ -281,9 +281,10 @@ impl Drop for Ahead {
         self.stop.stop();
     }
 }
-/// The controls in a list, without the texts that only show something.
+/// The controls in a list, without the texts that only show something and
+/// the apps, whose order changes with every request.
 fn controls(rows: &[crate::words::Row]) -> impl Iterator<Item = (usize, &crate::words::Row)> {
-    rows.iter().enumerate().filter(|(_, r)| r.role != "text")
+    rows.iter().enumerate().filter(|(_, r)| !matches!(r.role, "text" | "app"))
 }
 
 /// Optional policy for adaptive visual-grounding retries. On a no-change
@@ -2680,8 +2681,17 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// now. None when anything but a shown text has changed since.
     fn chosen_ahead(&mut self, said: &Said, job: u64) -> Option<String> {
         let ahead = self.ahead.take().filter(|a| matches!(said, Said::Text(t) if *t == a.said))?;
-        let same = controls(&ahead.rows).map(|(_, r)| (r.role, &r.name, &r.value)).eq(controls(&self.list.rows).map(|(_, r)| (r.role, &r.name, &r.value)));
-        if !same {
+        // an app that is named may not have been in the list then
+        let apps = &self.screen.app_entries;
+        if !exact_name_matches(&ahead.said, apps).is_empty() || apps.iter().any(|e| apps::named_in_another_form(&ahead.said, e.display_name())) {
+            return None;
+        }
+        // One control may have got another name ("All Clear", then "Clear").
+        let key = |(_, r): (usize, &crate::words::Row)| (r.role, r.name.clone(), r.value.clone());
+        let (old, new): (Vec<_>, Vec<_>) = (controls(&ahead.rows).map(key).collect(), controls(&self.list.rows).map(key).collect());
+        let other: Vec<usize> = (0..old.len().min(new.len())).filter(|&i| old[i] != new[i]).collect();
+        if old.len() != new.len() || other.len() > 1 || other.iter().any(|&i| old[i].0 != new[i].0) {
+            self.tell.trace("ahead_changed", json!({"said": ahead.said, "controls": [old.len(), new.len()], "other": other.iter().take(3).map(|&i| [&old[i].1, &new[i].1]).collect::<Vec<_>>()}));
             return None;
         }
         let until = Instant::now() + Duration::from_millis(500);
@@ -2693,11 +2703,14 @@ impl<H: Host, T: Tell> Brain<H, T> {
             }
         };
         let steps = parse(&answer);
+        if matches!(steps.as_slice(), [Step::Look | Step::Wait]) {
+            return Some(answer);
+        }
         let [Step::Click(how, To::Row(n))] = steps.as_slice() else { return None };
         if *how != How::Click {
             return None;
         }
-        let nth = controls(&ahead.rows).position(|(i, r)| i + 1 == *n && r.role != "app")?;
+        let nth = controls(&ahead.rows).position(|(i, _)| i + 1 == *n).filter(|i| !other.contains(i))?;
         let now = controls(&self.list.rows).nth(nth)?.0 + 1;
         self.tell.trace("chosen_ahead", json!({"said": ahead.said, "control": self.list.rows[now - 1].name}));
         let (list, rows) = (ahead.list.clone(), ahead.rows.clone());

@@ -1407,6 +1407,9 @@ fn activate_running(app: &NSRunningApplication, display: &str) -> Result<(), Str
         return Err(format!("{display} does not open"));
     }
     let pid = app.processIdentifier();
+    // macOS often ignores the first request of an app that is not in front
+    // itself, so the app is also told directly.
+    let there = El::app(pid);
     for attempt in 0..2 {
         if app.isHidden() {
             let _ = app.unhide();
@@ -1414,6 +1417,7 @@ fn activate_running(app: &NSRunningApplication, display: &str) -> Result<(), Str
         let _sent = app.activateWithOptions(
             NSApplicationActivationOptions::ActivateAllWindows | NSApplicationActivationOptions::ActivateIgnoringOtherApps,
         );
+        there.set("AXFrontmost", &CFBoolean::true_value().as_CFType());
         let until = Instant::now() + Duration::from_millis(if attempt == 0 { 1000 } else { 1400 });
         while Instant::now() < until {
             if app.isTerminated() {
@@ -1426,7 +1430,7 @@ fn activate_running(app: &NSRunningApplication, display: &str) -> Result<(), Str
             {
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
     Err(format!("{display} did not come to the front"))
@@ -2292,7 +2296,11 @@ pub mod film {
         let id = main.id;
         let found = RcBlock::new(move |c: *mut SCShareableContent, _: *mut NSError| {
             let d = unsafe { c.as_ref().and_then(|c| c.displays().iter().find(|d| d.displayID() == id)) };
-            let _ = tx.send(d.map(|d| unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &d, &NSArray::new()) }).ok_or("no screen to film".into()));
+            // a question from macOS itself is for the person, not for the film
+            let alerts: Vec<_> = unsafe { c.as_ref() }
+                .map(|c| unsafe { c.windows() }.iter().filter(|w| unsafe { w.owningApplication().is_some_and(|a| a.bundleIdentifier().to_string() == "com.apple.UserNotificationCenter") }).collect())
+                .unwrap_or_default();
+            let _ = tx.send(d.map(|d| unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &d, &NSArray::from_retained_slice(&alerts)) }).ok_or("no screen to film".into()));
         });
         unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&found) };
         let filter = rx.recv_timeout(Duration::from_secs(8)).map_err(|_| "the screen did not answer")??;

@@ -65,6 +65,8 @@ enum Job {
     /// the model, or the reason why there is none
     Mind(Result<Mind, String>),
     Clear,
+    /// the person begins to speak or type: read the screen already
+    Ready(Instant),
     /// the phone is driving directly: a tap, typing, a key, a scroll
     Control(Act),
     /// the popup is about to open: remember the app in front and what is behind the glass, then open
@@ -1987,6 +1989,12 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                 brain.mind = m.ok();
             }
             Ok(Job::Clear) => brain.clear(),
+            // not after something else came first: then the screen is being read anyway
+            Ok(Job::Ready(at)) => {
+                if at.elapsed() < Duration::from_millis(250) && !s.stopper.active() {
+                    brain.look_ahead();
+                }
+            }
             Ok(Job::Control(a)) => {
                 // the person on the phone did this themselves; no model, no asking.
                 // begin/end so the popup steps aside and the keys land in the app in front
@@ -2023,11 +2031,13 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                     let _ = app.emit_to("pill", "behind", b);
                 }
                 show(&app, &w, talk);
+                if !talk && !s.stopper.active() {
+                    brain.look_ahead();
+                }
             }
             Err(RecvTimeoutError::Timeout) => {
-                // Keep the single local model free for real requests. Read-ahead
-                // screen calls here could sit ahead of an utterance in the same
-                // queue and delay the first action for seconds.
+                // Keep the single local model free for real requests: the screen
+                // is read ahead only when the person begins (Job::Ready).
             }
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -2956,6 +2966,9 @@ fn hear(app: &AppHandle, news: mic::News) {
             s.speech_at.lock().unwrap().get_or_insert_with(Instant::now);
             s.speaking.store(true, SeqCst);
             if s.asked.lock().unwrap().is_none() {
+                if !s.stopper.active() {
+                    let _ = s.jobs.send(Job::Ready(Instant::now()));
+                }
                 let _ = s.talk.send(Talking::Start(turn));
             }
         }

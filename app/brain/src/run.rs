@@ -673,6 +673,15 @@ impl<H: Host, T: Tell> Brain<H, T> {
             }
         }
     }
+    /// Reads the screen while the person begins to speak or type, so that the
+    /// first step is chosen quickly. Nothing is done and nothing is shown.
+    pub fn look_ahead(&mut self) {
+        let job = self.stopper.job();
+        self.see_screen();
+        if let Some(m) = self.mind.as_ref().filter(|_| self.stopper.alive(job) && !self.list.text.is_empty()) {
+            let _ = m.read(&self.list.text, &self.stopper);
+        }
+    }
     pub fn list(&self) -> &List {
         &self.list
     }
@@ -4173,6 +4182,11 @@ impl<H: Host, T: Tell> Brain<H, T> {
             return self.answer_image(image, said, job);
         }
         if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
+        // From here on the model belongs to this step, until it is chosen.
+        let choosing = match self.mind() {
+            Ok(Mind::Local(m)) => Some(m.choosing()),
+            _ => None,
+        };
         // Observe
         self.see_screen();
         self.note_task(said.words());
@@ -4205,6 +4219,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 match self.split_request(said.words(), job)? {
                     Some(steps) if steps.len() > 1 => {
                         self.tell.trace("plan_steps", json!({"goal": said.words(), "steps": steps}));
+                        drop(choosing);
                         return self.in_steps(steps, job);
                     }
                     Some(steps) => own_step = steps.into_iter().next().filter(|one| phrase_key(one) != phrase_key(said.words())),
@@ -4230,6 +4245,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
             self.ensure_task_plan(job)?;
         }
         if deep == 0 && self.plan.is_some() && !self.in_plan {
+            drop(choosing);
             return self.execute_plan(job);
         }
         // Analyze + decide: any interruption stops before an action is chosen.
@@ -4264,10 +4280,6 @@ impl<H: Host, T: Tell> Brain<H, T> {
             if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
         }
         // Action decision: native model over the raw numbered screen list.
-        let choosing = match self.mind() {
-            Ok(Mind::Local(m)) => Some(m.choosing()),
-            _ => None,
-        };
         let list_text = self.action_list_text(said);
         let mut a = match self.chosen_ahead(said, job) {
             Some(a) => a,

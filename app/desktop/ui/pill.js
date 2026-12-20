@@ -5,6 +5,8 @@ const call = (name, args) => (T ? T.core.invoke(name, args).catch((e) => show({ 
 const bars = [...document.querySelectorAll(".g-live i")], SHAPE = [0.45, 0.8, 1, 0.7, 0.4];
 const BUSY = ["think", "look", "write"], LIVE = ["listen", "hear"], NAMES = { talk: "Talk", send: "Send", stop: "Stop", live: "Stop listening" };
 let state = "idle", back = 0, panel = false, remembered = null, attached = false;
+/** The plan step the pill shows while thinking: {n, total, label}; null when no plan runs. Rust sends it on "plan". */
+let plan = null, last = null;
 
 /** The placeholder shows only while the field is empty AND the typing layer is the visible one, like the Mac.
     WebKitGTK does not hide it by itself and keeps painting it over the status words, so clear it outright
@@ -17,10 +19,22 @@ function button() {
   const go = BUSY.includes(state) ? "stop" : !$("text").hidden && $("text").value.trim() ? "send" : LIVE.includes(state) ? "live" : "talk";
   $("pill").dataset.go = go; $("go").setAttribute("aria-label", NAMES[go]); return go;
 }
+/** The words for the pill: the current plan step while thinking or looking, else what the status says. */
+function planWords(s) {
+  if (!plan || !["think", "look"].includes(s.state)) return s.text || "";
+  return [`${plan.n}/${plan.total}`, plan.label].filter(Boolean).join(" ");
+}
+/** Rust: {at, total, label} when a step starts; {clear: true} when the plan ends. */
+function setPlan(p) {
+  plan = p && p.total ? { n: Number(p.at) + 1, total: Number(p.total), label: String(p.label || "").trim() } : null;
+  if (last && ["think", "look"].includes(last.state)) show(last);
+}
 /** s: {state, text, guess, seconds}. States: idle, listen, hear, think, look, write, done, sorry, ask, stopped */
 function show(s) {
-  clearTimeout(back); state = s.state; $("pill").dataset.state = state; $("pill").classList.toggle("busy", BUSY.includes(state));
-  const words = s.text || "", typing = state === "idle" || (state === "listen" && !words);
+  clearTimeout(back); state = s.state; last = s;
+  if (["done", "sorry", "stopped", "idle"].includes(state)) plan = null; $("pill").dataset.state = state; $("pill").classList.toggle("busy", BUSY.includes(state));
+  // while a plan runs, the thinking words give way to its current step: "3/12 Press equals"
+  const words = planWords(s), typing = state === "idle" || (state === "listen" && !words);
   // exactly one layer at a time: WebKitGTK keeps painting a hidden input's placeholder over the status words
   $("text").hidden = !typing; $("said").hidden = typing;
   $("text").style.visibility = typing ? "visible" : "hidden";
@@ -119,12 +133,13 @@ $("skip").onclick = () => state === "update" ? call("update_act", { action: "ski
 
 if (T) {
   T.event.listen("pill", (e) => show(e.payload));
-  T.event.listen("remembered", (e) => { remembered = { id: e.payload.id, text: e.payload.text, at: Date.now() }; }); T.event.listen("update", (e) => { $("dot").hidden = !(e.payload.offers || []).length; }); T.event.listen("panel", (e) => { panel = e.payload; hint(); }); T.event.listen("level", (e) => level(e.payload));
+  T.event.listen("remembered", (e) => { remembered = { id: e.payload.id, text: e.payload.text, at: Date.now() }; }); T.event.listen("update", (e) => { $("dot").hidden = !(e.payload.offers || []).length; }); T.event.listen("panel", (e) => { panel = e.payload; hint(); }); T.event.listen("level", (e) => level(e.payload)); T.event.listen("plan", (e) => setPlan(e.payload));
   call("ready").then((own) => own && Glass.use({ radius: 26, margin: 18 }));
   T.event.listen("behind", (e) => { const i = new Image(); i.onload = () => Glass.behind(i); i.src = e.payload; });
 } else {                                             // opened in a browser: pill.html#listen shows that state
   const demo = { listen: {}, hear: { text: "hey open", guess: "spotify and" }, think: { text: "hey open spotify and play kind of blue" }, look: { text: "Looking" }, write: { text: "Milk\nEggs\nBread\nTwo lemons\nRice and a bag of oranges\nOlive oil" }, done: { text: "Opened Spotify", seconds: 0.21 }, remembered: { text: "Remembered: use Firefox as the browser" }, stopped: { text: "Stopped" }, sorry: { text: "I can't find that on the screen" }, ask: { text: "Delete" }, update: { text: "The model update ready" }, note: { text: "Wayland support is coming soon. For full control today, please log in with an X11 session." }, type: {} };
   if (parent !== window && parent.behind && Glass.use({ radius: 26, margin: 18 })) parent.behind(frameElement, Glass.behind);
-  const at = () => { const s = location.hash.slice(1) || "idle"; if (s === "type") $("text").value = "make me a grocery list"; $("dot").hidden = s !== "update"; show({ ...demo[s], state: s === "type" ? "idle" : s }); level(LIVE.includes(s) ? 0.9 : 0); };
+  const at = () => { const s = location.hash.slice(1) || "idle";
+    if (s === "plan") { show({ state: "think", text: "Working" }); setPlan({ at: 4, total: 12, label: "Press equals" }); level(0); return; } if (s === "type") $("text").value = "make me a grocery list"; $("dot").hidden = s !== "update"; show({ ...demo[s], state: s === "type" ? "idle" : s }); level(LIVE.includes(s) ? 0.9 : 0); };
   addEventListener("hashchange", at); at();
 }

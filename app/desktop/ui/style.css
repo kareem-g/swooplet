@@ -76,12 +76,21 @@ svg.i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-widt
 #worked { display: inline-flex; align-items: center; gap: 2px; color: var(--soft); font-size: 13.5px; font-variant-numeric: tabular-nums; border-radius: 8px; }
 #worked svg { width: 16px; height: 16px; transition: transform 0.15s; transform: rotate(-90deg); }
 #worked[aria-expanded="true"] svg { transform: none; }
-#steps { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 7px; }
-#steps li { display: flex; gap: 9px; color: var(--soft); overflow-wrap: anywhere; }
+/* the plan: one row per step (icon, number, label, and the result under a finished step); a long plan scrolls inside its own box */
+#steps { list-style: none; margin: 8px 0 0; padding: 4px 6px 4px 0; display: grid; gap: 7px; position: relative; max-height: 300px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+#steps.scrolls { mask-image: linear-gradient(to bottom, transparent, #000 12px, #000 calc(100% - 16px), transparent); -webkit-mask-image: linear-gradient(to bottom, transparent, #000 12px, #000 calc(100% - 16px), transparent); }
+#steps li { display: grid; grid-template-columns: 18px 3.2ch minmax(0, 1fr); column-gap: 8px; align-items: start; color: var(--soft); overflow-wrap: anywhere; animation: enter 0.45s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
 #steps li.now, #steps li.done { color: var(--ink); }
 #steps li.wrong { color: var(--warn); }
-#steps i { flex: none; width: 18px; height: 20px; display: grid; place-items: center; }
-#steps i svg { width: 17px; height: 17px; stroke-width: 2.1; }
+#steps li > i { grid-column: 1; grid-row: 1; width: 18px; height: 20px; display: grid; place-items: center; }
+#steps li > i svg { width: 17px; height: 17px; stroke-width: 2.1; }
+#steps .no { grid-column: 2; grid-row: 1; direction: ltr; unicode-bidi: isolate; font-variant-numeric: tabular-nums; color: var(--soft); }
+#steps .label { grid-column: 3; grid-row: 1; min-width: 0; }
+#steps .result { grid-column: 3; grid-row: 2; margin-top: 1px; font-size: 13px; color: var(--soft); overflow-wrap: anywhere; }
+#steps li.wrong .result { color: var(--warn); }
+#steps .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+#count { font-style: normal; margin-inline-start: 8px; color: var(--soft); font-variant-numeric: tabular-nums; }
+@keyframes enter { from { opacity: 0; transform: translateY(6px); } }
 #steps .later i::before { content: ""; width: 5px; height: 5px; border-radius: 9px; background: currentColor; }
 #steps .now i::before { content: ""; width: 13px; height: 13px; border-radius: 99px; border: 2px solid var(--fill-strong); border-top-color: currentColor; animation: turn 0.8s linear infinite; }
 @keyframes turn { to { transform: rotate(1turn); } }

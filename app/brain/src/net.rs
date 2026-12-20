@@ -583,8 +583,15 @@ impl Model {
     /// An answer that has to follow a grammar, so that it can only be one of
     /// the things that make sense here.
     pub fn ask_within(&self, prompt: &str, grammar: &str, n: i32, stop: &Stopper) -> Result<String, String> {
+        self.ask_within_leaning(prompt, grammar, n, &[], 0.0, stop)
+    }
+    /// The same, with some pieces of the answer made likelier (or less).
+    pub fn ask_within_leaning(&self, prompt: &str, grammar: &str, n: i32, to: &[&str], by: f64, stop: &Stopper) -> Result<String, String> {
         let mut body = Self::body_value(prompt, &[], n, false);
         body["grammar"] = json!(grammar);
+        if !to.is_empty() {
+            body["logit_bias"] = to.iter().map(|t| json!([t, by])).collect();
+        }
         let mut t = String::new();
         self.send("POST", "/completion", &body.to_string(), Some(stop), 30)?.read_to_string(&mut t).map_err(|e| e.to_string())?;
         let v: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;

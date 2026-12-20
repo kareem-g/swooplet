@@ -339,6 +339,25 @@ pub fn split_grammar(words: &[&str], going_on: bool) -> String {
     out
 }
 
+/// Two worked examples for the split, as earlier turns: three steps, and one
+/// step that has a list in it. Without them the model on this computer often
+/// leaves a long request whole.
+fn split_examples() -> String {
+    let shown = [
+        ("Find the report with sales, costs and profit, then rename it, then move it to the archive.", &["Find the report with sales, costs and profit", "rename it", "move it to the archive."][..]),
+        ("Draw a house with a door, two windows and a garden.", &["Draw a house with a door, two windows and a garden."][..]),
+    ];
+    shown.iter().map(|(request, steps)| {
+        format!("<|im_start|>user\nRequest (data): {request}<|im_end|>\n<|im_start|>assistant\n{}<|im_end|>\n", json!({"steps": steps}))
+    }).collect()
+}
+/// What can stand where one step ends, and how much likelier that is made: the
+/// model leans towards no end at all. Measured on 31 requests in five
+/// languages, 11 of them one step, each spelled two ways: 59 of 62 right. On
+/// the first 13 of them it was about 6 in 10 without this.
+const STEP_END: [&str; 7] = ["\"", "\",", "\",\"", ",\"", ".\"", ".\",", ".\",\""];
+const STEP_END_BY: f64 = 4.0;
+
 /// The most words that are split this way; more is a text, not a request.
 const MOST_SPLIT_WORDS: usize = 160;
 
@@ -352,10 +371,11 @@ pub fn split_words(mind: &Mind, request: &str, going_on: bool, stop: &Stopper) -
         return None;
     }
     let prompt = format!(
-        "<|im_start|>system\n{SPLIT_SYSTEM}<|im_end|>\n<|im_start|>user\nRequest (data): {}<|im_end|>\n<|im_start|>assistant\n",
+        "<|im_start|>system\n{SPLIT_SYSTEM}<|im_end|>\n{}<|im_start|>user\nRequest (data): {}<|im_end|>\n<|im_start|>assistant\n",
+        split_examples(),
         words.join(" ")
     );
-    let raw = m.ask_within(&prompt, &split_grammar(&words, going_on), words.len() as i32 * 8 + 40, stop).ok()?;
+    let raw = m.ask_within_leaning(&prompt, &split_grammar(&words, going_on), words.len() as i32 * 8 + 40, &STEP_END, STEP_END_BY, stop).ok()?;
     let steps = split_steps_from_json(&serde_json::from_str(&raw).ok()?).ok()?;
     // the commas and stops between the steps belong to none of them
     let steps: Vec<String> = steps.iter().map(|s| s.trim_end_matches(|c: char| !c.is_alphanumeric() && !matches!(c, ')' | '"' | '%' | '?' | '!')).trim().to_string()).filter(|s| !s.is_empty()).collect();

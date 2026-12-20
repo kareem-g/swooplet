@@ -314,6 +314,54 @@ pub fn build_split_messages(request: &str, note: Option<&str>) -> Vec<Value> {
     ]
 }
 
+/// The grammar for a split that keeps the person's own words: they come back
+/// in their order, and the model only chooses where the next step begins. At
+/// that place it may leave out one word that only joins ("then", "ثم").
+/// `going_on`: the words follow steps that were already taken, so they may
+/// begin with such a word as well.
+pub fn split_grammar(words: &[&str], going_on: bool) -> String {
+    let quoted = |s: &str| Value::from(s).to_string();
+    // the word as it stands inside a JSON string, then as a grammar literal
+    let word = |w: &str| {
+        let inside = quoted(w);
+        quoted(&inside[1..inside.len() - 1])
+    };
+    let n = words.len();
+    let start = if going_on && n > 1 { "(r0 | r1)" } else { "r0" };
+    let mut out = format!("root ::= \"{{\\\"steps\\\":[\\\"\" {start} \"\\\"]}}\"\n");
+    for (i, w) in words.iter().enumerate() {
+        out += &match n - i {
+            1 => format!("r{i} ::= {}\n", word(w)),
+            2 => format!("r{i} ::= {} (\" \" r{} | \"\\\",\\\"\" r{})\n", word(w), i + 1, i + 1),
+            _ => format!("r{i} ::= {} (\" \" r{} | \"\\\",\\\"\" (r{} | r{}))\n", word(w), i + 1, i + 1, i + 2),
+        };
+    }
+    out
+}
+
+/// The most words that are split this way; more is a text, not a request.
+const MOST_SPLIT_WORDS: usize = 160;
+
+/// Splits a request into its steps with the model on this computer. None when
+/// it can't; `build_split_messages` is the way for a model elsewhere.
+pub fn split_words(mind: &Mind, request: &str, going_on: bool, stop: &Stopper) -> Option<Vec<String>> {
+    let Mind::Local(m) = mind else { return None };
+    let safe = crate::words::safe(request);
+    let words: Vec<&str> = safe.split_whitespace().collect();
+    if words.is_empty() || words.len() > MOST_SPLIT_WORDS {
+        return None;
+    }
+    let prompt = format!(
+        "<|im_start|>system\n{SPLIT_SYSTEM}<|im_end|>\n<|im_start|>user\nRequest (data): {}<|im_end|>\n<|im_start|>assistant\n",
+        words.join(" ")
+    );
+    let raw = m.ask_within(&prompt, &split_grammar(&words, going_on), words.len() as i32 * 8 + 40, stop).ok()?;
+    let steps = split_steps_from_json(&serde_json::from_str(&raw).ok()?).ok()?;
+    // the commas and stops between the steps belong to none of them
+    let steps: Vec<String> = steps.iter().map(|s| s.trim_end_matches(|c: char| !c.is_alphanumeric() && !matches!(c, ')' | '"' | '%' | '?' | '!')).trim().to_string()).filter(|s| !s.is_empty()).collect();
+    (!steps.is_empty()).then_some(steps)
+}
+
 /// JSON schema for the split answer: a short ordered list of step strings.
 pub fn split_schema() -> Value {
     json!({
@@ -436,6 +484,23 @@ fn parse_json_object(raw: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_split_keeps_the_words_and_drops_what_joins_the_steps() {
+        let answer = r#"ONLY:{"steps":["Open \"My notes\",","press one,","press two."]}"#;
+        let (m, seen) = crate::net::tests::pretend(vec![answer]);
+        let steps = split_words(&Mind::Local(m), "Open \"My notes\", then press one, then press two.", false, &Stopper::default()).unwrap();
+        assert_eq!(steps, ["Open \"My notes\"", "press one", "press two"]);
+        let g = seen.lock().unwrap()[0]["grammar"].as_str().unwrap().to_string();
+        // a word, a space or a new step after it, and one word that may be left out there
+        assert!(g.starts_with("root ::= \"{\\\"steps\\\":[\\\"\" r0 \"\\\"]}\"\nr0 ::= \"Open\" (\" \" r1 | \"\\\",\\\"\" (r1 | r2))\n"), "{g}");
+        assert!(g.trim_end().ends_with("r8 ::= \"two.\""), "{g}");
+        assert!(split_grammar(&["ثم", "اضغط"], true).starts_with("root ::= \"{\\\"steps\\\":[\\\"\" (r0 | r1)"));
+        // nothing usable: the caller asks in another way
+        let (m, _) = crate::net::tests::pretend(vec![]);
+        assert!(split_words(&Mind::Local(m), "press one", false, &Stopper::default()).is_none());
+    }
+
 
     #[test]
     fn parses_act_quiet_and_done_directives() {

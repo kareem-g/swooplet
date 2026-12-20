@@ -65,12 +65,12 @@ pub fn cancels(d: &dyn Decider, doing: &str, recent: &str, stop: &Stopper) -> Re
 /// not looked at before: it hears 51 and stops wrongly 5 times, each time at
 /// words about stopping something else. A separate decision model heard half.
 pub fn cancels_by(m: &crate::net::Model, doing: &str, recent: &str, stop: &Stopper) -> Option<f64> {
-    let ask = format!(
-        "<|im_start|>system\nYou answer yes or no.<|im_end|>\n<|im_start|>user\nThe computer is doing: {}\nThe person now says: {}\n\nDoes the person want to stop or cancel what the computer is doing? Answer only yes or no.<|im_end|>\n<|im_start|>assistant\n",
+    let question = format!(
+        "The computer is doing: {}\nThe person now says: {}\n\nDoes the person want to stop or cancel what the computer is doing? Answer only yes or no.",
         crate::words::safe(doing),
         crate::words::safe(recent)
     );
-    crate::decide::yes_of(&m.first_logits(&ask, stop).ok()?)
+    own_yes(m, &question, stop)
 }
 /// From here on it is a cancel for `cancels_by`.
 pub const CANCEL_BY: f64 = 0.16;
@@ -78,18 +78,30 @@ pub const CANCEL_BY: f64 = 0.16;
 pub fn asks_for_action(d: &dyn Decider, words: &str, stop: &Stopper) -> Result<f64, String> {
     fact(d, &format!("A person says to the computer: \"{words}\""), "Is the person asking the computer to do something?", stop)
 }
-/// The same question to the action model on this computer. Measured on 61
-/// requests and 52 remarks: below `TALK_BY` it drops 36 of the remarks and
-/// none of the requests.
+/// The same question to the action model on this computer, with the words as
+/// a whole sentence. Measured on 77 requests and 65 remarks in several
+/// languages: below `TALK_BY` it drops 52 remarks and one request ("again").
 pub fn asks_by(m: &crate::net::Model, words: &str, stop: &Stopper) -> Option<f64> {
-    let ask = format!(
-        "<|im_start|>system\nYou answer yes or no.<|im_end|>\n<|im_start|>user\nThe person says: {}\n\nIs the person telling the computer to do something? Answer only yes or no.<|im_end|>\n<|im_start|>assistant\n",
-        crate::words::safe(words)
-    );
-    crate::decide::yes_of(&m.first_logits(&ask, stop).ok()?)
+    let words = crate::words::safe(words);
+    let words = words.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let mut letters = words.chars();
+    let sentence = letters.next().map(|c| c.to_uppercase().chain(letters).collect::<String>())?;
+    own_yes(m, &format!("The person says: {sentence}.\n\nIs the person telling the computer to do something? Answer only yes or no."), stop)
 }
 /// Below this it is a remark for `asks_by`.
-pub const TALK_BY: f64 = 0.1;
+pub const TALK_BY: f64 = 0.2;
+/// The person cut in, everything stopped, and these are the words: was that
+/// all they wanted ("never mind")? Two questions, because each alone also
+/// drops short requests like "Quit the app". Measured on 38 ways to call
+/// something off and 46 new requests: it hears 30 and loses one request.
+pub fn only_called_off(m: &crate::net::Model, words: &str, stop: &Stopper) -> Option<bool> {
+    let new = own_yes(m, &format!("The person stopped the computer and said: {}\n\nIs there something new the computer has to do now? Answer only yes or no.", crate::words::safe(words)), stop)?;
+    Some(new <= 0.08 && asks_by(m, words, stop)? < 0.6)
+}
+fn own_yes(m: &crate::net::Model, question: &str, stop: &Stopper) -> Option<f64> {
+    let ask = format!("<|im_start|>system\nYou answer yes or no.<|im_end|>\n<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n");
+    crate::decide::yes_of(&m.first_logits(&ask, stop).ok()?)
+}
 /// Does this request need more than one step?
 pub fn several_steps(d: &dyn Decider, request: &str, stop: &Stopper) -> Result<f64, String> {
     fact(d, &format!("Request: \"{request}\""), "Would this request need two or more separate steps to finish?", stop)

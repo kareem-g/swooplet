@@ -4068,7 +4068,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
         // stopped, so there is nothing left to do.
         if let Some((doing, _)) = self.cut.take().filter(|(_, at)| quick && deep == 0 && self.alone && at.elapsed() < CUT) {
             if let Ok(Mind::Local(m)) = self.mind() {
-                if crate::judge::cancels_by(m, &doing, said.words(), &self.stopper).is_some_and(|p| p >= crate::judge::CANCEL_BY) {
+                if crate::judge::only_called_off(m, said.words(), &self.stopper) == Some(true) {
                     self.tell.trace("cancel_heard", json!({"said": said.words(), "doing": doing}));
                     return Ok(true);
                 }
@@ -7999,7 +7999,7 @@ mod tests {
 
     #[test]
     fn never_mind_right_after_cutting_in_does_nothing() {
-        let (p, mut b) = live(&["yes ~ 0.1"], &[]);
+        let (p, mut b) = live(&["no ~ 0.1", "no ~ 0.1"], &[]);
         b.cut = Some(("write a long story".into(), Instant::now()));
         assert_eq!(b.run(&Said::Text("Never mind.".into())), Outcome::Done, "{:?}", p.events.borrow());
         assert!(p.did.borrow().is_empty(), "{:?}", p.did.borrow());

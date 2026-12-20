@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Error, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -224,6 +224,31 @@ pub struct Model {
     pub mark: String,
     /// the server supports OpenAI chat completions with tools
     pub tools: bool,
+    /// how many choices of an action are being made right now
+    choosing: Arc<AtomicUsize>,
+}
+/// While one of these exists, an action is being chosen. It takes a few short
+/// questions, and the model answers one thing at a time.
+pub struct Choosing(Arc<AtomicUsize>);
+impl Drop for Choosing {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
+}
+impl Model {
+    pub fn choosing(&self) -> Choosing {
+        self.choosing.fetch_add(1, SeqCst);
+        Choosing(self.choosing.clone())
+    }
+    /// For long questions that nobody waits for: lets an action be chosen
+    /// first, `most` long. False when `stop` came meanwhile.
+    pub fn after_choosing(&self, most: Duration, stop: &Stopper) -> bool {
+        let (until, job) = (Instant::now() + most, stop.job());
+        while self.choosing.load(SeqCst) > 0 && Instant::now() < until && stop.job() == job {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.job() == job
+    }
 }
 
 /// The body of an answer, with or without "chunked" pieces.
@@ -361,7 +386,7 @@ pub struct Hint {
 }
 impl Model {
     pub fn new(port: u16, key: &str) -> Self {
-        Model { port, key: key.into(), mark: "<__media__>".into(), tools: false }
+        Model { port, key: key.into(), mark: "<__media__>".into(), tools: false, choosing: Arc::default() }
     }
     /// Request timing counters accumulated for this local model port.
     pub fn metrics(&self) -> CallMetrics {
@@ -652,12 +677,14 @@ pub(crate) mod tests {
                 let mut s = s.unwrap();
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let (mut n, mut l) = (0, String::new());
-                while r.read_line(&mut l).unwrap() > 2 {
+                while r.read_line(&mut l).unwrap_or(0) > 2 {
                     n = l.to_lowercase().strip_prefix("content-length:").and_then(|n| n.trim().parse().ok()).unwrap_or(n);
                     l.clear();
                 }
                 let mut b = vec![0; n];
-                r.read_exact(&mut b).unwrap();
+                if r.read_exact(&mut b).is_err() {
+                    continue; // hung up before it was asked
+                }
                 let v: Value = serde_json::from_slice(&b).unwrap_or_default();
                 log.lock().unwrap().push(v.clone());
                 if v.get("response_format").is_some() {
@@ -882,6 +909,23 @@ pub(crate) mod tests {
         assert!(g2 > g1);
         let g3 = s.bump_generation();
         assert!(g3 > g2 && g3 == s.generation());
+    }
+    #[test]
+    fn a_long_question_lets_an_action_be_chosen_first() {
+        let (m, stop) = (Model::new(1, "k"), Stopper::default());
+        let turn = m.clone().choosing();
+        let t = Instant::now();
+        assert!(m.after_choosing(Duration::from_millis(60), &stop));
+        assert!(t.elapsed() >= Duration::from_millis(60), "it waits, but not for ever");
+        let (other, halt) = (m.clone(), stop.clone());
+        let waiting = std::thread::spawn(move || other.after_choosing(Duration::from_secs(5), &halt));
+        std::thread::sleep(Duration::from_millis(20));
+        stop.stop();
+        assert!(!waiting.join().unwrap(), "stopped while it waited");
+        drop(turn);
+        let t = Instant::now();
+        assert!(m.after_choosing(Duration::from_secs(5), &stop));
+        assert!(t.elapsed() < Duration::from_secs(1));
     }
     #[test]
     fn hold_covers_thinking_and_acting_but_not_idle() {

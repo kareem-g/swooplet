@@ -4165,6 +4165,14 @@ impl<H: Host, T: Tell> Brain<H, T> {
         // one it would be before searching the picture.
         let unsure = quick && matches!(parse(&a).first(), None | Some(Step::Look | Step::Wait));
         let talk = unsure && self.only_talk(said);
+        // "Never mind" when nothing runs any more: nothing to do or to answer.
+        if talk && deep == 0 && self.alone {
+            let over = matches!(self.mind(), Ok(Mind::Local(m)) if crate::judge::only_called_off(m, said.words(), &self.stopper) == Some(true));
+            if over {
+                self.tell.trace("cancel_heard", json!({"said": said.words()}));
+                return Ok(true);
+            }
+        }
         if talk && deep > 0 {
             self.remark = true;
             return Ok(true);
@@ -8005,6 +8013,19 @@ mod tests {
         assert!(p.did.borrow().is_empty(), "{:?}", p.did.borrow());
         assert!(!p.events.borrow().iter().any(|(e, _)| e == "tool_route" || e == "decision"));
         assert!(p.events.borrow().iter().any(|(e, _)| e == "cancel_heard"));
+    }
+
+    #[test]
+    fn never_mind_when_nothing_runs_does_nothing() {
+        // look, then: a remark, nothing new, a remark
+        let (p, mut b) = live(&["look", "no ~ 0.1", "no ~ 0.1", "no ~ 0.1"], &[]);
+        assert_eq!(b.run(&Said::Text("Never mind.".into())), Outcome::Done, "{:?}", p.events.borrow());
+        assert!(p.did.borrow().is_empty(), "{:?}", p.did.borrow());
+        assert!(!p.events.borrow().iter().any(|(e, _)| e == "tool_route" || e == "decision"));
+        // talk that still wants an answer gets one
+        let (p, mut b) = live(&["look", "no ~ 0.1", "yes ~ 0.1"], &[]);
+        let _ = b.run(&Said::Text("How far is the moon?".into()));
+        assert!(p.events.borrow().iter().any(|(e, _)| e == "tool_route"));
     }
 
     #[test]

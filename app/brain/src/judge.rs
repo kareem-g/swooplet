@@ -3,42 +3,79 @@
 //! probability from 0 to 1 and never matches words itself: no word lists,
 //! phrase tables or language rules belong in this file. Callers compare the
 //! probability with the constants below, which are measured on a labelled set
-//! (see `examples/judge_bench.rs`), not guessed.
-use crate::decide::{Decider, classify};
+//! (see `examples/judge_bench.rs` and `examples/judge_cases.json`), not guessed.
+//!
+//! Measured with Julia on the 'tune' split of judge_cases.json, then checked
+//! once on the 'held' split. Held numbers are in the comments beside each
+//! constant. Two-option judgments are asked in both option orders by the
+//! Julia decider (two server calls, about 70 ms when idle); the noul judgments
+//! take one call.
+use crate::decide::{Decider, Question, classify};
 use crate::net::Stopper;
 
 /// At or above this, a spoken step may start while the person still talks.
+/// Tune 69.4% at 0.5; held 56.0%. Below the 85% goal: the Julia model does not
+/// separate cut-off phrases from whole ones on this data.
 pub const READY: f64 = 0.5;
-/// At or above this, the recent words cancel the running work.
+/// At or above this, the recent words cancel the running work. Precision is
+/// preferred: tune 78.4%, precision 0.92, recall 0.63 at 0.5; held 80.0%.
+/// Below the 85% goal.
 pub const CANCEL: f64 = 0.5;
 /// At or above this, the words ask the computer to do something.
-pub const ACTION: f64 = 0.5;
+/// Tune 75.6% at 0.70; held 71.4%. Below the 85% goal.
+pub const ACTION: f64 = 0.70;
 /// At or above this, a request is more than one step.
-pub const SEVERAL: f64 = 0.5;
+/// Tune 66.7% at 0.85; held 55.6%. Near chance: not usable yet.
+pub const SEVERAL: f64 = 0.85;
 /// At or above this, a visible condition counts as met.
+/// Tune 61.1% at 0.5; held 52.0%. Near chance: not usable yet.
 pub const MET: f64 = 0.5;
 
+/// Two options, asked in both orders by the Julia decider.
 fn two(d: &dyn Decider, state: &str, question: &str, yes: &str, no: &str, stop: &Stopper) -> Result<f64, String> {
     let criteria = vec![("yes".to_string(), yes.to_string()), ("no".to_string(), no.to_string())];
     Ok(classify(d, state, question, criteria, stop)?.prob("yes"))
 }
+/// A true/false question about the state. Returns the probability of true.
+fn fact(d: &dyn Decider, state: &str, question: &str, stop: &Stopper) -> Result<f64, String> {
+    let q = Question::Noul { instructions: question.into() };
+    let answers = d.ask(state, &[("q".to_string(), q)], stop)?;
+    Ok(answers.first().map(|(_, a)| a.prob("yes")).unwrap_or(0.0))
+}
 /// `step` was cut out of `heard`, the words so far. Is it whole, or is the rest of it still being said?
+/// The wording asks whether the words so far end abruptly; it measured better
+/// on the words so far than on the step alone, so the step is not sent.
 pub fn step_ready(d: &dyn Decider, heard: &str, step: &str, stop: &Stopper) -> Result<f64, String> {
-    two(d, &format!("Words so far: {heard}\nStep: {step}"), "Can the step be done now?", "The step is whole.", "The step is cut off.", stop)
+    let _ = step;
+    two(d, heard, "Does the phrase end abruptly?", "No, it ends properly.", "Yes, it ends abruptly, mid-thought.", stop)
 }
 /// Do the latest words cancel what is being done (and not only mention stopping something)?
 pub fn cancels(d: &dyn Decider, doing: &str, recent: &str, stop: &Stopper) -> Result<f64, String> {
-    two(d, &format!("The assistant is doing: {doing}\nPerson: {recent}"), "Does the person want the assistant to stop?", "Yes, stop.", "No, go on.", stop)
+    two(
+        d,
+        &format!("The task in progress is: {doing}.\nThe person now says: \"{recent}\""),
+        "Is the person cancelling the task in progress?",
+        "The task is cancelled.",
+        "The task continues.",
+        stop,
+    )
 }
 /// Do these words ask the computer to do something, or is it talk?
 pub fn asks_for_action(d: &dyn Decider, words: &str, stop: &Stopper) -> Result<f64, String> {
-    two(d, words, "Do these words ask the computer to do something?", "Yes, a request.", "No, only talk.", stop)
+    fact(d, &format!("A person says to the computer: \"{words}\""), "Is the person asking the computer to do something?", stop)
 }
 /// Does this request need more than one step?
 pub fn several_steps(d: &dyn Decider, request: &str, stop: &Stopper) -> Result<f64, String> {
-    two(d, request, "Does this request have more than one step?", "More than one step.", "One step.", stop)
+    fact(d, &format!("Request: \"{request}\""), "Would this request need two or more separate steps to finish?", stop)
 }
 /// Is this condition visibly true on this screen?
 pub fn condition_met(d: &dyn Decider, condition: &str, screen: &str, stop: &Stopper) -> Result<f64, String> {
-    two(d, screen, &format!("Is this true on the screen: {condition}"), "Yes, it is visible.", "No, not yet.", stop)
+    two(
+        d,
+        &format!("Screen:\n{screen}"),
+        &format!("Is the following statement true about this screen? {condition}"),
+        "True.",
+        "False.",
+        stop,
+    )
 }

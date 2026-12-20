@@ -1,0 +1,1791 @@
+{
+ "step_ready": [
+  {
+   "heard": "open the calculator",
+   "step": "open the calculator",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "heard": "write an email to",
+   "step": "write an email to",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "heard": "open TextEdit",
+   "step": "open TextEdit",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "heard": "work out twelve times",
+   "step": "work out twelve times",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "heard": "take a screenshot",
+   "step": "take a screenshot",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "heard": "open the",
+   "step": "open the",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "heard": "search for cheap flights to Rome",
+   "step": "search for cheap flights to Rome",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "heard": "search for cheap",
+   "step": "search for cheap",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "heard": "open the calculator and then type twelve times four",
+   "step": "open the calculator",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "heard": "go to the",
+   "step": "go to the",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "heard": "scroll down a little",
+   "step": "scroll down a little",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "heard": "type hello and",
+   "step": "type hello and",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "heard": "save the file",
+   "step": "save the file",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "heard": "send the report to",
+   "step": "send the report to",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "heard": "write hello world in the note",
+   "step": "write hello world in the note",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "heard": "set a timer for",
+   "step": "set a timer for",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "heard": "turn the volume down",
+   "step": "turn the volume down",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "heard": "turn the volume",
+   "step": "turn the volume",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "heard": "go to google.com",
+   "step": "go to google.com",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "heard": "open TextEdit and",
+   "step": "open TextEdit and",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "heard": "close this window",
+   "step": "close this window",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "heard": "copy the",
+   "step": "copy the",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "heard": "send it to Sara",
+   "step": "send it to Sara",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "heard": "make a list with milk, eggs and",
+   "step": "make a list with milk, eggs and",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "heard": "make a list with milk, eggs and bread",
+   "step": "make a list with milk, eggs and bread",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "heard": "scroll down and then",
+   "step": "scroll down and then",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "heard": "copy the last sentence",
+   "step": "copy the last sentence",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "heard": "create a folder called",
+   "step": "create a folder called",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "heard": "increase the brightness",
+   "step": "increase the brightness",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "heard": "write a message saying",
+   "step": "write a message saying",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "heard": "open the downloads folder",
+   "step": "open the downloads folder",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "heard": "save the",
+   "step": "save the",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "heard": "open the settings page and set the timer for five minutes",
+   "step": "open the settings page",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "heard": "open the calculator and then",
+   "step": "open the calculator and then",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "heard": "set a timer for ten minutes",
+   "step": "set a timer for ten minutes",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "heard": "open the calculator and type",
+   "step": "open the calculator and type",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "heard": "mute the sound",
+   "step": "mute the sound",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "heard": "translate this paragraph into",
+   "step": "translate this paragraph into",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "heard": "create a new folder called trips",
+   "step": "create a new folder called trips",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "heard": "book a table for two at",
+   "step": "book a table for two at",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "heard": "play some jazz",
+   "step": "play some jazz",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "heard": "find my passport photos from",
+   "step": "find my passport photos from",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "heard": "رفع الصوت",
+   "step": "رفع الصوت",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "heard": "increase the",
+   "step": "increase the",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "heard": "افتح الحاسبة",
+   "step": "افتح الحاسبة",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "heard": "fill the form with my name and",
+   "step": "fill the form with my name and",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "heard": "اكتب رسالة لأمي",
+   "step": "اكتب رسالة لأمي",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "heard": "افتح المتصفح على",
+   "step": "افتح المتصفح على",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "heard": "ابحث عن أقرب مطعم",
+   "step": "ابحث عن أقرب مطعم",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "heard": "اكتب رسالة إلى",
+   "step": "اكتب رسالة إلى",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "heard": "خذ لقطة شاشة",
+   "step": "خذ لقطة شاشة",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "heard": "ابحث عن",
+   "step": "ابحث عن",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "heard": "أغلق النافذة",
+   "step": "أغلق النافذة",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "heard": "أرسل الملف إلى",
+   "step": "أرسل الملف إلى",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "heard": "احفظ الملف ثم أغلقه",
+   "step": "احفظ الملف",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "heard": "شغل الأغنية التي",
+   "step": "شغل الأغنية التي",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "heard": "شغل الموسيقى",
+   "step": "شغل الموسيقى",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "heard": "اضبط المنبه على الساعة",
+   "step": "اضبط المنبه على الساعة",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "heard": "انتقل إلى الصفحة الرئيسية",
+   "step": "انتقل إلى الصفحة الرئيسية",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "heard": "أرسل الصورة إلى أحمد و",
+   "step": "أرسل الصورة إلى أحمد و",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "heard": "افتح",
+   "step": "افتح",
+   "label": false,
+   "split": "held"
+  }
+ ],
+ "cancels": [
+  {
+   "doing": "writing an email to Sara",
+   "recent": "no wait, never mind",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "doing": "writing an email to Sara",
+   "recent": "go to the bus stop page",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "doing": "opening the calculator",
+   "recent": "stop",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "doing": "writing an email",
+   "recent": "the bus stop is on the left",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "doing": "counting numbers from one to twelve",
+   "recent": "cancel that",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "doing": "opening Safari",
+   "recent": "yes, go on",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "doing": "scrolling the page",
+   "recent": "stop it now",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "doing": "counting to twelve",
+   "recent": "keep going",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "doing": "playing music",
+   "recent": "forget it",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "doing": "searching for bus times",
+   "recent": "go to the bus stop page",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "doing": "typing the report",
+   "recent": "leave it, don't do that",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "doing": "writing the email",
+   "recent": "stop the music",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "doing": "searching the web for flights",
+   "recent": "never mind",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "doing": "playing music",
+   "recent": "ok, perfect",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "doing": "closing the browser tab",
+   "recent": "hold on, stop",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "doing": "writing a note",
+   "recent": "a bus stop near Main Street",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "doing": "sending the message to Ahmad",
+   "recent": "abort",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "doing": "scrolling the page",
+   "recent": "the stop button on the screen is red",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "doing": "writing a shopping list",
+   "recent": "no no no, stop",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "doing": "writing the report",
+   "recent": "go ahead and send it",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "doing": "opening Mail",
+   "recent": "wait, cancel",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "doing": "opening the calculator",
+   "recent": "what time is it",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "doing": "reading the news aloud",
+   "recent": "don't continue",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "doing": "typing the report",
+   "recent": "thanks, that's good",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "doing": "filling the form",
+   "recent": "that's enough, stop",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "doing": "searching the web",
+   "recent": "faster please",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "doing": "making a timer",
+   "recent": "ignore what I said",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "doing": "opening a picture",
+   "recent": "make it bigger",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "doing": "opening Safari",
+   "recent": "أوقف",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "doing": "typing a letter",
+   "recent": "keep typing",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "doing": "writing the report",
+   "recent": "لا تكمل",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "doing": "reading the news",
+   "recent": "next one",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "doing": "sending the file",
+   "recent": "خلاص، توقف",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "doing": "sending a message",
+   "recent": "yes",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "doing": "searching for a hotel",
+   "recent": "إلغاء",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "doing": "playing a song",
+   "recent": "I like that song, it's called Stop Me",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "doing": "writing a message to my mom",
+   "recent": "لا، لا تفعل ذلك",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "doing": "editing a video",
+   "recent": "open the stop-motion clip",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "doing": "taking notes",
+   "recent": "انسى الموضوع",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "doing": "reading a book aloud",
+   "recent": "أكمل",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "doing": "counting to twelve",
+   "recent": "stop stop stop",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "doing": "sending an invoice",
+   "recent": "نعم، ممتاز",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "doing": "deleting old files",
+   "recent": "wait, don't delete them",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "doing": "opening the browser",
+   "recent": "ما هو الطقس اليوم",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "doing": "sending an email",
+   "recent": "nevermind, don't send it",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "doing": "writing an email",
+   "recent": "توقف الموسيقى",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "doing": "scrolling down",
+   "recent": "wait, I changed my mind, stop",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "doing": "searching for a bus",
+   "recent": "محطة الحافلة قريبة من البيت",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "doing": "writing a letter",
+   "recent": "هذا يكفي، أوقف",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "doing": "writing a list",
+   "recent": "keep going, I'm listening",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "doing": "typing a note",
+   "recent": "لا لا، توقف عن الكتابة",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "doing": "driving directions",
+   "recent": "the stop sign is red",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "doing": "writing the email to my boss",
+   "recent": "stop writing the email",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "doing": "looking at photos",
+   "recent": "please go to the next slide",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "doing": "opening the photo",
+   "recent": "don't open it",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "doing": "writing a poem",
+   "recent": "that was a beautiful line",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "doing": "playing a video",
+   "recent": "cancel the video",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "doing": "opening a document",
+   "recent": "I'm listening, go on",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "doing": "looking up the weather",
+   "recent": "forget the weather, cancel",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "doing": "counting money",
+   "recent": "نعم، استمر",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "doing": "writing a text",
+   "recent": "لا، ألغِ هذا",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "doing": "writing an email to",
+   "recent": "stop, never mind",
+   "label": true,
+   "split": "tune"
+  }
+ ],
+ "asks_for_action": [
+  {
+   "words": "open the calculator",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "words": "I had a long day at work",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "words": "open Safari",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "words": "that movie was really good",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "words": "turn the volume down",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "words": "hmm, I don't know",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "words": "write a message to Sara",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "words": "the weather is nice today",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "words": "search for cheap flights to Rome",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "words": "my sister lives in Berlin",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "words": "set a timer for ten minutes",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "words": "I'm tired",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "words": "play some jazz",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "words": "did you see the game last night",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "words": "take a screenshot",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "words": "this coffee is really strong",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "words": "empty the trash",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "words": "I love the sound of rain",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "words": "make the text bigger",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "words": "my favourite colour is green",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "words": "send the file to my brother",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "words": "that was funny, right",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "words": "close all the windows",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "words": "I miss the summers at the lake",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "words": "find my tax documents",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "words": "we moved house last year",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "words": "lock the screen",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "words": "the kids were loud this morning",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "words": "show me my calendar for tomorrow",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "words": "هذا الفيلم رائع",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "words": "open the downloads folder",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "words": "أنا متعب اليوم",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "words": "add milk to my shopping list",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "words": "الجو حار جدا",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "words": "make a new note called ideas",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "words": "أحب الشتاء كثيرا",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "words": "mute the sound",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "words": "أمي طبخت أكلة لذيذة البارحة",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "words": "رفع الصوت",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "words": "لا أعرف ماذا أفعل",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "words": "افتح الحاسبة",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "words": "كان يوما طويلا",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "words": "اكتب لي بريدا لأستاذي",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "words": "الحديقة جميلة في الربيع",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "words": "ابحث عن مطعم قريب",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "words": "صديقي يعيش في القاهرة",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "words": "أغلق كل النوافذ",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "words": "هذه القهوة باردة",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "words": "شغل أغنية هادئة",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "words": "honestly the best part was the ending",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "words": "احفظ هذا الملف",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "words": "well, that's life",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "words": "أرسل الصورة لأمي",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "words": "oh wow, look at that",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "words": "set an alarm for seven",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "words": "I can't believe it's already December",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "words": "scroll down the page",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "words": "we should really go to the beach sometime",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "words": "bring up the photos from last summer",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "words": "the last concert was so loud",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "words": "delete the screenshot on my desktop",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "words": "my phone battery is always low",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "words": "turn off wifi",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "words": "I think the test was hard",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "words": "نظف سلة المهملات",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "words": "الكتاب الذي قرأته ممل",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "words": "اكتب رسالة شكر لجدتي",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "words": "سافرت إلى دبي العام الماضي",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "words": "شغل الفيلم الذي شاهدته أمس",
+   "label": true,
+   "split": "tune"
+  }
+ ],
+ "several_steps": [
+  {
+   "request": "open TextEdit and write hello",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "request": "open the calculator",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "open the calculator and then type twelve times four",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "request": "make a list with milk, eggs and bread",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "find the file and send it to Sara",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "request": "write an email to Sara about the meeting",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "request": "open Mail, write a reply, and send it",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "request": "play some jazz",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "request": "take a screenshot then save it to the desktop",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "request": "take a screenshot",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "search for flights to Rome and book the cheapest",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "request": "set a timer for ten minutes",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "turn the volume down and open Spotify",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "request": "open the settings page",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "open Safari and go to the news",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "request": "mute the sound",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "request": "copy this paragraph, open Notes and paste it",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "request": "create a folder called trips",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "request": "create a folder called trips and move my photos into it",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "request": "find my tax documents",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "write an email to Sara about the meeting and send it tomorrow morning",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "request": "search for weather in Paris",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "open the browser, search for weather in Paris and read me the result",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "request": "buy tickets for the concert on Friday, two seats, row ten",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "empty the trash and then restart the computer",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "request": "add eggs, butter, flour and sugar to the list",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "request": "find my invoice from May and email it to the accountant",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "request": "send Sara a message saying I'm late",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "request": "set a timer for ten minutes and mute the sound",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "request": "open the file report dot pdf",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "افتح الحاسبة واكتب خمسة زائد ثلاثة",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "request": "افتح الحاسبة",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "ابحث عن الطقس ثم أرسله لأمي",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "request": "اكتب قائمة بالفواكه: تفاح وموز وعنب",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "افتح المتصفح وادخل على الموقع",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "request": "أرسل رسالة لأحمد",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "request": "اكتب ملاحظة وأرسلها إلى أحمد",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "request": "شغل أغنية هادئة",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "request": "خذ لقطة شاشة واحفظها على سطح المكتب",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "request": "ابحث عن مطعم قريب",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "شغل الموسيقى وارفع الصوت",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "request": "اضبط المنبه على السابعة",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "open Notes and write down my ideas, then send them to Lina",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "request": "ارفع الصوت",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "download the report, rename it to final, and move it to documents",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "request": "افتح الصور",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "request": "open the browser and look up the train times and save them",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "request": "start a new note and call it groceries",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "request": "take a photo of the screen and send it to my brother",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "request": "write hello in the document",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "check my calendar for Friday and then add a dentist visit",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "request": "open the weather app",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "find the picture from yesterday and print two copies",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "request": "show me the battery level",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "open the map, find the nearest pharmacy, and tell me the route",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "request": "delete the file called old draft",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "request": "افتح الملف ثم غيّر اسمه وأرسله",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "request": "increase the font size a little",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "request": "ابحث عن الفندق واحجز لي غرفة",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "request": "book a table for two at seven",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "اقرأ الرسائل ثم أجب على الأخيرة",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "request": "اكتب تقريرا عن المطر",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "set the volume to forty and open the radio app",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "request": "أرسل الملف إلى ليلى",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "افتح صفحة الأخبار",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "request": "ابحث عن كتاب الطبخ",
+   "label": false,
+   "split": "held"
+  }
+ ],
+ "condition_met": [
+  {
+   "condition": "the result shows 180",
+   "screen": "App: Calculator\nWindow: Calculator\n001 button 7\n002 text 180",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "condition": "the result shows 200",
+   "screen": "App: Calculator\nWindow: Calculator\n001 button 7\n002 text 180",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "condition": "the Calculator app is open",
+   "screen": "App: Calculator\nWindow: Calculator\n001 button 7\n002 text 180",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "condition": "the Mail app is open",
+   "screen": "App: Calculator\nWindow: Calculator\n001 button 7\n002 text 180",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "condition": "a button named Compose is visible",
+   "screen": "App: Mail\nWindow: Inbox\n001 button Compose\n002 row Meeting moved to Monday\n003 row Invoice 2031",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "condition": "a button named Send is visible",
+   "screen": "App: Mail\nWindow: Inbox\n001 button Compose\n002 row Meeting moved to Monday\n003 row Invoice 2031",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "condition": "the Safari window is in front",
+   "screen": "App: Safari\nWindow: Apple - Start Page\n001 button Back\n002 field Search\n003 link News",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "condition": "the Calendar is in front",
+   "screen": "App: Safari\nWindow: Apple - Start Page\n001 button Back\n002 field Search\n003 link News",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "condition": "a file named report.pdf is in the list",
+   "screen": "App: Finder\nWindow: Downloads\n001 file report.pdf\n002 file photo.jpg\n003 button Sort",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "condition": "a file named budget.xlsx is in the list",
+   "screen": "App: Finder\nWindow: Downloads\n001 file report.pdf\n002 file photo.jpg\n003 button Sort",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "condition": "the output volume is 20 percent",
+   "screen": "App: Settings\nWindow: Sound\n001 slider Output volume 20%\n002 switch Mute off",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "condition": "the output volume is 80 percent",
+   "screen": "App: Settings\nWindow: Sound\n001 slider Output volume 20%\n002 switch Mute off",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "condition": "a dentist event is on the calendar",
+   "screen": "App: Calendar\nWindow: Week\n001 event Dentist 10:00\n002 event Lunch 13:00",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "condition": "a dentist event is on the calendar",
+   "screen": "App: Music\nWindow: Library\n001 button Play\n002 text Jazz Night\n003 button Pause",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "condition": "Jazz Night is shown on screen",
+   "screen": "App: Music\nWindow: Library\n001 button Play\n002 text Jazz Night\n003 button Pause",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "condition": "Jazz Night is shown on screen",
+   "screen": "App: Notes\nWindow: Shopping\n001 text milk\n002 text eggs\n003 text bread",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "condition": "the note has the word bread in it",
+   "screen": "App: Notes\nWindow: Shopping\n001 text milk\n002 text eggs\n003 text bread",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "condition": "the note has the word cheese in it",
+   "screen": "App: Notes\nWindow: Shopping\n001 text milk\n002 text eggs\n003 text bread",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "condition": "the Save button is visible",
+   "screen": "App: TextEdit\nWindow: Untitled\n001 text Hello world\n002 button Save",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "condition": "the Save button is visible",
+   "screen": "App: Safari\nWindow: Apple - Start Page\n001 button Back\n002 field Search\n003 link News",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "condition": "the mute switch is off",
+   "screen": "App: Settings\nWindow: Sound\n001 slider Output volume 20%\n002 switch Mute off",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "condition": "the mute switch is on",
+   "screen": "App: Settings\nWindow: Sound\n001 slider Output volume 20%\n002 switch Mute off",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "condition": "the Mail inbox is open",
+   "screen": "App: Mail\nWindow: Inbox\n001 button Compose\n002 row Meeting moved to Monday\n003 row Invoice 2031",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "condition": "the Notes app is open",
+   "screen": "App: Mail\nWindow: Inbox\n001 button Compose\n002 row Meeting moved to Monday\n003 row Invoice 2031",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "condition": "there is an invoice in the inbox",
+   "screen": "App: Mail\nWindow: Inbox\n001 button Compose\n002 row Meeting moved to Monday\n003 row Invoice 2031",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "condition": "an email from Sara is in the inbox",
+   "screen": "App: Mail\nWindow: Inbox\n001 button Compose\n002 row Meeting moved to Monday\n003 row Invoice 2031",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "condition": "the Downloads folder is open",
+   "screen": "App: Finder\nWindow: Downloads\n001 file report.pdf\n002 file photo.jpg\n003 button Sort",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "condition": "the Downloads folder is open",
+   "screen": "App: TextEdit\nWindow: Untitled\n001 text Hello world\n002 button Save",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "condition": "a Play button is on the screen",
+   "screen": "App: Music\nWindow: Library\n001 button Play\n002 text Jazz Night\n003 button Pause",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "condition": "a Stop button is on the screen",
+   "screen": "App: Music\nWindow: Library\n001 button Play\n002 text Jazz Night\n003 button Pause",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "condition": "the Settings app is open",
+   "screen": "App: Settings\nWindow: Sound\n001 slider Output volume 20%\n002 switch Mute off",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "condition": "the word Goodbye is typed in the document",
+   "screen": "App: TextEdit\nWindow: Untitled\n001 text Hello world\n002 button Save",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "condition": "the word Hello is typed in the document",
+   "screen": "App: TextEdit\nWindow: Untitled\n001 text Hello world\n002 button Save",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "condition": "a photo.jpg file is in the list",
+   "screen": "App: Notes\nWindow: Shopping\n001 text milk\n002 text eggs\n003 text bread",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "condition": "photo.jpg is in the list",
+   "screen": "App: Finder\nWindow: Downloads\n001 file report.pdf\n002 file photo.jpg\n003 button Sort",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "condition": "the Music app is in front",
+   "screen": "App: Calculator\nWindow: Calculator\n001 button 7\n002 text 180",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "condition": "the volume shows 20",
+   "screen": "App: Settings\nWindow: Sound\n001 slider Output volume 20%\n002 switch Mute off",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "condition": "the Back button is visible",
+   "screen": "App: Notes\nWindow: Shopping\n001 text milk\n002 text eggs\n003 text bread",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "condition": "the Back button is visible",
+   "screen": "App: Safari\nWindow: Apple - Start Page\n001 button Back\n002 field Search\n003 link News",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "condition": "three events are on the calendar",
+   "screen": "App: Calendar\nWindow: Week\n001 event Dentist 10:00\n002 event Lunch 13:00",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "condition": "two events are on the calendar",
+   "screen": "App: Calendar\nWindow: Week\n001 event Dentist 10:00\n002 event Lunch 13:00",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "condition": "الحاسبة مغلقة",
+   "screen": "App: Calculator\nWindow: Calculator\n001 button 7\n002 text 180",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "condition": "الحاسبة مفتوحة",
+   "screen": "App: Calculator\nWindow: Calculator\n001 button 7\n002 text 180",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "condition": "زر الإرسال ظاهر",
+   "screen": "App: Mail\nWindow: Inbox\n001 button Compose\n002 row Meeting moved to Monday\n003 row Invoice 2031",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "condition": "زر الحفظ ظاهر",
+   "screen": "App: TextEdit\nWindow: Untitled\n001 text Hello world\n002 button Save",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "condition": "ملف الميزانية موجود",
+   "screen": "App: Finder\nWindow: Downloads\n001 file report.pdf\n002 file photo.jpg\n003 button Sort",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "condition": "ملف صورة موجود في التنزيلات",
+   "screen": "App: Finder\nWindow: Downloads\n001 file report.pdf\n002 file photo.jpg\n003 button Sort",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "condition": "الصوت على ثمانين بالمئة",
+   "screen": "App: Settings\nWindow: Sound\n001 slider Output volume 20%\n002 switch Mute off",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "condition": "الصوت على عشرين بالمئة",
+   "screen": "App: Settings\nWindow: Sound\n001 slider Output volume 20%\n002 switch Mute off",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "condition": "موعد الطبيب ظاهر",
+   "screen": "App: Notes\nWindow: Shopping\n001 text milk\n002 text eggs\n003 text bread",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "condition": "موعد الطبيب على التقويم",
+   "screen": "App: Calendar\nWindow: Week\n001 event Dentist 10:00\n002 event Lunch 13:00",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "condition": "أغنية ليلة الجاز ظاهرة",
+   "screen": "App: Notes\nWindow: Shopping\n001 text milk\n002 text eggs\n003 text bread",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "condition": "زر التشغيل ظاهر",
+   "screen": "App: Music\nWindow: Library\n001 button Play\n002 text Jazz Night\n003 button Pause",
+   "label": true,
+   "split": "held"
+  },
+  {
+   "condition": "نافذة سفاري أمامي",
+   "screen": "App: TextEdit\nWindow: Untitled\n001 text Hello world\n002 button Save",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "condition": "قائمة التسوق فيها الحليب",
+   "screen": "App: Notes\nWindow: Shopping\n001 text milk\n002 text eggs\n003 text bread",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "condition": "قائمة التسوق فيها الجبن",
+   "screen": "App: Notes\nWindow: Shopping\n001 text milk\n002 text eggs\n003 text bread",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "condition": "نافذة سفاري أمامي",
+   "screen": "App: Safari\nWindow: Apple - Start Page\n001 button Back\n002 field Search\n003 link News",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "condition": "الكلمة وداعا مكتوبة",
+   "screen": "App: TextEdit\nWindow: Untitled\n001 text Hello world\n002 button Save",
+   "label": false,
+   "split": "held"
+  },
+  {
+   "condition": "البريد الوارد مفتوح",
+   "screen": "App: Mail\nWindow: Inbox\n001 button Compose\n002 row Meeting moved to Monday\n003 row Invoice 2031",
+   "label": true,
+   "split": "tune"
+  },
+  {
+   "condition": "التقويم مفتوح",
+   "screen": "App: Mail\nWindow: Inbox\n001 button Compose\n002 row Meeting moved to Monday\n003 row Invoice 2031",
+   "label": false,
+   "split": "tune"
+  },
+  {
+   "condition": "الكلمة مرحبا موجودة في الملف",
+   "screen": "App: TextEdit\nWindow: Untitled\n001 text Hello world\n002 button Save",
+   "label": true,
+   "split": "held"
+  }
+ ]
+}

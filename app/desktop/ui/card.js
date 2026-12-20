@@ -31,7 +31,7 @@
     if (!$("approval").hidden && $("approval").children.length) return true;
     if (!$("blocked").hidden && $("blocked").children.length) return true;
     if (!$("asked").hidden && ($("ask").textContent.trim() || !$("seen").hidden)) return true;
-    if (!$("steps").hidden && steps.some((s) => (s.text || "").trim())) return true;
+    if (!$("steps").hidden && steps.some((s) => (s.label || "").trim())) return true;
     if ($("answer").children.length && $("answer").textContent.trim()) return true;
     if (!$("sources").hidden && $("sources").children.length) return true;
     return false;
@@ -50,8 +50,52 @@
     $("card").classList.toggle("busy", busy); say(); if (busy) clock = setInterval(say, 1000);
   }
   function show(list) { open = list; $("steps").hidden = !list; $("worked").setAttribute("aria-expanded", list); fit(); }
+  const NS = "http://www.w3.org/2000/svg", WORD = { later: "waiting", now: "running", done: "done", wrong: "failed" };
+  /** A step is { label, state, result, el, parts }: the label is the plan's own
+      words, the result is what came back when it finished. States: later, now, done, wrong. */
+  function icon(d) {
+    const svg = document.createElementNS(NS, "svg"), path = document.createElementNS(NS, "path");
+    svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("class", "i"); svg.setAttribute("aria-hidden", "true");
+    path.setAttribute("d", d); svg.append(path); return svg;
+  }
+  /** Each row is built once and then only updated, so a new step is the only thing that moves. */
+  function row(s) {
+    const li = make("li"), parts = { mark: make("i"), no: make("span", { className: "no" }), label: make("span", { className: "label" }), tag: make("span", { className: "sr" }), result: make("span", { className: "result" }), shown: null };
+    li.dir = "auto"; li.append(parts.mark, parts.no, parts.label, parts.tag, parts.result);
+    s.el = li; s.parts = parts; return li;
+  }
+  function sync(s, i) {
+    if (!s.el) row(s);
+    const p = s.parts;
+    s.el.className = s.state; s.el.setAttribute("aria-current", s.state === "now" ? "step" : "false");
+    p.no.textContent = `${i + 1}.`; p.label.textContent = s.label || ""; p.tag.textContent = WORD[s.state] || "";
+    p.result.textContent = s.result || ""; p.result.hidden = !s.result;
+    if (p.shown !== s.state) { p.shown = s.state; p.mark.replaceChildren(); if (ICON[s.state]) p.mark.append(icon(ICON[s.state])); }
+  }
+  /** Keep the running step in view; when none runs, the last one that ended. */
+  function follow() {
+    const list = $("steps"); let target = steps.find((s) => s.state === "now");
+    if (!target) for (let k = steps.length - 1; k >= 0 && !target; k--) if (steps[k].state !== "later") target = steps[k];
+    if (target && target.el && !list.hidden) list.scrollTop = Math.max(0, target.el.offsetTop - (list.clientHeight - target.el.offsetHeight) / 2);
+    list.classList.toggle("scrolls", !list.hidden && list.scrollHeight > list.clientHeight + 1);   // fade the cut edges only when there is more to scroll to
+  }
   function paint() {
-    $("steps").replaceChildren(...steps.map((s) => { const li = make("li", { className: s.state }); li.append(make("i"), make("span", { textContent: s.text })); if (ICON[s.state]) li.firstChild.innerHTML = `<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="${ICON[s.state]}"/></svg>`; return li; })); fit();
+    const list = $("steps");
+    steps.forEach((s, i) => { sync(s, i); if (s.el.parentNode !== list) list.append(s.el); });   // appends only: existing rows keep their place and motion
+    const started = steps.filter((s) => s.state !== "later").length;
+    $("count").hidden = !steps.length; $("count").textContent = steps.length ? `${started}/${steps.length}` : "";
+    follow(); fit();
+  }
+  /** A new plan, or a replan: steps that still have the same label at the same index keep their state and result. */
+  function merge(labels) {
+    let same = true;
+    const next = labels.map((label, i) => {
+      const old = steps[i];
+      if (same && old && old.label === label) return old;
+      same = false; return { label, state: "later", result: "", el: null, parts: null };
+    });
+    steps.forEach((s) => { if (!next.includes(s) && s.el) s.el.remove(); });
+    steps = next;
   }
   /** c: {ask, steps} */
   /** u: {offers: [{kind, title, notes, size_text}]} — the glass update card */
@@ -82,13 +126,29 @@
   function begin(c) {
     $("update").hidden = true; $("blocked").hidden = true; $("blocked").replaceChildren();
     $("approval").hidden = true; $("approval").replaceChildren(); $("worked").hidden = false;
-    steps = (c.steps || []).map((text) => ({ text, state: "later" })); from = performance.now(); high = 0;
+    merge((c.steps || []).map(String)); from = performance.now(); high = 0;
     $("ask").textContent = c.ask; $("asked").hidden = !c.ask; $("seen").hidden = true; $("answer").replaceChildren(); $("answer").className = ""; $("sources").hidden = true; worked(true); show(true); paint();
   }
   /** s: {at, state: now | done | wrong, text} */
-  function step(s) { const x = (steps[s.at] ||= { text: "" }); x.state = s.state; if (s.text) x.text = s.text; paint(); }
-  /** More steps while the person is still talking. c: {ask, steps} */
-  function more(c) { if (!steps.length) return; $("ask").textContent = c.ask; (c.steps || []).slice(steps.length).forEach((text) => steps.push({ text, state: "later" })); paint(); }
+  function step(s) {
+    const at = Number(s.at) || 0; if (at < 0 || at > 500) return;
+    while (steps.length <= at) steps.push({ label: "", state: "later", result: "", el: null, parts: null });
+    const x = steps[at];
+    if (s.state === "now" || s.state === "done" || s.state === "wrong") x.state = s.state;
+    const text = typeof s.text === "string" ? s.text.trim() : "";
+    if (s.state === "now") { if (text && !x.label) x.label = text; }   // a running step shows its own plan label
+    else if (text) x.result = text;                                  // a finished step shows what came back
+    paint();
+  }
+  /** More steps while the person is still talking. The list is the FULL plan so far:
+      only steps past the end are added, so running and finished steps are never reset.
+      c.ask is the joined step list from Rust, so the request on screen is not replaced. */
+  function more(c) {
+    const all = (c.steps || []).map(String);
+    if (!steps.length) { begin(c); return; }
+    all.forEach((label, i) => { if (i < steps.length) { if (!steps[i].label && label) steps[i].label = label; } else steps.push({ label, state: "later", result: "", el: null, parts: null }); });
+    paint();
+  }
   function end() {
     $("blocked").hidden = true; $("blocked").replaceChildren();
     $("approval").hidden = true; $("approval").replaceChildren();
@@ -201,7 +261,7 @@
     $("card").classList.remove("busy");
     $("asked").hidden = true; $("seen").hidden = true; $("seen").removeAttribute("src"); $("ask").textContent = "";
     $("worked").hidden = true; $("worked").setAttribute("aria-expanded", "true"); $("worked").firstChild.textContent = "Worked for 0.0 s";
-    $("steps").hidden = false; $("steps").replaceChildren();
+    $("steps").hidden = false; $("steps").replaceChildren(); $("count").hidden = true; $("count").textContent = "";
     $("blocked").hidden = true; $("blocked").replaceChildren();
     $("approval").hidden = true; $("approval").replaceChildren();
     $("answer").replaceChildren(); $("answer").className = "";
@@ -245,8 +305,35 @@
         return;
       }
       if (location.hash === "#web") {
-        begin({ ask: "how tall is the Eiffel Tower?", steps: [""] }); from -= 3100; step({ at: 0, state: "done", text: "Searched Wikipedia for “how tall is the Eiffel Tower?”: 3 pages" });
+        begin({ ask: "how tall is the Eiffel Tower?", steps: ["Search Wikipedia"] }); from -= 3100; step({ at: 0, state: "done", text: "Searched Wikipedia for “how tall is the Eiffel Tower?”: 3 pages" });
         answer({ text: "The Eiffel Tower is 330 metres (1,083 ft) tall.", finished: true }); sources(["Eiffel Tower", "Gustave Eiffel", "Amazon Tall Tower Observatory"].map((title) => ({ title, url: "https://en.wikipedia.org/" }))); return;
+      }
+      // Plan demos: #plan is a 12-step plan (a repeated label), #plan-live appends while it runs,
+      // #plan-fail has a failed step and a replan with the same beginning, #plan-ar is Arabic.
+      const PLAN = ["Open Calculator", "Press 1", "Press plus", "Press 2", "Press equals", "Press 1", "Press times", "Press 3", "Press equals", "Copy the result", "Paste into Notes", "Save the note"];
+      const PLAN_AR = ["افتح الحاسبة", "اضغط ٧", "اضغط ×", "اضغط ٨", "اضغط =", "انسخ النتيجة", "افتح الملاحظات", "ألصق النتيجة"];
+      if (location.hash === "#plan") {
+        begin({ ask: "calculate 1+2 and 1×3 and paste both into Notes", steps: PLAN }); from -= 9000;
+        [[0, "Calculator is open"], [1, "Pressed 1"], [2, "Pressed plus"], [3, "Pressed 2"], [4, "3"]].forEach(([at, text]) => step({ at, state: "done", text }));
+        step({ at: 5, state: "now" }); return;
+      }
+      if (location.hash === "#plan-live") {
+        begin({ ask: "calculate 1+2 and paste it into Notes", steps: PLAN.slice(0, 3) }); from -= 2000;
+        step({ at: 0, state: "done", text: "Calculator is open" }); step({ at: 1, state: "now" });
+        setTimeout(() => more({ ask: "", steps: PLAN.slice(0, 7) }), 1200);
+        setTimeout(() => { step({ at: 1, state: "done", text: "Pressed 1" }); step({ at: 2, state: "now" }); more({ ask: "", steps: PLAN }); }, 2600);
+        return;
+      }
+      if (location.hash === "#plan-fail") {
+        const first = PLAN.slice(0, 5);
+        begin({ ask: "calculate 1+2 and paste it into Notes", steps: first }); from -= 5000;
+        step({ at: 0, state: "done", text: "Calculator is open" }); step({ at: 1, state: "wrong", text: "Could not press 1: the button is hidden" }); step({ at: 2, state: "now" });
+        setTimeout(() => begin({ ask: "calculate 1+2 and paste it into Notes", steps: [...first.slice(0, 3), "Press 9", "Press equals"] }), 1500);
+        return;
+      }
+      if (location.hash === "#plan-ar") {
+        begin({ ask: "افتح الحاسبة واضغط ٧ ثم اضغط ×", steps: PLAN_AR }); from -= 3000;
+        step({ at: 0, state: "done", text: "تم فتح الحاسبة" }); step({ at: 1, state: "now" }); return;
       }
       if (location.hash === "#steps") { begin({ ask: "open the calculator, then press 7, then press times, then press 8, then press equals", steps: ["open the calculator", "press 7", "press times", "press 8", "press equals"] }); from -= 4000; step({ at: 0, state: "done", text: "Opened Calculator" }); step({ at: 1, state: "done", text: "Clicked 7" }); step({ at: 2, state: "now" }); return; }
       begin({ ask: "what is this page about?", steps: ["Look at the screen"] }); from -= 2300; step({ at: 0, state: "done", text: "Looked at the screen" });

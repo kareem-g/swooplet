@@ -177,18 +177,30 @@ static ADVERT: Mutex<Option<std::process::Child>> = Mutex::new(None);
 pub fn advertise(name: &str, on: bool) {
     let mut held = ADVERT.lock().unwrap();
     if let Some(mut c) = held.take() {
-        let _ = c.kill();
+        drop(c.stdin.take()); // the line it waits on
         let _ = c.wait();
     }
     if !on {
         return;
     }
     let txt = [format!("name={name}"), format!("os={}", std::env::consts::OS)];
-    let child = if cfg!(target_os = "macos") {
-        std::process::Command::new("/usr/bin/dns-sd").args(["-R", name, "_swooplet._tcp", "local", &PORT.to_string()]).args(&txt).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()
+    // The helper ends when this app does, even in a crash: it waits on a line
+    // to it. Left alone, one more of these stayed behind after every run.
+    let port = PORT.to_string();
+    let show: &[&str] = if cfg!(target_os = "macos") {
+        &["/usr/bin/dns-sd", "-R", name, "_swooplet._tcp", "local", &port]
     } else {
-        std::process::Command::new("avahi-publish-service").args([name, "_swooplet._tcp", &PORT.to_string()]).args(&txt).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()
+        &["avahi-publish-service", name, "_swooplet._tcp", &port]
     };
+    let quiet = std::process::Stdio::null;
+    let child = std::process::Command::new("/bin/sh")
+        .args(["-c", "\"$@\" </dev/null & p=$!; read _; kill $p", "swooplet-name"])
+        .args(show)
+        .args(&txt)
+        .stdin(std::process::Stdio::piped())
+        .stdout(quiet())
+        .stderr(quiet())
+        .spawn();
     *held = child.ok();
 }
 

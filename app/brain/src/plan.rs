@@ -928,6 +928,75 @@ pub fn make_fallback_plan(objective: &str) -> GoalPlan {
     }
 }
 
+/// Lowercase word tokens of a text: maximal runs of letters or digits.
+/// Punctuation and spacing are the only separators, so no language rules apply.
+pub fn word_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Structural check of a model's split of a request into ordered steps.
+///
+/// The steps' words, joined in order, must be an in-order subsequence of the
+/// request's words: nothing invented, nothing repeated beyond what was said.
+/// Words the split leaves out (joining words, side remarks) are fine. A single
+/// step is kept only when it is a prefix of the request (the rest is a remark);
+/// any other single step means the whole request is the one step.
+pub fn validate_split(request: &str, steps: &[String]) -> Result<Vec<String>, String> {
+    if steps.is_empty() {
+        return Err("the split has no steps".into());
+    }
+    if steps.len() > MAX_SUBGOALS {
+        return Err(format!("the split has {} steps, more than {MAX_SUBGOALS}", steps.len()));
+    }
+    let request_words = word_tokens(request);
+    if request_words.is_empty() {
+        return Err("the request has no words".into());
+    }
+    let mut cleaned = Vec::with_capacity(steps.len());
+    let mut joined: Vec<String> = Vec::new();
+    for step in steps {
+        let text = tidy(step);
+        let tokens = word_tokens(&text);
+        if tokens.is_empty() {
+            return Err("a step has no words".into());
+        }
+        joined.extend(tokens);
+        cleaned.push(text);
+    }
+    // In-order subsequence: every step word must be matched by a later request word.
+    let mut at = 0usize;
+    for word in &joined {
+        match request_words[at..].iter().position(|w| w == word) {
+            Some(offset) => at += offset + 1,
+            None => return Err(format!("the steps add or repeat a word the request does not say: {word}")),
+        }
+    }
+    if cleaned.len() == 1 && !request_words.starts_with(&joined) {
+        return Ok(vec![tidy(request)]);
+    }
+    Ok(cleaned)
+}
+
+/// A structured plan whose subgoals are the given steps, in order. Each step
+/// is verified by its own visible condition, built from the step text.
+pub fn plan_from_steps(objective: &str, steps: &[String]) -> Option<GoalPlan> {
+    let objective_clean = clip_chars(&tidy(objective), MAX_OBJECTIVE_CHARS);
+    let prefix = "until the screen visibly shows: ";
+    let remaining = MAX_CONDITION_CHARS.saturating_sub(prefix.chars().count());
+    let drafts: Vec<SubgoalDraft> = steps
+        .iter()
+        .map(|step| {
+            let description = clip_chars(&tidy(step), MAX_DESCRIPTION_CHARS);
+            let until = format!("{prefix}{}", clip_chars(&tidy(step), remaining));
+            SubgoalDraft::new(description, until)
+        })
+        .collect();
+    GoalPlan::from_drafts(&objective_clean, drafts).ok()
+}
+
 /// Validate parsed planner JSON against the subgoal proposal schema.
 pub fn validate_model_plan(objective: &str, value: &Value) -> Result<GoalPlan, String> {
     let items = value
@@ -1064,6 +1133,34 @@ mod tests {
         } else {
             VerificationResult::Unmet
         }
+    }
+
+    #[test]
+    fn split_validation_allows_dropped_joining_words_and_rejects_invented_or_repeated_words() {
+        let request = "open the calculator, then press 1, then press 2";
+        let steps: Vec<String> = ["open the calculator", "press 1", "press 2"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(validate_split(request, &steps).unwrap(), steps, "joining words left out is fine");
+        let invented: Vec<String> = ["open the calculator", "press 1", "press 2 now"].iter().map(|s| s.to_string()).collect();
+        assert!(validate_split(request, &invented).is_err(), "an invented word is rejected");
+        let repeated: Vec<String> = ["press five", "press five"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(validate_split("press five, press five", &repeated).unwrap(), repeated, "said twice, so twice");
+        assert!(validate_split("press five", &repeated).is_err(), "a step said once is not repeated");
+    }
+
+    #[test]
+    fn split_validation_accepts_arabic_words_in_order() {
+        let request = "افتح الحاسبة ثم اضغط واحد";
+        let steps: Vec<String> = ["افتح الحاسبة", "اضغط واحد"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(validate_split(request, &steps).unwrap(), steps);
+        assert_eq!(word_tokens(request).len(), 5);
+    }
+
+    #[test]
+    fn one_step_split_is_kept_only_when_it_is_a_prefix_otherwise_the_whole_request_is_one_step() {
+        let prefix = validate_split("open the calculator, thanks for that", &["open the calculator".to_string()]).unwrap();
+        assert_eq!(prefix, vec!["open the calculator".to_string()], "the rest is a remark");
+        let whole = validate_split("what is 509 times 100", &["509 times 100".to_string()]).unwrap();
+        assert_eq!(whole, vec!["what is 509 times 100".to_string()], "not a prefix, so the request stays whole");
     }
 
     #[test]

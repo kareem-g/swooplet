@@ -115,6 +115,10 @@ impl Host for Computer {
                 // never guessed from the command's script/words.
                 e.lang = if lang.is_empty() { set.language.clone() } else { lang };
                 e.background = set.background;
+                #[cfg(target_os = "macos")]
+                if let Some(name) = matches!(a, Act::Open(_)).then(|| self.native.app_name(&e.name)).flatten() {
+                    e.name = name; // not its id
+                }
                 e.ghost_enabled = set.agent_cursor_ghost;
                 crate::cursor_event(&self.app, &e);
             }
@@ -232,6 +236,10 @@ impl Host for Computer {
     }
     fn responsive_actions(&self) -> bool {
         true
+    }
+    #[cfg(target_os = "macos")]
+    fn digits(&self, words: &str) -> Option<String> {
+        native::digits(words)
     }
 }
 

@@ -2,7 +2,7 @@
 It only works in its own new files in TextEdit and in the calculator. Swooplet needs Accessibility (and Screen Recording for what it has to look at)."""
 import os, re, subprocess as sp, sys, tempfile, time
 from pathlib import Path
-HERE = Path(__file__).resolve().parent; APP = HERE.parent / "target/debug/Swooplet.app"; EXE = APP / "Contents/MacOS/swooplet"
+HERE = Path(__file__).resolve().parent; APP = Path(os.environ.get("SWOOPLET_APP", HERE.parent / "target/debug/Swooplet.app")); EXE = APP / "Contents/MacOS/swooplet"
 T = Path(tempfile.gettempdir()) / "swooplet-try"; T.mkdir(exist_ok=True); LOG = T / "log.txt"; only = [a.lower() for a in sys.argv[1:]]; R = []
 def tell(*a): sp.run([EXE, *a], timeout=20, capture_output=True)
 def log(): return LOG.read_text(errors="replace")

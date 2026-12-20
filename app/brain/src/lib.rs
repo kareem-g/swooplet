@@ -4,6 +4,7 @@
 pub mod apps;
 pub mod plan;
 pub mod intent;
+pub mod judge;
 pub mod bird;
 pub mod context;
 pub mod coordinator;

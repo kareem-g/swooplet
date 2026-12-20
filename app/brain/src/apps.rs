@@ -438,7 +438,8 @@ fn token_eq_or_prefix(a: &str, b: &str) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
-fn levenshtein(a: &str, b: &str) -> usize {
+/// How many letters have to change to get from one to the other.
+pub fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     if a.is_empty() {
@@ -458,6 +459,22 @@ fn levenshtein(a: &str, b: &str) -> usize {
         std::mem::swap(&mut prev, &mut cur);
     }
     prev[b.len()]
+}
+
+/// Do the words have `name` in them in another form: "open text edit", or
+/// misheard, "open text at it", for TextEdit? False when it is not in there,
+/// or is spelled that way already.
+pub fn named_in_another_form(words: &str, name: &str) -> bool {
+    let bare = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let want = bare(name);
+    let long = want.chars().count();
+    if long < 5 || words.to_lowercase().contains(&name.to_lowercase()) {
+        return false;
+    }
+    let all: Vec<&str> = words.split_whitespace().collect();
+    let most = name.split_whitespace().count() + 2;
+    // at most one letter in four is another one
+    (0..all.len()).any(|i| (i + 1..=(i + most).min(all.len())).any(|j| levenshtein(&bare(&all[i..j].concat()), &want) * 4 <= long))
 }
 
 fn compact(s: &str) -> String {

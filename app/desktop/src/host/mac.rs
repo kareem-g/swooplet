@@ -194,12 +194,14 @@ const ASK: [&str; 13] = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXV
 struct Found {
     items: Vec<Item>,
     places: Vec<(El, Rect)>,
+    /// a sheet or a modal dialog, in the window or in a web page
+    dialog: bool,
 }
 /// Reads one window from top to bottom, in the same words as in training.
 fn read_window(window: &El, until: Instant) -> Found {
     let names = CFArray::from_CFTypes(&ASK.map(CFString::new));
     let view = window.rect().unwrap_or(Rect { x: 0.0, y: 0.0, w: 1e5, h: 1e5 });
-    let mut f = Found { items: vec![], places: vec![] };
+    let mut f = Found { items: vec![], places: vec![], dialog: window.get("AXModal").as_ref().and_then(number) == Some(1.0) };
     walk(window, &names, &view, 0, "", false, until, &mut f);
     f
 }
@@ -219,6 +221,9 @@ fn walk(e: &El, names: &CFArray<CFString>, view: &Rect, deep: u32, inside: &str,
         if role != "AXWindow" && role != "AXApplication" && (r.w < 1.0 || r.h < 1.0 || !r.touches(view)) && !matches!(role.as_str(), "AXGroup" | "AXOutline" | "AXList" | "AXTable" | "AXWebArea") {
             return;
         }
+    }
+    if role == "AXSheet" || matches!(sub.as_str(), "AXDialog" | "AXSystemDialog" | "AXApplicationDialog" | "AXApplicationAlertDialog") {
+        f.dialog = true;
     }
     let on = v[10].as_ref().and_then(number) != Some(0.0);
     let named = |list: &[usize]| list.iter().map(|&i| t(i)).find(|s| !s.trim().is_empty()).unwrap_or_default();
@@ -939,6 +944,59 @@ fn discover_apps() -> Vec<AppEntry> {
     finalize_entries(drafts)
 }
 
+/// Writes spoken-out numbers in digits ("five hundred and nine" is 509), with
+/// the reader of written-out numbers that macOS has for many languages. None
+/// with fewer than two numbers, so that "press one" stays as it was said.
+pub fn digits(words: &str) -> Option<String> {
+    use objc2_foundation::{NSLocale, NSNumberFormatter, NSNumberFormatterStyle, NSRange};
+    thread_local!(static READERS: Vec<Retained<NSNumberFormatter>> = {
+        let mut langs: Vec<String> = NSLocale::preferredLanguages().iter().take(3).map(|l| l.to_string()).collect();
+        if !langs.iter().any(|l| l.starts_with("en")) {
+            langs.push("en".into());
+        }
+        langs.iter().map(|l| {
+            let f = NSNumberFormatter::new();
+            f.setNumberStyle(NSNumberFormatterStyle::SpellOutStyle);
+            f.setLocale(Some(&NSLocale::localeWithLocaleIdentifier(&NSString::from_str(l))));
+            f.setLenient(true);
+            f
+        }).collect()
+    });
+    fn bare(w: &str) -> &str { w.trim_matches(|c: char| !c.is_alphanumeric()) }
+    let read = |f: &NSNumberFormatter, part: &[&str]| -> Option<i64> {
+        let last = part.len() - 1;
+        // a comma or stop inside: two things, not one number
+        if part[..last].iter().any(|w| bare(w).len() != w.len()) {
+            return None;
+        }
+        let text = NSString::from_str(&part.iter().map(|w| bare(w).to_lowercase()).collect::<Vec<_>>().join(" "));
+        let mut range = NSRange::new(0, text.length());
+        let mut out: Option<Retained<AnyObject>> = None;
+        unsafe { f.getObjectValue_forString_range_error(Some(&mut out), &text, &mut range) }.ok()?;
+        let n = out?.downcast::<NSNumber>().ok()?;
+        (range.length == text.length() && n.as_f64().fract() == 0.0 && n.as_i64() >= 0).then(|| n.as_i64())
+    };
+    let words: Vec<&str> = words.split_whitespace().collect();
+    READERS.with(|all| all.iter().find_map(|f| {
+        let (mut out, mut found, mut i) = (Vec::new(), 0, 0);
+        while i < words.len() {
+            let hit = (i + 1..=words.len().min(i + 10)).rev().find_map(|j| read(f, &words[i..j]).map(|n| (j, n)));
+            match hit {
+                Some((j, n)) => {
+                    let end = words[j - 1];
+                    out.push(format!("{n}{}", &end[end.trim_end_matches(|c: char| !c.is_alphanumeric()).len()..]));
+                    (found, i) = (found + 1, j);
+                }
+                None => {
+                    out.push(words[i].to_string());
+                    i += 1;
+                }
+            }
+        }
+        (found >= 2).then(|| out.join(" "))
+    }))
+}
+
 fn window_counts() -> HashMap<i32, usize> {
     use core_graphics::window::*;
     let Some(all) = copy_window_info(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID) else {
@@ -1007,17 +1065,11 @@ fn running_infos() -> Vec<RunningAppInfo> {
     out
 }
 
-fn running_match_index(entries: &[AppEntry], running: &RunningAppInfo) -> Option<usize> {
-    if let Some(path) = running.path.as_deref() {
-        let key = normalize_path_key(path);
-        if !key.is_empty() {
-            if let Some(i) = entries
-                .iter()
-                .position(|e| !e.launch.trim().is_empty() && normalize_path_key(&e.launch) == key)
-            {
-                return Some(i);
-            }
-        }
+/// `places` says which entry is at which path: looking a path up on the disk
+/// for every pair of apps took longer than everything else in a step.
+fn running_match_index(entries: &[AppEntry], places: &HashMap<String, usize>, running: &RunningAppInfo) -> Option<usize> {
+    if let Some(i) = running.path.as_deref().and_then(|path| places.get(&normalize_path_key(path))) {
+        return Some(*i);
     }
     if let Some(bid) = running.bundle_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(i) = entries
@@ -1046,8 +1098,18 @@ fn unique_entry_id(entries: &[AppEntry], base: String) -> String {
 
 fn merge_entries(registry: &[AppEntry], running: &[RunningAppInfo]) -> Vec<AppEntry> {
     let mut entries = registry.to_vec();
+    let mut places = HashMap::new();
+    let mut place = |path: &str, i: usize| {
+        let key = normalize_path_key(path);
+        if !key.is_empty() {
+            places.entry(key).or_insert(i);
+        }
+    };
+    for (i, e) in entries.iter().enumerate() {
+        place(&e.launch, i);
+    }
     for r in running {
-        if let Some(i) = running_match_index(&entries, r) {
+        if let Some(i) = running_match_index(&entries, &places, r) {
             entries[i].running = true;
             entries[i].windows += r.windows;
             if let Some(name) = r.name.as_deref() {
@@ -1071,6 +1133,10 @@ fn merge_entries(registry: &[AppEntry], running: &[RunningAppInfo]) -> Vec<AppEn
         let id = unique_entry_id(&entries, raw_id);
         let mut names = Vec::new();
         push_unique_ci(&mut names, name);
+        let key = normalize_path_key(&path);
+        if !key.is_empty() {
+            places.entry(key).or_insert(entries.len());
+        }
         entries.push(AppEntry {
             id,
             names,
@@ -1341,6 +1407,9 @@ fn activate_running(app: &NSRunningApplication, display: &str) -> Result<(), Str
         return Err(format!("{display} does not open"));
     }
     let pid = app.processIdentifier();
+    // macOS often ignores the first request of an app that is not in front
+    // itself, so the app is also told directly.
+    let there = El::app(pid);
     for attempt in 0..2 {
         if app.isHidden() {
             let _ = app.unhide();
@@ -1348,6 +1417,7 @@ fn activate_running(app: &NSRunningApplication, display: &str) -> Result<(), Str
         let _sent = app.activateWithOptions(
             NSApplicationActivationOptions::ActivateAllWindows | NSApplicationActivationOptions::ActivateIgnoringOtherApps,
         );
+        there.set("AXFrontmost", &CFBoolean::true_value().as_CFType());
         let until = Instant::now() + Duration::from_millis(if attempt == 0 { 1000 } else { 1400 });
         while Instant::now() < until {
             if app.isTerminated() {
@@ -1357,10 +1427,12 @@ fn activate_running(app: &NSRunningApplication, display: &str) -> Result<(), Str
                 || NSWorkspace::sharedWorkspace()
                     .frontmostApplication()
                     .is_some_and(|f| f.processIdentifier() == pid)
+                // what the system tells this thread about other apps can be old; the app itself knows
+                || there.get("AXFrontmost").and_then(|v| v.downcast::<CFBoolean>()).is_some_and(bool::from)
             {
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
     Err(format!("{display} did not come to the front"))
@@ -1647,6 +1719,10 @@ impl Native {
         let entries = merge_entries(&registry, &running);
         resolve_entry(&entries, query).cloned()
     }
+    /// What people call the app with this id.
+    pub fn app_name(&self, id: &str) -> Option<String> {
+        self.resolve_target(id).map(|e| primary_name(&e))
+    }
     fn resolve_target(&self, query: &str) -> Option<AppEntry> {
         if let Some(entry) = self.resolve_query(query) {
             return Some(entry);
@@ -1861,6 +1937,7 @@ impl Native {
             s.edited = w.get("AXDocumentEdited").as_ref().and_then(number) == Some(1.0);
             let found = read_window(&w, Instant::now() + Duration::from_millis(700));
             s.items = found.items;
+            s.dialog = found.dialog;
             *self.places.borrow_mut() = found.places;
         }
         Some(s)
@@ -2225,7 +2302,13 @@ pub mod film {
         let id = main.id;
         let found = RcBlock::new(move |c: *mut SCShareableContent, _: *mut NSError| {
             let d = unsafe { c.as_ref().and_then(|c| c.displays().iter().find(|d| d.displayID() == id)) };
-            let _ = tx.send(d.map(|d| unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &d, &NSArray::new()) }).ok_or("no screen to film".into()));
+            // a question from macOS itself is for the person, not for the film;
+            // neither are the windows whose numbers are in SWOOPLET_NOT_FILMED
+            let not: Vec<u32> = std::env::var("SWOOPLET_NOT_FILMED").unwrap_or_default().split(',').filter_map(|n| n.trim().parse().ok()).collect();
+            let alerts: Vec<_> = unsafe { c.as_ref() }
+                .map(|c| unsafe { c.windows() }.iter().filter(|w| not.contains(&unsafe { w.windowID() }) || unsafe { w.owningApplication().is_some_and(|a| a.bundleIdentifier().to_string() == "com.apple.UserNotificationCenter") }).collect())
+                .unwrap_or_default();
+            let _ = tx.send(d.map(|d| unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &d, &NSArray::from_retained_slice(&alerts)) }).ok_or("no screen to film".into()));
         });
         unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&found) };
         let filter = rx.recv_timeout(Duration::from_secs(8)).map_err(|_| "the screen did not answer")??;
@@ -2271,6 +2354,15 @@ pub mod film {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spoken_numbers_become_digits_when_there_are_two() {
+        assert_eq!(digits("What is five hundred and nine times one hundred?").as_deref(), Some("What is 509 times 100?"));
+        assert_eq!(digits("work out twelve times fifteen").as_deref(), Some("work out 12 times 15"));
+        assert_eq!(digits("press one"), None);
+        assert_eq!(digits("open the point of sale"), None);
+    }
+
 
     fn s(v: &str) -> Plist {
         Plist::Str(v.to_string())

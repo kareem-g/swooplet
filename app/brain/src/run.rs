@@ -13,7 +13,7 @@ use crate::guard::{self, Action as GateAction, Context as GateContext, Intent, R
 use crate::ink::Shape;
 use crate::intent::{
     self, FieldKind, PlannedAction, SearchContract, SearchIntent, SearchStep, SubmitMethod,
-    SubmitState, TypingDecision, TypingIntentView, UtteranceIntent,
+    SubmitState, TypingDecision,
 };
 use crate::memory::{BoundaryDecision, Kind as MemoryKind, Memory, DEFAULT_BOUNDARY_CHARS};
 use crate::mind::{clean_model_text, looks_like_action_text, Ask, Mind};
@@ -150,6 +150,9 @@ pub trait Host {
     /// paying the full vision-analysis round trip. Scripted/mock hosts keep
     /// the complete inspect/decision flow.
     fn responsive_actions(&self) -> bool { false }
+    /// The words with the numbers in them written in digits, when there are at
+    /// least two ("twelve times fifteen"). None when this computer can't tell.
+    fn digits(&self, _words: &str) -> Option<String> { None }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -254,11 +257,34 @@ pub struct Options {
     /// reserved: let a local model judge control labels in addition to the
     /// structural gate. The runtime never replaces the gate with keywords.
     pub judge: bool,
+    /// choose the next step of a request while this one is being done
+    pub ahead: bool,
 }
 impl Default for Options {
     fn default() -> Self {
-        Options { careful: true, practice: false, language: "en".into(), judge: false }
+        Options { careful: true, practice: false, language: "en".into(), judge: false, ahead: false }
     }
+}
+
+/// What the model chose for the next step from the list it had just read. Asking
+/// again about the same list takes a sixth of a second, reading a new one most
+/// of one. It counts only if the controls are still the same afterwards.
+struct Ahead {
+    said: String,
+    list: String,
+    rows: Vec<crate::words::Row>,
+    stop: Stopper,
+    answer: std::sync::mpsc::Receiver<Option<String>>,
+}
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.stop.stop();
+    }
+}
+/// The controls in a list, without the texts that only show something and
+/// the apps, whose order changes with every request.
+fn controls(rows: &[crate::words::Row]) -> impl Iterator<Item = (usize, &crate::words::Row)> {
+    rows.iter().enumerate().filter(|(_, r)| !matches!(r.role, "text" | "app"))
 }
 
 /// Optional policy for adaptive visual-grounding retries. On a no-change
@@ -365,6 +391,17 @@ pub struct Brain<H: Host, T: Tell> {
     /// this job came from speech that is still being streamed; a simple
     /// exact app-open request can run without the vision-analysis pass so the
     /// action starts while the person is still speaking
+    /// steps of a request that still wait behind a question to the person
+    later: Vec<String>,
+    /// the words split last while they were being said, and their steps
+    pub heard: Arc<Mutex<Option<(String, Vec<String>)>>>,
+    /// what was going on when the person cut in, and when
+    cut: Option<(String, Instant)>,
+    /// the step was only a remark: nothing to do and nothing wrong
+    remark: bool,
+    /// the steps being done, and what was chosen for the next of them
+    steps: Option<Line>,
+    ahead: Option<Ahead>,
     early_start: bool,
     /// the last screenshot saved by the screenshot action
     last_shot: Option<String>,
@@ -433,6 +470,12 @@ const URL_TOOL_SYSTEM: &str = "Return JSON {url:string}. Give only the website's
 /// Model call limits inside the controller: a stalled call ends the phase with
 /// a clear report instead of holding the task open until the desktop watchdog.
 const ACT_TIMEOUT: Duration = Duration::from_secs(45);
+/// How sure the model has to be that a control with another name is the one
+/// the person means. Measured on 26 requests: right ones 0.11 and up (but for
+/// two), wrong ones up to 0.05 (but for one).
+const FITS: f64 = 0.1;
+/// For so long after cutting in, "never mind" is about what was cut.
+const CUT: Duration = Duration::from_secs(12);
 const SCHEMA_TIMEOUT: Duration = Duration::from_secs(20);
 const DECISION_TIMEOUT: Duration = Duration::from_secs(6);
 const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -441,7 +484,7 @@ const VERIFY_TIMEOUT: Duration = Duration::from_secs(25);
 
 impl<H: Host, T: Tell> Brain<H, T> {
     pub fn new(host: H, tell: T, mind: Option<Mind>) -> Self {
-        Brain { host, tell, mind, coordinator: Coordinator::new(""), planner: None, planner_job: None, planner_hint: None, options: Options::default(), retry_policy: Some(RetryPolicy::default()), classifier: None, web: None, memory: None, last_failure: String::new(), context: Context::default(), context_tried: false, flushed: 0, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), last_analysis: String::new(), did: vec![], last_did: vec![], learned: None, drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0, pending: None, selected_all: false, blocked: None, goal: String::new(), ledger: ProgressLedger::new(), permissions: PermissionStore::new(), seen_tasks: Vec::new(), continuations: 0, next_remaining: None, early_start: false, last_shot: None, pasted: None, plan: None, obs_seq: 0, intent_cache: None, field_cache: None, last_focus: None, in_plan: false, typed_this_turn: false, default_ids: None, route_choice: None }
+        Brain { host, tell, mind, coordinator: Coordinator::new(""), planner: None, planner_job: None, planner_hint: None, options: Options::default(), retry_policy: Some(RetryPolicy::default()), classifier: None, web: None, memory: None, last_failure: String::new(), context: Context::default(), context_tried: false, flushed: 0, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), last_analysis: String::new(), did: vec![], last_did: vec![], learned: None, drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0, pending: None, selected_all: false, blocked: None, goal: String::new(), ledger: ProgressLedger::new(), permissions: PermissionStore::new(), seen_tasks: Vec::new(), continuations: 0, next_remaining: None, early_start: false, last_shot: None, pasted: None, plan: None, obs_seq: 0, intent_cache: None, field_cache: None, last_focus: None, in_plan: false, typed_this_turn: false, default_ids: None, route_choice: None, later: vec![], heard: Arc::default(), cut: None, remark: false, steps: None, ahead: None }
     }
     /// Start a fresh approval session: Session grants are dropped, while
     /// Surface/Always grants remain bound to their exact surface keys.
@@ -630,6 +673,15 @@ impl<H: Host, T: Tell> Brain<H, T> {
             }
         }
     }
+    /// Reads the screen while the person begins to speak or type, so that the
+    /// first step is chosen quickly. Nothing is done and nothing is shown.
+    pub fn look_ahead(&mut self) {
+        let job = self.stopper.job();
+        self.see_screen();
+        if let Some(m) = self.mind.as_ref().filter(|_| self.stopper.alive(job) && !self.list.text.is_empty()) {
+            let _ = m.read(&self.list.text, &self.stopper);
+        }
+    }
     pub fn list(&self) -> &List {
         &self.list
     }
@@ -733,16 +785,23 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// Does the steps of a sentence that is still being said.
     pub fn follow(&mut self, line: &Line) -> Outcome {
         let o = match line.only() {
-            Some(one) => self.run(&Said::Text(one)),
-            None => {
-                self.line = Some(line.clone());
-                let goal = line.all().join(", then ");
-                self.whole(false, &goal, |me, job| if me.stopper.acting(job) { me.along(line, job) } else { Ok(false) })
+            Some(one) => {
+                line.take(&one);
+                let o = self.run(&Said::Text(one));
+                let job = self.stopper.job();
+                // the person went on while it was being done
+                if o == Outcome::Done && line.more(|| self.stopper.job() == job) { self.follow_along(line) } else { o }
             }
+            None => self.follow_along(line),
         };
         self.line = None;
         line.leave();
         o
+    }
+    fn follow_along(&mut self, line: &Line) -> Outcome {
+        self.line = Some(line.clone());
+        let goal = line.all().join(", then ");
+        self.whole(false, &goal, |me, job| if me.stopper.acting(job) { me.along(line, job) } else { Ok(false) })
     }
     fn tell_learned(&mut self) {
         if let Some((id, text)) = self.learned.take() {
@@ -754,6 +813,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// the model decides the reply is a different request.
     fn start_task(&mut self, goal: &str) {
         self.drop_blocked();
+        self.later.clear();
         self.goal = goal.to_string();
         self.seen_tasks.clear();
         self.continuations = 0;
@@ -1013,6 +1073,109 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         plan.resume();
         Some(plan)
+    }
+
+    /// Ask the model for the ordered steps of a request. The split must carry
+    /// every word of the request in order; one retry explains the rejection,
+    /// then None (the caller uses the deterministic plan).
+    fn split_request(&mut self, goal: &str, job: u64) -> Result<Option<Vec<String>>, Stop> {
+        let heard = self.heard.lock().unwrap().clone();
+        if let Some((_, steps)) = heard.filter(|(words, _)| phrase_key(words) == phrase_key(goal)) {
+            return Ok(Some(steps));
+        }
+        if let Some(steps) = self.mind().ok().and_then(|m| planner::split_words(m, goal, false, &self.stopper)) {
+            if let Ok(steps) = plan::validate_split(goal, &steps) {
+                return Ok(Some(steps));
+            }
+        }
+        if !self.stopper.alive(job) { return Err(Stop("Stopped".into())); }
+        let mut note: Option<String> = None;
+        for _ in 0..2 {
+            let messages = planner::build_split_messages(goal, note.as_deref());
+            let schema = planner::split_schema();
+            let value = match self.schema_model_limited(&messages, "steps", &schema, 400, job) {
+                Ok(Some(value)) => value,
+                Ok(None) => return Ok(None),
+                Err(Stop(why)) if why == "Stopped" || !self.stopper.alive(job) => return Err(Stop(why)),
+                Err(Stop(why)) => {
+                    self.tell.trace("split_error", json!({"goal": goal, "error": why}));
+                    return Ok(None);
+                }
+            };
+            match planner::split_steps_from_json(&value).and_then(|steps| plan::validate_split(goal, &steps)) {
+                Ok(steps) => return Ok(Some(steps)),
+                Err(why) => {
+                    self.tell.trace("split_rejected", json!({"goal": goal, "reason": why}));
+                    note = Some(why);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The answer picks a control that has the name of an app in it ("About
+    /// TextEdit"), and the person said that name in another form ("open text
+    /// edit"): is it the app itself that they mean?
+    fn app_instead(&self, said: &Said, answer: &str) -> Option<String> {
+        let Ok(Mind::Local(m)) = self.mind() else { return None };
+        let Some(Step::Click(_, To::Row(n))) = parse(answer).into_iter().next() else { return None };
+        let picked = self.row(n).ok().filter(|r| r.role != "app")?;
+        let on_it = phrase_key(&picked.name);
+        let (i, app) = self.list.rows.iter().enumerate().find(|(_, r)| {
+            r.role == "app" && !phrase_key(&r.name).is_empty() && on_it.contains(&phrase_key(&r.name)) && apps::named_in_another_form(said.words(), &r.name)
+        })?;
+        let control = format!("{} {}", if picked.role == "menu" { "menu item" } else { "button" }, picked.name);
+        let open = crate::judge::rather_app(m, said.words(), &app.name, &control, &self.stopper)?;
+        self.tell.trace("app_instead", json!({"said": said.words(), "control": picked.name, "app": app.name, "open": open}));
+        open.then(|| format!("click {:03}", i + 1))
+    }
+    /// Is this a remark, with nothing in it for the computer to do?
+    fn only_talk(&self, said: &Said) -> bool {
+        let Ok(Mind::Local(m)) = self.mind() else { return false };
+        let p = crate::judge::asks_by(m, said.words(), &self.stopper);
+        self.tell.trace("asks", json!({"said": said.words(), "p": p}));
+        p.is_some_and(|p| p < crate::judge::TALK_BY)
+    }
+
+    /// The control that does what the person said under another name, as the
+    /// click on it. The model has to name one, and then say whether it fits.
+    fn named_otherwise(&self, said: &Said, list: &str, job: u64) -> Option<String> {
+        let Ok(Mind::Local(m)) = self.mind() else { return None };
+        let rows: Vec<String> = self
+            .list
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !matches!(r.role, "text" | "app" | "menu"))
+            .map(|(i, _)| format!("\"{:03}\"", i + 1))
+            .collect();
+        if rows.is_empty() || !self.stopper.alive(job) {
+            return None;
+        }
+        let what = crate::words::safe(said.words());
+        let prompt = format!("{} {what}{}", crate::words::list_prompt(list), crate::words::ANSWER);
+        let a = m.ask_within(&prompt, &format!("root ::= \"click \" ({})\n", rows.join(" | ")), 12, &self.stopper).ok()?;
+        let Some(Step::Click(_, To::Row(n))) = parse(&a).into_iter().next() else { return None };
+        let r = self.row(n).ok()?;
+        let ask = format!(
+            "<|im_start|>system\nYou answer yes or no.<|im_end|>\n<|im_start|>user\nApp: {}\nThe person said: {what}\nButton: {}\n\nDoes clicking this button do what the person said? Answer only yes or no.<|im_end|>\n<|im_start|>assistant\n",
+            crate::words::safe(&self.screen.app),
+            crate::words::safe(&r.name)
+        );
+        let fits = crate::decide::yes_of(&m.first_logits(&ask, &self.stopper).ok()?)?;
+        self.tell.trace("named_otherwise", json!({"said": said.words(), "control": r.name, "fits": fits}));
+        (fits >= FITS).then_some(a)
+    }
+
+    /// Does the steps of one request in order, the same way as steps that
+    /// arrive while the person is still talking.
+    fn in_steps(&mut self, steps: Vec<String>, job: u64) -> Go {
+        let line = Line::default();
+        for step in steps {
+            line.push(step);
+        }
+        line.end();
+        self.along(&line, job)
     }
 
     /// Build the full-task plan for a non-trivial request before acting.
@@ -1377,7 +1540,14 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 ordered.push(entry);
             }
         }
-        screen.app_entries = ordered;
+        // The list has room for some of the apps only. One that is named, in
+        // whatever spelling it was heard, has to be among them.
+        let named = exact_name_matches(&self.goal, &ordered);
+        let (mut first, rest): (Vec<_>, Vec<_>) = ordered
+            .into_iter()
+            .partition(|e| named.iter().any(|id| id == e.stable_id()) || apps::named_in_another_form(&self.goal, e.display_name()));
+        first.extend(rest);
+        screen.app_entries = first;
     }
 
     fn decide_app_candidates(
@@ -1458,10 +1628,8 @@ impl<H: Host, T: Tell> Brain<H, T> {
             return Ok(None);
         }
         let exact = exact_name_matches(said.words(), &entries);
-        if exact.len() != 1 {
-            return Ok(None);
-        }
-        let Some(entry) = entries.iter().find(|e| e.stable_id() == exact[0]).cloned() else {
+        let usage = self.context.app_usage().clone();
+        let Some(entry) = pick_same_named(&exact, &entries, &usage).cloned() else {
             return Ok(None);
         };
         let tail = request_after_app_opening(said.words(), &entry, entry.display_name());
@@ -1530,6 +1698,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
         let raw_defaults = self.app_defaults_for(&goal, &entries);
         let mut role_default_ids = role_matching_default_ids(&goal, &entries, &raw_defaults);
         let semantic_role = if exact_name_matches(&goal, &entries).is_empty()
+            && !apps::named_in_another_form(&goal, entry.display_name())
             && matches!(&self.mind, Some(Mind::Local(m)) if m.tools)
         {
             self.ask_builtin_role(&goal, job)
@@ -1544,8 +1713,27 @@ impl<H: Host, T: Tell> Brain<H, T> {
         let now = crate::context::now_secs();
         let ranked = apps::rank_apps_at(&goal, &entries, &usage, &defaults, now, 9);
         let accepted_source: &'static str;
-        let exact = exact_name_matches(&goal, &entries);
-        if exact.len() > 1 {
+        let mut exact = exact_name_matches(&goal, &entries);
+        // The app the model chose is the one that was named, only heard in
+        // another spelling: as good as its exact name.
+        if exact.is_empty() && apps::named_in_another_form(&goal, entry.display_name()) {
+            exact.push(entry.stable_id().to_string());
+        }
+        // Several installed copies with one name, or several apps named in one
+        // request: the row the model chose is fine when it is one of them.
+        let picked = if exact.len() > 1 {
+            let name = entry.display_name().to_lowercase();
+            let named: Vec<String> = entries
+                .iter()
+                .filter(|e| exact.iter().any(|id| id == e.stable_id()) && e.display_name().to_lowercase() == name)
+                .map(|e| e.stable_id().to_string())
+                .collect();
+            let pool = if named.is_empty() { &exact } else { &named };
+            pick_same_named(pool, &entries, &usage).cloned()
+        } else {
+            None
+        };
+        if exact.len() > 1 && picked.is_none() {
             self.tell.trace("app_choice_review", json!({
                 "reason": "multiple_exact_names", "ids": exact, "chosen": entry.stable_id(),
             }));
@@ -1559,7 +1747,11 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 names.join(", ")
             )));
         }
-        if let Some(exact_id) = exact.first() {
+        if let Some(same) = picked {
+            self.tell.trace("app_same_name", json!({"ids": exact, "chosen": same.stable_id()}));
+            entry = same;
+            accepted_source = "exact_name";
+        } else if let Some(exact_id) = exact.first() {
             if exact_id != entry.stable_id() {
                 self.tell.trace("app_choice_review", json!({
                     "reason": "exact_name_disagreement", "exact": exact_id,
@@ -1815,7 +2007,13 @@ impl<H: Host, T: Tell> Brain<H, T> {
             .iter()
             .map(|t| PlannedAction::Type { text: t.clone() })
             .collect();
-        let decision = intent::evaluate_focused_plan(&self.goal, &judgment, field, &planned);
+        // The words of this step come first; a later step may also type words
+        // said earlier in the request, but never its own command.
+        let mut decision = intent::evaluate_focused_plan(utterance, &judgment, field, &planned);
+        let own_command = typed.iter().any(|t| phrase_key(t) == phrase_key(utterance));
+        if decision != intent::FocusedPlanDecision::Allow && !own_command && self.goal != utterance {
+            decision = intent::evaluate_focused_plan(&self.goal, &judgment, field, &planned);
+        }
         self.tell.trace("typing_check", json!({
             "utterance": utterance,
             "goal": self.goal,
@@ -1827,33 +2025,17 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }));
         match decision {
             intent::FocusedPlanDecision::Allow => Ok(steps),
-            intent::FocusedPlanDecision::BlockTypingRoute => {
-                // Instruction-only speech must never leak into a field. Drop
-                // the typing actions and let the ordinary action path handle
-                // the request as a command.
+            intent::FocusedPlanDecision::BlockTypingRoute | intent::FocusedPlanDecision::Review => {
+                // A command must never leak into a field, and doubt is no
+                // reason to send the person away: leave the typing out and let
+                // the ordinary action path find what the words ask for.
+                // Whatever came after the typing relied on it ("type, then
+                // enter"), so that is left out as well.
                 self.tell.trace("typing_blocked", json!({
                     "utterance": utterance, "goal": self.goal,
                     "reason": "instruction_only_or_unprovenanced_typing",
                 }));
-                let kept: Vec<Step> = steps
-                    .into_iter()
-                    .filter(|s| !matches!(s, Step::Type(_)))
-                    .collect();
-                if kept.is_empty() {
-                    // No non-typing action survived: re-read the focused field
-                    // and route to the native action path without typing.
-                    return Ok(Vec::new());
-                }
-                Ok(kept)
-            }
-            intent::FocusedPlanDecision::Review => {
-                self.tell.trace("typing_review", json!({
-                    "utterance": utterance, "goal": self.goal, "field": field.id(),
-                }));
-                Err(Stop(
-                    "I want to be sure whether those words are text to type or a command. Please say it another way."
-                        .into(),
-                ))
+                Ok(steps.into_iter().take_while(|s| !matches!(s, Step::Type(_))).collect())
             }
         }
     }
@@ -1861,7 +2043,13 @@ impl<H: Host, T: Tell> Brain<H, T> {
     fn typing_allowed_now(&mut self, text: &str, said: &Said, job: u64) -> Result<TypingDecision, Stop> {
         let field = self.field_kind(job)?;
         let judgment = self.intent_for(said.words(), job, Some(field))?;
-        let decision = intent::typing_allowed(&self.goal, text, &judgment, field);
+        let mut decision = intent::typing_allowed(said.words(), text, &judgment, field);
+        if decision != TypingDecision::Allow
+            && phrase_key(text) != phrase_key(said.words())
+            && self.goal != said.words()
+        {
+            decision = intent::typing_allowed(&self.goal, text, &judgment, field);
+        }
         self.tell.trace("typing_check", json!({
             "utterance": said.words(), "goal": self.goal,
             "intent": judgment.intent.id(), "decision": format!("{:?}", judgment.decision),
@@ -2071,6 +2259,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 }
                 self.drop_blocked();
                 self.context.barge_in("");
+                self.cut = Some((task_goal.to_string(), Instant::now()));
             }
             Ok(false) if self.did.is_empty() => {
                 let _ = self.coordinator.apply_intent(ControlIntent::Quiet);
@@ -2256,7 +2445,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// DECIDE: a small focused schema over the plain-language screen
     /// description. If the model reports an interruption, the controller stops
     /// before ANY action and hands the choice to the person.
-    fn decide_interruption(&self, analysis: &str, job: u64) -> Result<Option<Interruption>, Stop> {
+    fn decide_interruption(&self, analysis: &str, request: &str, job: u64) -> Result<Option<Interruption>, Stop> {
         let schema = json!({
             "type": "object",
             "properties": {
@@ -2272,6 +2461,12 @@ impl<H: Host, T: Tell> Brain<H, T> {
             self.screen.title,
             if analysis.trim().is_empty() { "(no description)" } else { analysis.trim() }
         );
+        if self.screen.dialog && !request.trim().is_empty() {
+            user.push_str(&format!(
+                "\n\nThe person just asked: {}\nIf that already answers or uses what is on the screen, the person is not needed.",
+                request.trim()
+            ));
+        }
         user.push_str("\n\nReturn JSON.");
         let messages = vec![
             json!({"role": "system", "content": DECISION_SYSTEM}),
@@ -2429,7 +2624,11 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         out
     }
-    fn inspect(&mut self, job: u64) -> Result<Option<Interruption>, Stop> {
+    /// Is something waiting for the person? A live desktop knows from the host
+    /// whether a dialog is in front; without one there is nothing to ask the
+    /// model about, unless the action model could not find anything to do
+    /// (`stuck`).
+    fn inspect(&mut self, request: &str, stuck: bool, job: u64) -> Result<Option<Interruption>, Stop> {
         if !self.stopper.alive(job) || self.takeover() {
             return Ok(None);
         }
@@ -2442,13 +2641,16 @@ impl<H: Host, T: Tell> Brain<H, T> {
             if !self.stopper.alive(job) || self.takeover() {
                 return Ok(None);
             }
-            return self.decide_interruption(&brief, job);
+            if !self.screen.dialog && !stuck {
+                return Ok(None);
+            }
+            return self.decide_interruption(&brief, request, job);
         }
         let analysis = self.analyze(job)?;
         if !self.stopper.alive(job) || self.takeover() {
             return Ok(None);
         }
-        self.decide_interruption(&analysis, job)
+        self.decide_interruption(&analysis, request, job)
     }
     fn block_interruption(&mut self, said: &str, goal: &str, block: Interruption, remaining: Option<String>) -> Stop {
         self.tell.trace("interruption", json!({
@@ -2471,16 +2673,75 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         text
     }
+    /// Lets the model choose the next step from the list it has just read.
+    fn choose_ahead(&mut self, list: String, rows: Vec<crate::words::Row>) {
+        self.ahead = None;
+        let Some(said) = self.steps.as_ref().filter(|_| self.options.ahead).and_then(Line::upcoming) else { return };
+        let Ok(mind @ Mind::Local(_)) = self.mind().cloned() else { return };
+        let (tx, answer) = std::sync::mpsc::channel();
+        let stop = Stopper::default();
+        let (words, text, halt) = (said.clone(), list.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(mind.act(&text, &Ask { words: &words, sound: None }, &halt).ok());
+        });
+        self.ahead = Some(Ahead { said, list, rows, stop, answer });
+    }
+    /// The click that was chosen ahead for these words, on the list as it is
+    /// now. None when anything but a shown text has changed since.
+    fn chosen_ahead(&mut self, said: &Said, job: u64) -> Option<String> {
+        let ahead = self.ahead.take().filter(|a| matches!(said, Said::Text(t) if *t == a.said))?;
+        // an app that is named may not have been in the list then
+        let apps = &self.screen.app_entries;
+        if !exact_name_matches(&ahead.said, apps).is_empty() || apps.iter().any(|e| apps::named_in_another_form(&ahead.said, e.display_name())) {
+            return None;
+        }
+        // One control may have got another name ("All Clear", then "Clear").
+        let key = |(_, r): (usize, &crate::words::Row)| (r.role, r.name.clone(), r.value.clone());
+        let (old, new): (Vec<_>, Vec<_>) = (controls(&ahead.rows).map(key).collect(), controls(&self.list.rows).map(key).collect());
+        let other: Vec<usize> = (0..old.len().min(new.len())).filter(|&i| old[i] != new[i]).collect();
+        if old.len() != new.len() || other.len() > 1 || other.iter().any(|&i| old[i].0 != new[i].0) {
+            self.tell.trace("ahead_changed", json!({"said": ahead.said, "controls": [old.len(), new.len()], "other": other.iter().take(3).map(|&i| [&old[i].1, &new[i].1]).collect::<Vec<_>>()}));
+            return None;
+        }
+        let until = Instant::now() + Duration::from_millis(500);
+        let answer = loop {
+            match ahead.answer.recv_timeout(Duration::from_millis(10)) {
+                Ok(answer) => break answer?,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < until && self.stopper.alive(job) => {}
+                Err(_) => return None,
+            }
+        };
+        let steps = parse(&answer);
+        if matches!(steps.as_slice(), [Step::Look | Step::Wait]) {
+            let (list, rows) = (ahead.list.clone(), ahead.rows.clone());
+            self.choose_ahead(list, rows);
+            return Some(answer);
+        }
+        let [Step::Click(how, To::Row(n))] = steps.as_slice() else { return None };
+        if *how != How::Click {
+            return None;
+        }
+        let nth = controls(&ahead.rows).position(|(i, _)| i + 1 == *n).filter(|i| !other.contains(i))?;
+        let now = controls(&self.list.rows).nth(nth)?.0 + 1;
+        self.tell.trace("chosen_ahead", json!({"said": ahead.said, "control": self.list.rows[now - 1].name}));
+        let (list, rows) = (ahead.list.clone(), ahead.rows.clone());
+        self.choose_ahead(list, rows);
+        Some(format!("click {now:03}"))
+    }
     fn act_model(&self, said: &Said, list: &str, job: u64) -> Result<String, Stop> {
         let mind = self.mind()?.clone();
         let list = list.to_string();
         let words = said.words().to_string();
+        let known = self.read == list;
         let sound = match said {
             Said::Sound { wav, .. } => Some(wav.clone()),
             Said::Text(_) => None,
         };
         self.run_bounded("choose what to do on the screen", job, ACT_TIMEOUT, move |stop| {
             let ask = Ask { words: &words, sound: sound.as_deref() };
+            if !known && sound.is_none() {
+                mind.read(&list, &stop)?;
+            }
             mind.act(&list, &ask, &stop)
         })
     }
@@ -2612,6 +2873,11 @@ impl<H: Host, T: Tell> Brain<H, T> {
         if self.host.responsive_actions() && self.plan.is_none() && known_blank && known.is_none() {
             return Ok(true);
         }
+        // One plain step on a live desktop: the action just taken is the
+        // request, and the next step reads the screen for itself.
+        if self.host.responsive_actions() && self.plan.is_none() && known.is_none() && plan::objective_clauses(&self.goal).len() <= 1 {
+            return Ok(true);
+        }
         self.host.settle(&|| self.stopper.job() == job);
         if !self.stopper.alive(job) { return Ok(false); }
         self.see_screen();
@@ -2629,7 +2895,10 @@ impl<H: Host, T: Tell> Brain<H, T> {
         if !self.stopper.alive(job) { return Ok(false); }
         if self.takeover() { return Ok(false); }
         let done = self.recent_done();
-        if let Some(block) = self.decide_interruption(&analysis, job)? {
+        // On a live desktop the next step checks for a dialog itself, with its
+        // own words; a dialog the person just asked for is not in their way.
+        let block = if self.host.responsive_actions() { None } else { self.decide_interruption(&analysis, said.words(), job)? };
+        if let Some(block) = block {
             let rem = if self.plan.is_some() {
                 Some(String::new())
             } else if let Some(k) = known {
@@ -3148,7 +3417,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 self.analyze(job)?
             };
             if !self.stopper.alive(job) { return Ok(false); }
-            if let Some(block) = self.decide_interruption(&analysis, job)? {
+            if let Some(block) = self.decide_interruption(&analysis, said.words(), job)? {
                 return Err(self.block_interruption(said.words(), &goal, block, Some(said.words().to_string())));
             }
             if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
@@ -3331,7 +3600,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                             self.sleep_alive(120, job)?;
                         }
                     }
-                    TypingDecision::Deny => {
+                    TypingDecision::Deny | TypingDecision::Review => {
                         self.tell.trace("typing_blocked", json!({
                             "utterance": said.words(), "text": t, "goal": self.goal,
                             "reason": "visual_provenance_denied",
@@ -3339,12 +3608,6 @@ impl<H: Host, T: Tell> Brain<H, T> {
                         if self.typed_this_turn {
                             self.restore_after_typing_leak(job)?;
                         }
-                    }
-                    TypingDecision::Review => {
-                        return Err(Stop(
-                            "I want to be sure whether those words are text to type or a command. Please say it another way."
-                                .into(),
-                        ));
                     }
                 },
                 Step::Key(key, n) => {
@@ -3901,6 +4164,10 @@ impl<H: Host, T: Tell> Brain<H, T> {
     fn one(&mut self, said: &Said, deep: u32, job: u64) -> Go {
         if deep == 0 && self.blocked.is_some() {
             if let Some(go) = self.resume(said, job)? {
+                let later = std::mem::take(&mut self.later);
+                if go && self.blocked.is_none() && !later.is_empty() {
+                    return self.in_steps(later, job);
+                }
                 return Ok(go);
             }
             self.blocked = None;
@@ -3915,6 +4182,11 @@ impl<H: Host, T: Tell> Brain<H, T> {
             return self.answer_image(image, said, job);
         }
         if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
+        // From here on the model belongs to this step, until it is chosen.
+        let choosing = match self.mind() {
+            Ok(Mind::Local(m)) => Some(m.choosing()),
+            _ => None,
+        };
         // Observe
         self.see_screen();
         self.note_task(said.words());
@@ -3925,41 +4197,59 @@ impl<H: Host, T: Tell> Brain<H, T> {
             // finished sentence is handed to the model once at the end.
             return Ok(false);
         }
-        // Fast path: an exact app name (with nothing left after it, or with a
-        // trailing clause chained into another fast turn) can be opened right
-        // now instead of waiting for the vision analysis, interruption model
-        // and native action model before the app appears. Live desktop hosts
-        // use it for typed/final commands too, not only streamed speech.
-        if (self.early_start || self.host.responsive_actions()) && deep == 0 && self.plan.is_none() {
+        let quick = self.host.responsive_actions();
+        self.remark = false;
+        // "Never mind" right after cutting in: what it is about has already
+        // stopped, so there is nothing left to do.
+        if let Some((doing, _)) = self.cut.take().filter(|(_, at)| quick && deep == 0 && self.alone && at.elapsed() < CUT) {
+            if let Ok(Mind::Local(m)) = self.mind() {
+                if crate::judge::only_called_off(m, said.words(), &self.stopper) == Some(true) {
+                    self.tell.trace("cancel_heard", json!({"said": said.words(), "doing": doing}));
+                    return Ok(true);
+                }
+            }
+            if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
+        }
+        let mut own_step = None;
+        if quick && deep == 0 && self.plan.is_none() {
+            // The action model does one thing at a time, so a request with
+            // several parts is first split into its steps, in the person's
+            // own words. They are the plan on the card.
+            if self.alone {
+                match self.split_request(said.words(), job)? {
+                    Some(steps) if steps.len() > 1 => {
+                        self.tell.trace("plan_steps", json!({"goal": said.words(), "steps": steps}));
+                        drop(choosing);
+                        return self.in_steps(steps, job);
+                    }
+                    Some(steps) => own_step = steps.into_iter().next().filter(|one| phrase_key(one) != phrase_key(said.words())),
+                    None => {}
+                }
+                if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
+            }
+        }
+        // A remark around the one step is left out.
+        let own_step = own_step.map(Said::Text);
+        let said = own_step.as_ref().unwrap_or(said);
+        // A live desktop asks the action model instead: a sentence can name an
+        // app without wanting it opened ("close the calculator").
+        if self.early_start && !quick && self.plan.is_none() && deep == 0 {
             if let Some(go) = self.try_early_app_open(said, job)? {
                 return Ok(go);
             }
             if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
         }
-        // Responsive desktop: route an open-web/search request before planning
-        // or vision inspection so it executes immediately, even when the
-        // person starts from a non-browser screen. A cached route keeps the
-        // later browser block from asking the same question again.
-        if self.host.responsive_actions() && self.plan.is_none() {
-            if let Some(tool) = self.route_tool_choice(said, deep, job)? {
-                if tool == "web" {
-                    if let Some(go) = self.web_flow(said, deep, job)? {
-                        return Ok(go);
-                    }
-                    if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
-                }
-            }
-        }
         // Full-task planning runs before acting for non-trivial requests.
         // Trivial single-clause commands bypass it and remain fast.
-        if deep == 0 && self.plan.is_none() {
+        if deep == 0 && self.plan.is_none() && !quick {
             self.ensure_task_plan(job)?;
         }
         if deep == 0 && self.plan.is_some() && !self.in_plan {
+            drop(choosing);
             return self.execute_plan(job);
         }
         // Analyze + decide: any interruption stops before an action is chosen.
-        let inspected = self.inspect(job)?;
+        let inspected = self.inspect(said.words(), false, job)?;
         if !self.stopper.alive(job) { return Ok(false); }
         if let Some(block) = inspected {
             let goal = self.goal.clone();
@@ -3971,7 +4261,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
         // the accessibility list. The model decides whether the request is a
         // video task and which video position it means.
         let browser = self.screen_is_browser();
-        if browser {
+        if browser && !quick {
             if self.video_task_classifier(said, job)? == Some(true) {
                 let number = self.video_number(said, job)?.unwrap_or(0);
                 self.tell.trace("video_task", json!({
@@ -3990,17 +4280,122 @@ impl<H: Host, T: Tell> Brain<H, T> {
             if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
         }
         // Action decision: native model over the raw numbered screen list.
+        // the menus on it depend on the words of this very step
+        self.list = make_list_for(&self.screen, said.words());
         let list_text = self.action_list_text(said);
-        let a = self.act_model(said, &list_text, job)?;
+        let mut a = match self.chosen_ahead(said, job) {
+            Some(a) => a,
+            None => {
+                let a = self.act_model(said, &list_text, job)?;
+                self.read = list_text.clone();
+                self.choose_ahead(list_text.clone(), self.list.rows.clone());
+                a
+            }
+        };
+        // A small model misreads numbers that are spoken out, so a sum is
+        // asked once more in digits.
+        if let Some(digits) = self.host.digits(said.words()).filter(|d| quick && d != said.words()) {
+            let sum = self.act_model(&Said::Text(digits), &list_text, job)?;
+            if matches!(parse(&sum).first(), Some(Step::Type(t)) if crate::sums::formula(t).is_some()) {
+                a = sum;
+            }
+            if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
+        }
+        // "wait" means that the sentence sounds unfinished ("type hello").
+        // Here it is finished, so say so the way writing does: with a full stop.
+        if quick && matches!(parse(&a).first(), None | Some(Step::Wait)) && said.words().trim_end().ends_with(char::is_alphanumeric) {
+            let ended = Said::Text(format!("{}.", said.words().trim_end()));
+            a = self.act_model(&ended, &list_text, job)?;
+        }
+        // "Open text edit" is easily taken for the menu item "About TextEdit".
+        if quick {
+            if let Some(app) = self.app_instead(said, &a) {
+                a = app;
+            }
+            if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
+        }
+        // "look" means that no name on the screen is what the person said. The
+        // control can have another name ("times" for Multiply), so ask which
+        // one it would be before searching the picture.
+        let unsure = quick && matches!(parse(&a).first(), None | Some(Step::Look | Step::Wait));
+        let talk = unsure && self.only_talk(said);
+        // "Never mind" when nothing runs any more: nothing to do or to answer.
+        if talk && deep == 0 && self.alone {
+            let over = matches!(self.mind(), Ok(Mind::Local(m)) if crate::judge::only_called_off(m, said.words(), &self.stopper) == Some(true));
+            if over {
+                self.tell.trace("cancel_heard", json!({"said": said.words()}));
+                return Ok(true);
+            }
+        }
+        if talk && deep > 0 {
+            self.remark = true;
+            return Ok(true);
+        }
+        if unsure && !talk && matches!(parse(&a).first(), Some(Step::Look)) {
+            if let Some(found) = self.named_otherwise(said, &list_text, job) {
+                a = found;
+            }
+            if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
+        }
         if std::env::var_os("SWOOPLET_TRACE").is_some() {
             eprintln!("[model] list ({} rows):\n{}\n[model] answer: {:?}", self.list.rows.len(), list_text, a);
         }
-        self.read = self.list.text.clone();
+        drop(choosing);
         let raw_parsed = parse(&a);
+        // A live desktop asks the action model first. Only an answer that is no
+        // plain action (or a click on a page, which may mean a video) is worth
+        // the extra questions: what is in the way, which tool, which video.
+        if quick {
+            let plain = match raw_parsed.first() {
+                None | Some(Step::Look | Step::Wait | Step::Unknown(_)) => false,
+                Some(Step::Click(_, To::Row(n))) => self.row(*n).is_ok_and(|r| r.role != "text"),
+                Some(Step::Click(_, To::Point(..))) => false,
+                _ => true,
+            };
+            if !plain {
+                if let Some(block) = self.inspect(said.words(), true, job)? {
+                    let goal = self.goal.clone();
+                    return Err(self.block_interruption(said.words(), &goal, block, Some(said.words().to_string())));
+                }
+                if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
+            }
+            if browser
+                && (!plain || matches!(raw_parsed.first(), Some(Step::Click(..))))
+                && self.video_task_classifier(said, job)? == Some(true)
+            {
+                let number = self.video_number(said, job)?.unwrap_or(0);
+                self.tell.trace("video_task", json!({
+                    "said": said.words(), "video_number": number, "deep": deep,
+                    "generation": self.coordinator.control_gen(),
+                }));
+                return self.video_task_flow(said, number, deep, job);
+            }
+            // Typing is also how the model starts a web search, whatever is in
+            // front, so that one is worth asking about as well.
+            let typing = matches!(raw_parsed.first(), Some(Step::Type(t)) if crate::sums::formula(t).is_none());
+            if !plain || typing {
+                if let Some(go) = self.try_task_tool(said, "", deep, job)? {
+                    return Ok(go);
+                }
+                if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
+            }
+        }
+        // A sum the model wrote as a formula is an answer, unless a
+        // spreadsheet is open or the person said the formula themselves.
+        if let Some(Step::Type(t)) = raw_parsed.first() {
+            if self.screen.sheet.is_none() && !said.words().contains('=') {
+                if let Some((read, result)) = crate::sums::formula(t) {
+                    return Ok(self.answer_sum(said, &read, &result, job));
+                }
+            }
+        }
         let had_type = raw_parsed.iter().any(|s| matches!(s, Step::Type(_)));
         let parsed = self.guard_typed_steps(raw_parsed, said.words(), job)?;
         self.read = self.list.text.clone();
         if parsed.is_empty() && had_type && self.can_act(job) {
+            if let Some(go) = self.try_task_tool(said, "", deep, job)? {
+                return Ok(go);
+            }
             // Instruction-only speech was prevented from being typed; reroute
             // the command through the visual action path instead of leaving
             // the command unimplemented.
@@ -4020,7 +4415,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
         // concrete control (it asks to look or only emits bare typing), let
         // the decision model choose a generic web capability, or confirm it
         // is an ordinary computer action. No word or language table.
-        if matches!(&first, Some(Step::Look)) {
+        if !quick && matches!(&first, Some(Step::Look)) {
             let analysis = self.last_analysis.clone();
             if let Some(go) = self.try_task_tool(said, &analysis, deep, job)? {
                 return Ok(go);
@@ -4090,7 +4485,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 let before_screen = self.screen.clone();
                 self.see_screen();
                 if screen_key(&self.screen) != screen_key(&before_screen) {
-                    if let Some(block) = self.inspect(job)? {
+                    if let Some(block) = self.inspect(said.words(), false, job)? {
                         let goal = self.goal.clone();
                         let remaining = Some(said.words().to_string());
                         return Err(self.block_interruption(said.words(), &goal, block, remaining));
@@ -4105,7 +4500,14 @@ impl<H: Host, T: Tell> Brain<H, T> {
         Ok(true)
     }
     fn act(&mut self, a: Act) -> Result<(), String> {
-        let label = in_words(&a);
+        let label = match &a {
+            // people know an app by its name, not by its id
+            Act::Open(id) => {
+                let name = self.screen.app_entries.iter().find(|e| e.stable_id() == id).map(|e| e.display_name().to_string());
+                in_words(&Act::Open(name.unwrap_or_else(|| id.clone())))
+            }
+            _ => in_words(&a),
+        };
         if self.takeover() {
             return Err("Stopped".into());
         }
@@ -4307,7 +4709,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                     }
                     self.act(Act::Type(t.clone(), false))?;
                 }
-                TypingDecision::Deny => {
+                TypingDecision::Deny | TypingDecision::Review => {
                     self.tell.trace("typing_blocked", json!({
                         "utterance": said.words(), "text": t, "goal": self.goal,
                         "reason": "provenance_or_field_denied",
@@ -4316,15 +4718,6 @@ impl<H: Host, T: Tell> Brain<H, T> {
                         self.restore_after_typing_leak(job)?;
                     }
                     return Ok(false);
-                }
-                TypingDecision::Review => {
-                    self.tell.trace("typing_review", json!({
-                        "utterance": said.words(), "text": t, "goal": self.goal,
-                    }));
-                    return Err(Stop(
-                        "I want to be sure whether those words are text to type or a command. Please say it another way."
-                            .into(),
-                    ));
                 }
             },
             Step::Key(k, n) => {
@@ -4562,30 +4955,24 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// Writes a list or an email straight into the open app, as the words come.
     fn compose(&mut self, said: &Said, job: u64) -> Go {
         let field = self.field_kind(job)?;
-        let judgment = self.intent_for(said.words(), job, Some(field))?;
-        let allowed = match field {
+        // "Write me a list" is always a command, and its text is never in the
+        // words, so the wording cannot decide here. What matters is the place:
+        // never a password or payment field, and only where text can go.
+        let place = match field {
             FieldKind::PasswordPayment => false,
-            FieldKind::Unknown => {
-                matches!(judgment.intent, UtteranceIntent::Content | UtteranceIntent::Both)
-                    && judgment.explicit_content().is_some()
-            }
-            _ => matches!(judgment.intent, UtteranceIntent::Content | UtteranceIntent::Both),
+            FieldKind::Unknown => self.screen.items.iter().any(|i| i.role.ends_with("field")),
+            _ => true,
         };
-        if !allowed {
+        if !place {
             self.tell.trace("typing_blocked", json!({
-                "utterance": said.words(), "goal": self.goal,
-                "intent": judgment.intent.id(), "field": field.id(),
-                "reason": "compose_provenance_or_field_denied",
+                "utterance": said.words(), "goal": self.goal, "field": field.id(),
+                "reason": "compose_field_denied",
             }));
-            if matches!(judgment.intent, UtteranceIntent::Instruction) {
-                return Err(Stop(
-                    "That sounded like a command, not text to write, so I did not type it.".into(),
-                ));
-            }
-            return Err(Stop(
-                "I want to be sure what text to write and where. Please say it another way."
-                    .into(),
-            ));
+            return Err(Stop(if field == FieldKind::PasswordPayment {
+                "This is a password or payment field, so I did not write there.".into()
+            } else {
+                "I see no place to write here. Open the app or the note first.".into()
+            }));
         }
         self.tell.status(Kind::Write, "");
         self.read.clear();
@@ -4697,6 +5084,18 @@ impl<H: Host, T: Tell> Brain<H, T> {
         self.before = Some((said.words().into(), text, Instant::now()));
         self.did.push("Answered".into());
         Ok(true)
+    }
+    /// Says the result of a sum the model wrote as a formula.
+    fn answer_sum(&mut self, said: &Said, read: &str, result: &str, job: u64) -> bool {
+        if !self.can_act(job) { return false; }
+        if self.plan.is_none() {
+            self.tell.plan(said.words().trim(), &[]);
+        }
+        let text = format!("{read} = {result}");
+        self.tell.answer(&text, true);
+        self.before = Some((said.words().into(), text, Instant::now()));
+        self.did.push("Answered".into());
+        true
     }
     /// Answer a question about what is on the screen from a screenshot.
     fn explain(&mut self, said: &Said, job: u64) -> Go {
@@ -4814,6 +5213,12 @@ impl<H: Host, T: Tell> Brain<H, T> {
     }
     /// Steps that arrive while the person is still talking.
     fn along(&mut self, line: &Line, job: u64) -> Go {
+        self.steps = Some(line.clone());
+        let done = self.each_step(line, job);
+        (self.steps, self.ahead) = (None, None);
+        done
+    }
+    fn each_step(&mut self, line: &Line, job: u64) -> Go {
         let mut shown = false;
         let stopper = self.stopper.clone();
         while let Some(n) = line.next(|| stopper.job() == job) {
@@ -4826,11 +5231,14 @@ impl<H: Host, T: Tell> Brain<H, T> {
             };
             if !std::mem::replace(&mut shown, true) {
                 let all = line.all();
-                self.tell.plan(&all.join(", then "), &all);
+                self.tell.plan(&self.goal.clone(), &all);
                 let goal = self.context.task().goal.clone();
                 self.context.plan_task_at(crate::context::now_secs(), &goal, &all);
                 let _ = self.context.save();
                 self.ledger.set_total_steps(all.len());
+                for before in 0..i {
+                    self.tell.step(before, Progress::Done, "");
+                }
                 line.show();
             }
             self.ledger.set_step(i);
@@ -4841,7 +5249,12 @@ impl<H: Host, T: Tell> Brain<H, T> {
             if self.takeover() {
                 return Ok(false);
             }
-            if !self.part(i, &p, true, 0, job)? {
+            let done = self.part(i, &p, true, 0, job);
+            if self.blocked.is_some() {
+                // The steps after this one go on once the person has answered.
+                self.later = line.all().split_off(i + 1);
+            }
+            if !done? {
                 return Ok(false);
             }
             if self.coordinator.mode() == ControlMode::DoneQuiet {
@@ -4868,7 +5281,22 @@ impl<H: Host, T: Tell> Brain<H, T> {
             self.ledger.set_step(i);
             self.tell.step(i, Progress::Now, "");
         }
-        let ok = if self.stopper.alive(job) { self.one(&Said::Text(p.into()), deep + 1, job) } else { Ok(false) };
+        // While it is being done, this step is all that is asked for; the rest
+        // of the request has its own steps.
+        let goal = std::mem::replace(&mut self.goal, p.to_string());
+        let mut ok = Ok(false);
+        for attempt in 0..2 {
+            if !self.stopper.alive(job) { break; }
+            self.next_remaining = None;
+            ok = self.one(&Said::Text(p.into()), deep + 1, job);
+            // The app may still have been opening: look again once, but never
+            // repeat a step that already did something.
+            let nothing = self.did.len() == before && !matches!(&ok, Ok(false)) && !self.remark;
+            if !nothing || attempt > 0 || self.blocked.is_some() || !self.stopper.alive(job) { break; }
+            self.tell.trace("step_retry", json!({"step": p, "why": ok.as_ref().err().map(|Stop(why)| why.clone())}));
+            let _ = self.sleep_alive(700, job);
+        }
+        self.goal = goal;
         self.stopper.beat();
         self.flush_did();
         if top {
@@ -4887,6 +5315,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                         .collect();
                     self.tell.step(i, Progress::Done, &lines.join(", "))
                 }
+                Ok(_) if self.remark => self.tell.step(i, Progress::Done, ""),
                 Ok(_) => {}
             }
         }
@@ -4906,7 +5335,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 }
                 return Err(Stop(why.clone()));
             }
-            _ if self.did.len() == before => {
+            _ if self.did.len() == before && !self.remark => {
                 let why = format!("I don't know how to do this step: {p}");
                 if top {
                     self.tell.step(i, Progress::Wrong, &why);
@@ -5461,12 +5890,19 @@ fn exact_name_matches(utterance: &str, entries: &[apps::AppEntry]) -> Vec<String
         let mut entry_best = 0usize;
         for name in entry.all_names() {
             let name_tokens = apps::tokenize(&name);
-            if name_tokens.is_empty() || name_tokens.len() > uttered.len() {
+            if name_tokens.is_empty() {
                 continue;
             }
-            if uttered
-                .windows(name_tokens.len())
-                .any(|window| window == name_tokens.as_slice())
+            // Spoken names come with other spaces: "text edit" for TextEdit.
+            // Very short names are only taken as written.
+            let whole = name_tokens.concat();
+            let spaced = whole.chars().count() >= 5
+                && (1..=(name_tokens.len() + 2).min(uttered.len()))
+                    .any(|n| uttered.windows(n).any(|window| window.concat() == whole));
+            if spaced
+                || uttered
+                    .windows(name_tokens.len())
+                    .any(|window| window == name_tokens.as_slice())
             {
                 entry_best = entry_best.max(name_tokens.len());
             }
@@ -5484,6 +5920,26 @@ fn exact_name_matches(utterance: &str, entries: &[apps::AppEntry]) -> Vec<String
     ids.sort();
     ids.dedup();
     ids
+}
+
+/// One of several installed apps that share a name: the running one, else the
+/// one the person has opened here most, else the one that came with the system.
+/// None when the ids name different apps, or when nothing tells them apart.
+fn pick_same_named<'a>(
+    ids: &[String],
+    entries: &'a [apps::AppEntry],
+    usage: &BTreeMap<String, apps::AppUsage>,
+) -> Option<&'a apps::AppEntry> {
+    let mut found: Vec<&apps::AppEntry> = entries.iter().filter(|e| ids.iter().any(|id| id == e.stable_id())).collect();
+    let name = found.first()?.display_name().to_lowercase();
+    if found.iter().any(|e| e.display_name().to_lowercase() != name) {
+        return None;
+    }
+    let rank = |e: &apps::AppEntry| {
+        (e.running || e.windows > 0, usage.get(e.stable_id()).map_or(0, |u| u.opens_count), e.source == "system")
+    };
+    found.sort_by_key(|e| std::cmp::Reverse(rank(e)));
+    (found.len() == 1 || rank(found[0]) != rank(found[1])).then(|| found[0])
 }
 
 /// Generic role/default resolution precedence: a running matching app first,
@@ -5992,6 +6448,8 @@ mod tests {
         frozen: bool,
         human: std::cell::Cell<bool>,
         released: std::cell::Cell<bool>,
+        /// what the computer makes of a sentence with numbers in it
+        in_digits: Option<String>,
         /// stop the current job when its next status arrives, to model a barge-in racing a reply
         stop_on_status: RefCell<Option<Stopper>>,
         app_entries: RefCell<Vec<crate::apps::AppEntry>>,
@@ -6038,6 +6496,7 @@ mod tests {
         Frame::from_rgb(width, height, rgb).unwrap()
     }
     impl Host for std::rc::Rc<Pretend> {
+        fn digits(&self, _words: &str) -> Option<String> { self.in_digits.clone() }
         fn platform(&self) -> Platform { Platform::Mac }
         fn screen(&self) -> Option<Screen> {
             let i = |id, role, name: &str, value: &str| Item { id, role, name: name.into(), value: value.into() };
@@ -6281,6 +6740,41 @@ mod tests {
         b.barge_in("something else");
         assert_eq!(line.next(|| true), None, "stale line steps are fenced");
         assert!(b.line.is_none());
+    }
+    #[test]
+    fn the_next_step_is_chosen_while_this_one_is_done_if_the_controls_stay() {
+        let item = |id, role, name: &str| Item { id, role, name: name.into(), value: String::new() };
+        let two = || {
+            let line = Line::default();
+            line.push("press the first".into());
+            line.push("press the second".into());
+            line.end();
+            line
+        };
+        for (after, asked) in [("text", 2), ("button", 3)] {
+            let (p, mut b) = live(&["click 002", "click 003", "click 003"], &[]);
+            b.options.ahead = true;
+            *p.override_items.borrow_mut() = Some(vec![item(1, "text", "0"), item(2, "button", "First"), item(3, "button", "Second")]);
+            // another text is shown after the first step, or there is another control
+            let first = Row { id: 2, role: "button", name: "First".into(), value: String::new(), same: 0 };
+            p.after_act.borrow_mut().push((Act::Click(How::Click, Spot::Row(first)), vec![item(1, after, "1"), item(2, "button", "First"), item(3, "button", "Second")]));
+            assert_eq!(b.follow(&two()), Outcome::Done, "{:?}", p.events.borrow());
+            assert_eq!(p.did.borrow().len(), 2, "{:?}", p.did.borrow());
+            assert_eq!(p.events.borrow().iter().filter(|e| e.0 == "chosen_ahead").count(), 3 - asked, "{after}: {:?}", p.events.borrow());
+        }
+    }
+    #[test]
+    fn what_is_said_while_a_request_runs_is_done_after_it() {
+        let (p, mut b) = live(&["click 001", "click 002"], &[]);
+        let line = Line::default();
+        line.push("press the first".into());
+        line.end();
+        assert!(line.rejoin(), "it is still being done");
+        line.push("press the second".into());
+        line.end();
+        assert_eq!(b.follow(&line), Outcome::Done, "{:?}", p.events.borrow());
+        assert_eq!(p.did.borrow().len(), 2, "{:?}", p.did.borrow());
+        assert!(!line.rejoin(), "now it is over");
     }
     #[test]
     fn follow_runs_a_completed_single_line_as_a_whole_request() {
@@ -7510,6 +8004,61 @@ mod tests {
     }
 
     #[test]
+    fn an_app_named_in_another_spelling_is_not_taken_for_a_control_with_its_name() {
+        assert!(apps::named_in_another_form("Open text at it.", "TextEdit"));
+        assert!(apps::named_in_another_form("open text edit now", "TextEdit"));
+        assert!(!apps::named_in_another_form("Open textedit", "TextEdit"));
+        assert!(!apps::named_in_another_form("make the text bold", "TextEdit"));
+        let (p, mut b) = live(&["click 001", "A ~ 0.1", "B ~ 0.1"], &[]);
+        *p.override_items.borrow_mut() = Some(vec![Item { id: 1, role: "button", name: "About Quuxpad".into(), value: String::new() }]);
+        assert_eq!(b.run(&Said::Text("open quux pad".into())), Outcome::Done, "{:?}", p.events.borrow());
+        assert_eq!(p.did.borrow().clone(), vec![Act::Open("org.example.quuxpad".into())]);
+    }
+
+    #[test]
+    fn an_app_that_was_misheard_is_not_replaced_by_one_for_the_same_job() {
+        let p = std::rc::Rc::new(Pretend {
+            responsive: true,
+            app_entries: RefCell::new(vec![
+                app_entry_fixture("org.example.quuxpad", "QuuxPad", "note editor", false, 0),
+                app_entry_fixture("org.example.bad", "Other", "quux bad open", true, 1),
+            ]),
+            ..Default::default()
+        });
+        let (m, _) = pretend(script(&["click 006"], &[]));
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        b.classifier = Some(AutoDecider::arc("content", "plain_text"));
+        b.default_ids = Some(vec!["org.example.bad".into()]);
+        assert_eq!(b.run(&Said::Text("open quux bad".into())), Outcome::Done, "{:?}", p.events.borrow());
+        assert_eq!(p.did.borrow().clone(), vec![Act::Open("org.example.quuxpad".into())]);
+    }
+
+    #[test]
+    fn an_app_that_is_named_is_in_the_list_whatever_the_spelling() {
+        for said in ["open quux pad", "open quux bad"] {
+            let (_, mut b) = live(&[], &[]);
+            let mut screen = Screen { app_entries: (0..60).map(|i| app_entry_fixture(&format!("org.example.open{i}"), &format!("Open Pad {i}"), "open pad", true, 1)).collect(), ..Default::default() };
+            screen.app_entries.push(app_entry_fixture("org.example.quuxpad", "QuuxPad", "", false, 0));
+            b.goal = said.into();
+            b.rank_screen_apps(&mut screen);
+            assert_eq!(screen.app_entries[0].stable_id(), "org.example.quuxpad", "{said}");
+        }
+    }
+
+    #[test]
+    fn an_app_name_is_found_however_it_is_spaced() {
+        let entries = [
+            app_entry_fixture("org.example.quuxpad", "QuuxPad", "", false, 0),
+            app_entry_fixture("org.example.other", "Other Pad", "", false, 0),
+            app_entry_fixture("org.example.go", "GoTo", "", false, 0),
+        ];
+        assert_eq!(exact_name_matches("open quux pad", &entries), ["org.example.quuxpad"]);
+        assert_eq!(exact_name_matches("open otherpad please", &entries), ["org.example.other"]);
+        assert!(exact_name_matches("go to the top", &entries).is_empty());
+        assert!(exact_name_matches("open the pad", &entries).is_empty());
+    }
+
+    #[test]
     fn exact_app_full_name_opens_stable_id_and_records_frecency() {
         let p = std::rc::Rc::new(Pretend {
             app_entries: RefCell::new(vec![
@@ -7559,12 +8108,191 @@ mod tests {
             ]),
             ..Default::default()
         });
-        let (m, _) = pretend(vec![]);
+        let (m, _) = pretend(vec!["click 006"]);
         let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
         assert_eq!(b.run(&Said::Text("Open Quuxpad.".into())), Outcome::Done);
         assert_eq!(p.did.borrow().clone(), vec![Act::Open("org.example.quuxpad".into())]);
-        assert!(p.events.borrow().iter().any(|(e, _)| e == "early_app_fast"));
         assert!(!p.events.borrow().iter().any(|(e, _)| e == "analysis"));
+    }
+
+    #[test]
+    fn two_apps_with_one_name_open_the_system_one_unless_the_other_is_in_use() {
+        let twin = |id: &str, source: &str, running: bool| {
+            let mut e = app_entry_fixture(id, "Quuxpad", "note editor", running, 0);
+            e.source = source.into();
+            e
+        };
+        let open = |entries: Vec<apps::AppEntry>| {
+            let p = std::rc::Rc::new(Pretend { responsive: true, app_entries: RefCell::new(entries), ..Default::default() });
+            let (m, _) = pretend(vec!["click 006"]);
+            let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+            let o = b.run(&Said::Text("Open Quuxpad.".into()));
+            let did = p.did.borrow().clone();
+            (o, did)
+        };
+        let (o, did) = open(vec![twin("wrapped.quuxpad", "user", false), twin("org.example.quuxpad", "system", false)]);
+        assert_eq!((o, did), (Outcome::Done, vec![Act::Open("org.example.quuxpad".into())]));
+        let (_, did) = open(vec![twin("wrapped.quuxpad", "user", true), twin("org.example.quuxpad", "system", false)]);
+        assert_eq!(did, vec![Act::Open("wrapped.quuxpad".into())]);
+        // Different apps named in one request are never swapped for each other.
+        let mut other = app_entry_fixture("org.example.other", "Otherpad", "", false, 0);
+        other.source = "system".into();
+        let all = vec![twin("org.example.quuxpad", "system", false), other];
+        let ids: Vec<String> = all.iter().map(|e| e.stable_id().to_string()).collect();
+        assert!(pick_same_named(&ids, &all, &BTreeMap::new()).is_none());
+    }
+
+    #[test]
+    fn a_live_desktop_asks_the_action_model_first_and_types_the_persons_own_words() {
+        let p = std::rc::Rc::new(Pretend { responsive: true, ..Default::default() });
+        let (m, _) = pretend(script(&["type 12 times 8"], &[r#"JSON:{"steps":["type 12 times 8"]}"#, "ROUTE:computer"]));
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        b.classifier = Some(AutoDecider::review_arc("content", "unknown"));
+        let _ = b.run(&Said::Text("type 12 times 8".into()));
+        assert_eq!(p.did.borrow().clone(), vec![Act::Type("12 times 8".into(), false)], "{:?}", p.events.borrow());
+        for asked in ["decision", "interruption"] {
+            assert!(!p.events.borrow().iter().any(|(e, _)| e == asked), "no extra question: {asked}");
+        }
+    }
+
+    #[test]
+    fn a_finished_sentence_that_sounds_unfinished_is_asked_again_with_a_full_stop() {
+        let p = std::rc::Rc::new(Pretend { responsive: true, ..Default::default() });
+        let (m, _) = pretend(script(&["wait", "type hello"], &[r#"JSON:{"steps":["type hello"]}"#, "ROUTE:computer"]));
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        b.classifier = Some(AutoDecider::arc("content", "plain_text"));
+        let _ = b.run(&Said::Text("type hello".into()));
+        assert_eq!(p.did.borrow().clone(), vec![Act::Type("hello".into(), false)], "{:?}", p.events.borrow());
+    }
+
+    /// A live desktop with one app and a model that answers these in turn.
+    fn live(plain: &[&'static str], json: &[&'static str]) -> (std::rc::Rc<Pretend>, Brain<std::rc::Rc<Pretend>, std::rc::Rc<Pretend>>) {
+        let p = std::rc::Rc::new(Pretend {
+            responsive: true,
+            app_entries: RefCell::new(vec![app_entry_fixture("org.example.quuxpad", "Quuxpad", "note editor", false, 0)]),
+            ..Default::default()
+        });
+        let (m, _) = pretend(script(plain, json));
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        b.classifier = Some(AutoDecider::arc("content", "plain_text"));
+        (p, b)
+    }
+
+    #[test]
+    fn one_sentence_with_many_steps_is_planned_and_done_in_order() {
+        let (p, mut b) = live(
+            &["click 006", "click 001", "click 001", "window left", "type =12*15\nkey enter"],
+            &[r#"JSON:{"steps":["open Quuxpad","press save","press save","put the window on the left","work out twelve times fifteen"]}"#],
+        );
+        let o = b.run(&Said::Text("Open Quuxpad, then press save, press save, then put the window on the left, then work out twelve times fifteen.".into()));
+        assert_eq!(o, Outcome::Done, "{:?}", p.events.borrow());
+        let did = p.did.borrow().clone();
+        assert_eq!(did.len(), 4, "{did:?}");
+        assert_eq!(did[0], Act::Open("org.example.quuxpad".into()));
+        assert_eq!(did[1], did[2], "said twice, done twice: {did:?}");
+        assert!(matches!(&did[3], Act::Window(_)), "{did:?}");
+        assert!(p.told.borrow().contains("180"), "{:?}", p.told.borrow());
+        let events = p.events.borrow();
+        let plan = events.iter().find(|(e, _)| e == "plan_steps").expect("a plan");
+        assert_eq!(plan.1["steps"].as_array().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn a_step_that_does_nothing_is_tried_once_more_and_then_ends_the_plan() {
+        let steps = r#"JSON:{"steps":["press save","press the purple elephant","put the window on the left"]}"#;
+        let request = "press save, press the purple elephant, then put the window on the left";
+        // The second step finds nothing the first time, and its button the second time.
+        let (p, mut b) = live(&["click 001", "click 099", "click 004", "window left"], &[steps]);
+        let _ = b.run(&Said::Text(request.into()));
+        let retried = p.events.borrow().iter().filter(|(e, _)| e == "step_retry").count();
+        assert_eq!(retried, 1, "{:?}", p.events.borrow());
+        // Never found: what was done is not repeated, and what comes after is left alone.
+        let (p, mut b) = live(&["click 001", "click 099", "click 099", "window left"], &[steps]);
+        assert_eq!(b.run(&Said::Text(request.into())), Outcome::Failed);
+        let did = p.did.borrow().clone();
+        assert_eq!(did.len(), 1, "{did:?}");
+    }
+
+    #[test]
+    fn a_button_with_another_name_is_found_before_the_picture_is_searched() {
+        let split = r#"ONLY:{"steps":["keep this"]}"#;
+        let (p, mut b) = live(&["look", "yes ~ 0.1", "yes ~ 0.1", split, "ONLY:click 003"], &[]);
+        assert_eq!(b.run(&Said::Text("keep this".into())), Outcome::Done, "{:?}", p.events.borrow());
+        let did = p.did.borrow().clone();
+        assert!(matches!(&did[..], [Act::Click(How::Click, Spot::Row(_))]), "{did:?}");
+        // Named, but it does not do what was said: nothing is pressed for it.
+        let (p, mut b) = live(&["look", "yes ~ 0.1", "no ~ 0.1", split, "ONLY:click 003"], &[]);
+        let _ = b.run(&Said::Text("keep this".into()));
+        assert!(!p.did.borrow().iter().any(|a| matches!(a, Act::Click(_, Spot::Row(_)))), "{:?}", p.did.borrow());
+        assert!(p.events.borrow().iter().any(|(e, d)| e == "named_otherwise" && d["fits"] == 0.0));
+    }
+
+    #[test]
+    fn a_remark_after_the_one_step_is_left_out() {
+        let (p, mut b) = live(&["click 006"], &[r#"JSON:{"steps":["open Quuxpad"]}"#]);
+        assert_eq!(b.run(&Said::Text("Open Quuxpad. I really like it.".into())), Outcome::Done);
+        assert_eq!(p.did.borrow().clone(), vec![Act::Open("org.example.quuxpad".into())]);
+    }
+
+    #[test]
+    fn blocked_typing_takes_the_keys_after_it_along() {
+        let p = std::rc::Rc::new(Pretend { responsive: true, ..Default::default() });
+        let (m, _) = pretend(script(&["type something nobody said\nkey enter"], &[]));
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        b.classifier = Some(AutoDecider::arc("content", "plain_text"));
+        let _ = b.run(&Said::Text("tidy this up a bit".into()));
+        assert!(!p.did.borrow().iter().any(|a| matches!(a, Act::Type(..) | Act::Key(..))), "{:?}", p.did.borrow());
+    }
+
+    #[test]
+    fn a_formula_outside_a_spreadsheet_is_worked_out_and_told() {
+        let p = std::rc::Rc::new(Pretend { responsive: true, ..Default::default() });
+        let (m, _) = pretend(script(&["type =509*100\nkey enter"], &[]));
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        assert_eq!(b.run(&Said::Text("what is 509 times 100".into())), Outcome::Done);
+        assert!(p.did.borrow().is_empty(), "{:?}", p.did.borrow());
+        assert!(p.told.borrow().contains("50,900"), "{:?}", p.told.borrow());
+    }
+
+    #[test]
+    fn a_sum_said_in_words_is_worked_out_from_the_digits() {
+        let p = std::rc::Rc::new(Pretend { responsive: true, in_digits: Some("What is 509 times 100?".into()), ..Default::default() });
+        // the model misreads the words, and reads the digits right
+        let (m, _) = pretend(script(&["type 5+9*100", "type =509*100\nkey enter"], &[]));
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        assert_eq!(b.run(&Said::Text("What is five hundred and nine times one hundred?".into())), Outcome::Done);
+        assert!(p.told.borrow().contains("50,900"), "{:?}", p.told.borrow());
+    }
+
+    #[test]
+    fn a_remark_among_the_steps_does_nothing_and_is_not_a_failure() {
+        let split = r#"ONLY:{"steps":["open Quuxpad","I really like numbers"]}"#;
+        let (p, mut b) = live(&["click 006", "look", "no ~ 0.1", split, "ONLY:click 003"], &[]);
+        assert_eq!(b.run(&Said::Text("Open Quuxpad. I really like numbers.".into())), Outcome::Done, "{:?}", p.events.borrow());
+        assert_eq!(p.did.borrow().clone(), vec![Act::Open("org.example.quuxpad".into())]);
+    }
+
+    #[test]
+    fn never_mind_right_after_cutting_in_does_nothing() {
+        let (p, mut b) = live(&["no ~ 0.1", "no ~ 0.1"], &[]);
+        b.cut = Some(("write a long story".into(), Instant::now()));
+        assert_eq!(b.run(&Said::Text("Never mind.".into())), Outcome::Done, "{:?}", p.events.borrow());
+        assert!(p.did.borrow().is_empty(), "{:?}", p.did.borrow());
+        assert!(!p.events.borrow().iter().any(|(e, _)| e == "tool_route" || e == "decision"));
+        assert!(p.events.borrow().iter().any(|(e, _)| e == "cancel_heard"));
+    }
+
+    #[test]
+    fn never_mind_when_nothing_runs_does_nothing() {
+        // look, then: a remark, nothing new, a remark
+        let (p, mut b) = live(&["look", "no ~ 0.1", "no ~ 0.1", "no ~ 0.1"], &[]);
+        assert_eq!(b.run(&Said::Text("Never mind.".into())), Outcome::Done, "{:?}", p.events.borrow());
+        assert!(p.did.borrow().is_empty(), "{:?}", p.did.borrow());
+        assert!(!p.events.borrow().iter().any(|(e, _)| e == "tool_route" || e == "decision"));
+        // talk that still wants an answer gets one
+        let (p, mut b) = live(&["look", "no ~ 0.1", "yes ~ 0.1"], &[]);
+        let _ = b.run(&Said::Text("How far is the moon?".into()));
+        assert!(p.events.borrow().iter().any(|(e, _)| e == "tool_route"));
     }
 
     #[test]

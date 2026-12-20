@@ -74,6 +74,9 @@ pub struct Screen {
     /// unsaved changes in the front window, as the host reports them
     /// (AXDocumentEdited on the Mac); wording is never consulted for this
     pub edited: bool,
+    /// a sheet or a modal dialog is in front, as the host reports it; never
+    /// guessed from wording
+    pub dialog: bool,
     pub items: Vec<Item>,
     /// "File > New Window"
     pub menus: Vec<String>,
@@ -176,9 +179,19 @@ pub fn app_rows(
 pub fn make_list(screen: &Screen) -> List {
     make_list_for(screen, "")
 }
-/// The list of what is on the screen. `_words` is kept for callers; menu
-/// ordering is the screen's own order, not chosen by word matching.
-pub fn make_list_for(screen: &Screen, _words: &str) -> List {
+/// Is this menu named in what was said? "Select all, then copy" names
+/// "Edit > Select All" and "Edit > Copy": its own words decide, no list.
+fn named(said: &[String], menu: &str) -> bool {
+    let name = words_of(menu.rsplit(" > ").next().unwrap_or(menu));
+    name.iter().map(|w| w.chars().count()).sum::<usize>() > 2 && name.iter().all(|w| said.contains(w))
+}
+fn words_of(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+/// The list of what is on the screen, in the screen's own order. There is
+/// room for some of the menus only; the ones that are named in `said` are
+/// always among them, or the model could not choose them.
+pub fn make_list_for(screen: &Screen, said: &str) -> List {
     let mut rows: Vec<Row> = Vec::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut add = |id: u64, role: &'static str, name: &str, value: &str| -> bool {
@@ -199,8 +212,13 @@ pub fn make_list_for(screen: &Screen, _words: &str) -> List {
         rows.push(Row { id, role, name, value: value.to_string(), same: 0 });
         true
     };
-    for m in screen.menus.iter().take(MOST_MENUS) {
-        add(0, "menu", &tidy(m), "");
+    let said = words_of(said);
+    let (mut menus, others): (Vec<usize>, Vec<usize>) = (0..screen.menus.len()).partition(|&i| named(&said, &screen.menus[i]));
+    menus.extend(others);
+    menus.truncate(MOST_MENUS);
+    menus.sort_unstable();
+    for i in menus {
+        add(0, "menu", &tidy(&screen.menus[i]), "");
     }
     let mut n = 0;
     for x in &screen.items {
@@ -561,7 +579,9 @@ mod tests {
         let l = make_list_for(&s, "Turn on the line numbers, please");
         assert_eq!(l.rows.len(), 16);
         assert_eq!(l.rows[0].name, "Edit > Thing 0");
-        assert!(!l.text.contains("Line Numbers"));
+        // a menu that is named has a place, after the ones before it on the screen
+        assert_eq!(l.rows[15].name, "View > Line Numbers");
+        assert!(!make_list_for(&s, "turn on the numbers").text.contains("Line Numbers"));
         assert_eq!(make_list_for(&s, "scroll down").text, make_list(&s).text);
     }
     #[test]

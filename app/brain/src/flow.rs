@@ -5,6 +5,9 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// How long a line may wait without news before it finishes by itself.
+const IDLE: Duration = Duration::from_secs(90);
+
 #[derive(Clone, Default)]
 pub struct Line(Arc<(Mutex<State>, Condvar)>);
 impl PartialEq for Line { fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) } }
@@ -16,6 +19,8 @@ struct State {
     over: bool,
     shown: bool,
     left: bool,
+    /// nobody takes steps from it any more
+    closed: bool,
 }
 #[derive(Debug, PartialEq)]
 pub enum Next {
@@ -28,16 +33,22 @@ impl Line {
         self.0.1.notify_all();
         r
     }
-    fn wait<T>(&self, alive: impl Fn() -> bool, mut f: impl FnMut(&mut State) -> Option<T>) -> Option<T> {
-        let (t, mut s) = (Instant::now(), self.0.0.lock().unwrap());
+    /// Blocks until `f` yields a value, the line is left or dead, or `idle`
+    /// of waiting without news has passed. Only time spent blocked here
+    /// counts: a step that is being executed is not waiting.
+    fn wait<T>(&self, alive: impl Fn() -> bool, idle: Duration, mut f: impl FnMut(&mut State) -> Option<T>) -> Option<T> {
+        let mut waited = Duration::ZERO;
+        let mut s = self.0.0.lock().unwrap();
         loop {
             if let Some(r) = f(&mut s) {
                 return Some(r);
             }
-            if !alive() || s.left || t.elapsed() > Duration::from_secs(90) {
+            if !alive() || s.left || waited >= idle {
                 return None;
             }
+            let since = Instant::now();
             s = self.0.1.wait_timeout(s, Duration::from_millis(20)).unwrap().0;
+            waited += since.elapsed();
         }
     }
     pub fn push(&self, step: String) {
@@ -46,11 +57,17 @@ impl Line {
     pub fn end(&self) {
         self.change(|s| s.over = true);
     }
+    /// The next step, in order. None once the line is over and drained, left,
+    /// or idle (no news) for `IDLE`. A step being executed does not count.
     pub fn next(&self, alive: impl Fn() -> bool) -> Option<Next> {
-        let t = Instant::now();
+        self.next_within(alive, IDLE)
+    }
+    fn next_within(&self, alive: impl Fn() -> bool, idle: Duration) -> Option<Next> {
+        let mut waited = Duration::ZERO;
         let mut s = self.0.0.lock().unwrap();
         loop {
             if s.left || !alive() {
+                s.closed = true;
                 return None;
             }
             if let Some(p) = s.all.get(s.next).cloned() {
@@ -58,11 +75,44 @@ impl Line {
                 s.next += 1;
                 return Some(Next::Step(i, p));
             }
-            if s.over || t.elapsed() > Duration::from_secs(90) {
+            if s.over || waited >= idle {
+                s.closed = true;
                 return None;
             }
+            let since = Instant::now();
             s = self.0.1.wait_timeout(s, Duration::from_millis(20)).unwrap().0;
+            waited += since.elapsed();
         }
+    }
+    /// The person goes on while this is still being done: open it to more
+    /// steps. False when it is over already; what comes is a request of its own.
+    pub fn rejoin(&self) -> bool {
+        self.change(|s| {
+            let open = !s.left && !s.closed;
+            if open {
+                s.over = false;
+            }
+            open
+        })
+    }
+    /// Is there another step? Waits while one may still be coming.
+    pub fn more(&self, alive: impl Fn() -> bool) -> bool {
+        let found = self.wait(alive, IDLE, |s| {
+            let next = s.next < s.all.len();
+            (next || s.over).then(|| {
+                s.closed |= !next;
+                next
+            })
+        });
+        found.unwrap_or_else(|| self.change(|s| {
+            s.closed = true;
+            false
+        }))
+    }
+    /// The step after the one being done, if it is known already.
+    pub fn upcoming(&self) -> Option<String> {
+        let s = self.0.0.lock().unwrap();
+        s.all.get(s.next).filter(|_| !s.left).cloned()
     }
     pub fn take(&self, step: &str) -> Option<usize> {
         self.change(|s| {
@@ -84,7 +134,7 @@ impl Line {
         (s.over && !s.left && s.all.len() == 1 && s.next == 0).then(|| s.all[0].clone())
     }
     pub fn until_over(&self, alive: impl Fn() -> bool) {
-        self.wait(alive, |s| (s.over || s.left).then_some(()));
+        self.wait(alive, IDLE, |s| (s.over || s.left).then_some(()));
     }
     pub fn leave(&self) {
         self.change(|s| (s.left, s.shown) = (true, false));
@@ -212,6 +262,51 @@ mod tests {
         assert_eq!(l.next(|| true), Some(Next::Step(1, "save it".into())));
         assert_eq!(l.next(|| true), None);
         assert_eq!(l.all(), ["open notes", "save it"]);
+    }
+    #[test]
+    fn a_line_opens_again_only_while_it_is_being_done() {
+        let l = Line::default();
+        l.push("open notes".into());
+        l.end();
+        assert_eq!(l.next(|| true), Some(Next::Step(0, "open notes".into())));
+        assert!(l.rejoin());
+        l.push("save it".into());
+        l.end();
+        assert_eq!(l.next(|| true), Some(Next::Step(1, "save it".into())));
+        assert_eq!(l.next(|| true), None);
+        assert!(!l.rejoin(), "nobody would do what is added now");
+        let left = Line::default();
+        left.leave();
+        assert!(!left.rejoin());
+        let one = Line::default();
+        one.push("save it".into());
+        one.end();
+        one.take("save it");
+        assert!(!one.more(|| true) && !one.rejoin());
+    }
+    #[test]
+    fn idle_budget_is_spent_only_while_waiting_for_news() {
+        let l = Line::default();
+        l.push("open notes".into());
+        assert_eq!(l.next_within(|| true, Duration::from_millis(40)), Some(Next::Step(0, "open notes".into())));
+        // Executing the step takes longer than the budget, but that is not waiting:
+        // the next step pushed afterwards is still delivered.
+        std::thread::sleep(Duration::from_millis(80));
+        l.push("save it".into());
+        assert_eq!(l.next_within(|| true, Duration::from_millis(40)), Some(Next::Step(1, "save it".into())));
+        // Waiting without news and without an end finishes after the budget.
+        let t = Instant::now();
+        assert_eq!(l.next_within(|| true, Duration::from_millis(40)), None);
+        assert!(t.elapsed() >= Duration::from_millis(40));
+    }
+    #[test]
+    fn news_during_the_wait_delivers_the_step() {
+        let l = Line::default();
+        let waiting = l.clone();
+        let t = std::thread::spawn(move || waiting.next_within(|| true, Duration::from_millis(2000)));
+        std::thread::sleep(Duration::from_millis(30));
+        l.push("late step".into());
+        assert_eq!(t.join().unwrap(), Some(Next::Step(0, "late step".into())));
     }
     #[test]
     fn leaving_a_line_wakes_a_waiting_step_and_drops_pending_ones() {

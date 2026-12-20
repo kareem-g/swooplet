@@ -185,6 +185,17 @@ pub fn is_sum(t: &str) -> bool {
         && sum(t).is_some()
 }
 
+/// "=509*100", written the way a spreadsheet formula starts. The "=" already
+/// says that it is a sum, so "=24/7" counts too.
+pub fn formula(text: &str) -> Option<(String, String)> {
+    let expr = text.trim().strip_prefix('=')?;
+    let spaced: String = expr
+        .chars()
+        .flat_map(|c| if matches!(c, '-' | '/') { vec![' ', c, ' '] } else { vec![c] })
+        .collect();
+    sum(&spaced)
+}
+
 /// "509 * 100" gives the sum as understood and its result.
 /// None when the text is not a plain symbolic expression.
 pub fn sum(expr: &str) -> Option<(String, String)> {
@@ -229,6 +240,15 @@ pub fn sum(expr: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn formulas_are_worked_out() {
+        assert_eq!(formula("=509*100").unwrap().1, "50,900");
+        assert_eq!(formula("= 24/6").unwrap().1, "4");
+        assert_eq!(formula("=12-5").unwrap().1, "7");
+        assert!(formula("509*100").is_none());
+        assert!(formula("=SUM(A1:A4)").is_none());
+        assert!(formula("=A1+2").is_none());
+    }
     #[test]
     fn plain_symbolic_sums() {
         assert!(is_sum("12+30") && is_sum("4 \u{d7} (2 + 1)"));

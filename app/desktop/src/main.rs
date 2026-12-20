@@ -85,8 +85,8 @@ enum Talking {
     NotDone((u64, usize)),
     /// our own voice, a cough or a filler was heard while speaking, not a request
     Resume,
-    /// steps the extraction found in the words so far, already judged whole
-    Extracted { key: (u64, usize), steps: Vec<String> },
+    /// steps the extraction found in `text`, the words it read
+    Extracted { key: (u64, usize), text: String, steps: Vec<String> },
     /// the steps left once the sentence ended, for its streaming line
     Final { key: (u64, usize), steps: Vec<String> },
     /// the judge's answer: do the words spoken since the line began cancel it
@@ -2117,11 +2117,19 @@ impl Cursor {
 /// is said. A repeated step ("press one, press one") is two steps; a step
 /// before the cursor is never found again.
 fn fresh_steps(cursor: &Cursor, words: &[String], steps: &[String]) -> Vec<(String, Span)> {
+    steps_of(cursor, words, steps, MIN_STEP_WORDS)
+}
+/// As `fresh_steps`, once the sentence is over: one word can be a step then
+/// ("..., save"), since nothing more can follow it.
+fn last_steps(cursor: &Cursor, words: &[String], steps: &[String]) -> Vec<(String, Span)> {
+    steps_of(cursor, words, steps, 1)
+}
+fn steps_of(cursor: &Cursor, words: &[String], steps: &[String], least: usize) -> Vec<(String, Span)> {
     let mut from = cursor.end;
     let mut out = Vec::new();
     for step in steps {
         let phrase = speech_words(step);
-        if phrase.len() < MIN_STEP_WORDS {
+        if phrase.len() < least {
             continue;
         }
         if let Some(span) = locate(words, &phrase, from) {
@@ -2135,6 +2143,13 @@ fn fresh_steps(cursor: &Cursor, words: &[String], steps: &[String]) -> Vec<(Stri
 /// A step may start once the person went on past it, or the words held still.
 fn settled(span: Span, words: usize, still: Duration) -> bool {
     span.end < words || still >= SETTLE
+}
+
+/// The steps that were followed by more words when they were found. One at the
+/// very end may have been cut off ("type hello" of "type hello world"), so once
+/// more words arrive it has to be found again in the newer transcript.
+fn whole_steps(cursor: &Cursor, words: &[String], steps: &[String]) -> Vec<String> {
+    fresh_steps(cursor, words, steps).into_iter().filter(|(_, span)| span.end < words.len()).map(|(step, _)| step).collect()
 }
 
 /// How many of the located steps, from the first, may start now.
@@ -2250,7 +2265,7 @@ fn judged(app: &AppHandle, first: &Judge, ask: impl Fn(&dyn swooplet_brain::deci
 }
 
 const PARTIAL_START_SYSTEM: &str = "A person is still speaking a computer request. You get the instructions already started and the words not started yet. Return JSON {\"steps\": [string]}: each complete computer instruction in those words that is clearly finished, in order, copied word for word, at least two words. Only requests to operate the computer or browser. Skip chatter, unfinished trailing words and anything already started. Return an empty list when nothing is complete.";
-const PARTIAL_REMAIN_SYSTEM: &str = "A person finished speaking a computer request. You get the instructions already started and the words not started yet. Return JSON {\"steps\": [string]}: every remaining computer instruction in those words, in order, copied word for word, at least two words. Only requests to operate the computer or browser; skip chatter and remarks about the person. Return an empty list when there is none.";
+const PARTIAL_REMAIN_SYSTEM: &str = "A person finished speaking a computer request. You get the instructions already started and the words not started yet. Return JSON {\"steps\": [string]}: every remaining computer instruction in those words, in order, copied word for word. Only requests to operate the computer or browser; skip chatter and remarks about the person. Return an empty list when there is none.";
 
 /// Model extraction of steps from the words after the cursor. The model only
 /// proposes; `fresh_steps` keeps only phrases that were really said.
@@ -2291,20 +2306,23 @@ fn extract(app: &AppHandle, job: &Extract) -> Vec<String> {
             }
         }
         let steps = partial_steps(&mind, &rest, &job.started, PARTIAL_REMAIN_SYSTEM, "partial_remain", 96);
-        return fresh_steps(&job.cursor, &words, &steps).into_iter().map(|(step, _)| step).collect();
+        return last_steps(&job.cursor, &words, &steps).into_iter().map(|(step, _)| step).collect();
     }
     let steps = partial_steps(&mind, &rest, &job.started, PARTIAL_START_SYSTEM, "partial_start", 64);
     let located = fresh_steps(&job.cursor, &words, &steps);
-    // Without any decider the settle gate alone decides.
-    let Some(first) = configured_or_builtin_decider(app) else {
-        return located.into_iter().map(|(step, _)| step).collect();
-    };
+    // A step the person went on from is whole. Only one at the very end may be
+    // cut off, so that one is judged; if it is held back, the next words or the
+    // final pause start it.
+    let decider = configured_or_builtin_decider(app);
     located
         .into_iter()
-        .filter_map(|(step, _)| {
-            let p = judged(app, &first, |d| judge::step_ready(d, &job.text, &step, &stop))?;
-            (p >= judge::READY).then_some(step)
+        .filter(|(step, span)| {
+            span.end < words.len()
+                || decider.as_ref().is_some_and(|first| {
+                    judged(app, first, |d| judge::step_ready(d, &job.text, step, &stop)).is_some_and(|p| p >= judge::READY)
+                })
         })
+        .map(|(step, _)| step)
         .collect()
 }
 
@@ -2456,7 +2474,7 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
         std::thread::spawn(move || {
             while let Some(job) = slot.take() {
                 let steps = extract(&app2, &job);
-                let _ = talk.send(if job.last { Talking::Final { key: job.key, steps } } else { Talking::Extracted { key: job.key, steps } });
+                let _ = talk.send(if job.last { Talking::Final { key: job.key, steps } } else { Talking::Extracted { key: job.key, text: job.text, steps } });
             }
         });
     }
@@ -2497,12 +2515,12 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
                 s.stopper.go_on();
             }
             Talking::NotDone(key) => t.not_done(key),
-            Talking::Extracted { key, steps } => {
+            Talking::Extracted { key, text, steps } => {
                 let Some(p) = partial.as_mut() else { continue };
                 if p.key != key || p.handled {
                     continue;
                 }
-                p.waiting.extend(steps);
+                p.waiting = if text == p.latest { steps } else { whole_steps(&p.cursor, &speech_words(&text), &steps) };
                 advance(&app, p, &mut t, false);
             }
             Talking::Cancel { key, cancel } => {
@@ -2527,7 +2545,7 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
                 t.handled(key);
                 let words = speech_words(&p.latest);
                 let cursor = p.cursor.realign(&words).0;
-                let fresh: Vec<String> = fresh_steps(&cursor, &words, &steps).into_iter().map(|(step, _)| step).collect();
+                let fresh: Vec<String> = last_steps(&cursor, &words, &steps).into_iter().map(|(step, _)| step).collect();
                 p.waiting.clear();
                 if fresh.is_empty() {
                     trace::emit("partial_sentence_end", json!({"steps": p.started, "stopped": p.stopped}));
@@ -2565,6 +2583,7 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
                     s.stopper.go_on();
                 }
                 if p.latest != words {
+                    p.waiting = whole_steps(&p.cursor, &speech_words(&p.latest), &p.waiting);
                     p.latest = words;
                     p.changed_at = Instant::now();
                     trace::emit("voice_partial", json!({"text": p.latest}));
@@ -3717,6 +3736,24 @@ mod tests {
         let located = vec![("open chess".to_string(), Span { start: 0, end: 2 }), ("press one".to_string(), Span { start: 2, end: 3 })];
         assert_eq!(ready_count(&located, 3, Duration::ZERO), 1, "steps start in order");
         assert_eq!(ready_count(&located, 3, SETTLE), 2);
+    }
+    #[test]
+    fn a_step_at_the_end_is_found_again_once_more_words_arrive() {
+        let start = Cursor::default();
+        let found = ["open the editor".to_string(), "type hello".to_string()];
+        let heard = speech_words("open the editor and type hello");
+        // "world" follows: what was last when it was found may have been cut off.
+        assert_eq!(whole_steps(&start, &heard, &found), vec!["open the editor".to_string()]);
+        let heard = speech_words("open the editor and type hello world and");
+        let found = ["open the editor".to_string(), "type hello world".to_string()];
+        assert_eq!(whole_steps(&start, &heard, &found).len(), 2);
+    }
+    #[test]
+    fn one_word_is_a_step_only_once_the_sentence_is_over() {
+        let words = speech_words("type hello and save");
+        let cursor = Cursor::advanced(&words, 2);
+        assert!(fresh_steps(&cursor, &words, &["save".to_string()]).is_empty());
+        assert_eq!(last_steps(&cursor, &words, &["save".to_string()]).len(), 1);
     }
     #[test]
     fn rest_of_starts_at_the_first_word_not_started() {

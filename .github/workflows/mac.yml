@@ -14,6 +14,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
+      - name: The drag and long-task set checks itself (nothing on the screen)
+        run: python3 app/desktop/mac_bench.py --mock
       - name: Engine
         run: |
           curl -fsSL --retry 8 --retry-all-errors -o engine.tgz "https://github.com/ggml-org/llama.cpp/releases/download/$ENGINE_VERSION/llama-$ENGINE_VERSION-bin-macos-arm64.tar.gz"

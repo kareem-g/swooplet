@@ -209,6 +209,17 @@ pub fn last_word_is_kind(m: &crate::net::Model, name: &str, stop: &Stopper) -> O
     };
     Some((first(short, name)? - first(name, short)?) / 2.0 > -1.1)
 }
+/// Right after an answer comes another question. Does it go on with that
+/// answer ("and who wrote it?"), or is it a new one, about what is on the
+/// screen now ("what does this text say?")? The small model repeats an earlier
+/// answer whenever it is shown one, so it must only see it for the first kind.
+/// The limit is where neither is likelier; it has not been measured yet.
+pub fn goes_on(m: &crate::net::Model, asked: &str, answered: &str, said: &str, stop: &Stopper) -> Option<bool> {
+    let safe = crate::words::safe;
+    let answered: String = answered.chars().take(400).collect();
+    let known = format!("Before, the person asked: {}\nThe computer answered: {}\n\n", safe(asked), safe(&answered));
+    Some(rather_when(m, &known, said, "Say more about the earlier answer", "Look at the screen and answer from that", false, stop)? > 0.0)
+}
 fn own_yes(m: &crate::net::Model, question: &str, stop: &Stopper) -> Option<f64> {
     let ask = format!("<|im_start|>system\nYou answer yes or no.<|im_end|>\n<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n");
     crate::decide::yes_of(&m.first_logits(&ask, stop).ok()?)

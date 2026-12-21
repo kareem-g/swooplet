@@ -16,6 +16,7 @@ pub mod grid;
 pub mod guard;
 pub mod ink;
 pub mod memory;
+pub mod menus;
 pub mod mind;
 pub mod net;
 pub mod perception;

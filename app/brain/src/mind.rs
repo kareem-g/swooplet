@@ -530,7 +530,7 @@ impl Mind {
                 // ("tell", "next", "wait") on a picture. The chat-completions
                 // image path answers in words.
                 let q = if a.words.trim().is_empty() { "What do you see in this image?" } else { a.words.trim() };
-                let old = before.map(|(q, a)| format!("Just before, the person asked: {q}\nYou answered: {a}\n\n")).unwrap_or_default();
+                let old = before.map(|(q, a)| format!("Just before, the person asked: {q}\nYou answered: {a}\nThe screenshot shows the screen as it is now.\n\n")).unwrap_or_default();
                 let where_ = front.map(|(app, title)| format!(" (front window: {app} — {title})")).unwrap_or_default();
                 let system = format!("You are a helpful assistant looking at a screenshot. {old}Answer the question in one or two short sentences.");
                 let messages = vec![
@@ -546,7 +546,7 @@ impl Mind {
                 Ok(())
             }
             Mind::Provider(p) => {
-                let old = before.map(|(q, a)| format!("Just before, the person asked: {q}\nYou answered: {a}\n\nNow they ask: ")).unwrap_or_default();
+                let old = before.map(|(q, a)| format!("Just before, the person asked: {q}\nYou answered: {a}\n\nThe picture shows the screen as it is now. Use the earlier answer only if they go on with it. Now they ask: ")).unwrap_or_default();
                 let where_ = front.map(|(app, title)| format!("Front app: {app} — {title}\n")).unwrap_or_default();
                 p.chat(TELLER, &format!("{where_}{old}{}", known(a)?), Some(&picture), 700, stop, piece)
             }

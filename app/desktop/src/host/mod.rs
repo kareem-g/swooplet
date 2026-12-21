@@ -110,6 +110,9 @@ impl Host for Computer {
     fn screen(&self) -> Option<Screen> {
         self.native.screen()
     }
+    fn menus(&self) -> Option<Vec<String>> {
+        self.native.menus()
+    }
     fn shot(&self, part: Option<[f64; 4]>, w: u32, h: u32) -> Result<String, String> {
         self.native.shot(part, w, h)
     }

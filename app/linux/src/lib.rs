@@ -26,8 +26,9 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 use swooplet_brain::apps::AppEntry;
 use swooplet_brain::ears::base64;
+use swooplet_brain::menus::Walk;
 use swooplet_brain::run::{Act, Rect, Spot};
-use swooplet_brain::words::{How, Item, Row, Screen, tidy};
+use swooplet_brain::words::{How, Item, Row, Screen, menu_name};
 use x::X;
 pub use x::{Seen, seen};
 
@@ -197,7 +198,7 @@ struct Menus {
     of: Node,
     bars: Vec<Node>,
     at: Instant,
-    all: Vec<(String, Node)>,
+    walk: Walk<Node>,
 }
 /// Working beside the person, who goes on using the computer.
 #[derive(Default)]
@@ -826,10 +827,21 @@ impl Linux {
         }
         let mut menus = self.menus.borrow_mut();
         if menus.as_ref().is_none_or(|m| m.of != window || m.at.elapsed() > Duration::from_secs(20)) {
-            *menus = Some(Menus { of: window, at: Instant::now(), all: ax.menus(&bars), bars });
+            *menus = Some(Menus { of: window, at: Instant::now(), walk: ax.menu_titles(&bars), bars });
         }
-        s.menus = menus.iter().flat_map(|m| m.all.iter().map(|x| x.0.clone())).collect();
+        if let Some(m) = menus.as_mut() {
+            ax.menus(&mut m.walk, Instant::now() + Duration::from_millis(400));
+            s.menus = m.walk.found.iter().map(|x| x.0.clone()).collect();
+        }
         Some(s)
+    }
+    /// All menu items of the window in front: what `screen` had no time for is read now.
+    pub fn menus(&self) -> Option<Vec<String>> {
+        let ax = self.ax.borrow();
+        let mut menus = self.menus.borrow_mut();
+        let m = menus.as_mut()?;
+        ax.as_ref().ok()?.menus(&mut m.walk, Instant::now() + Duration::from_millis(1500));
+        Some(m.walk.found.iter().map(|x| x.0.clone()).collect())
     }
     fn node(&self, id: u64) -> Option<(Node, Option<Rect>)> {
         self.places.borrow().get((id as usize).checked_sub(1)?).cloned()
@@ -1276,7 +1288,7 @@ impl Linux {
             }
             Act::Menu(path) => {
                 let ax = ax.ok_or("I can't read the menus right now")?;
-                let n = self.menus.borrow().as_ref().and_then(|m| m.all.iter().find(|x| tidy(&x.0) == *path).map(|x| x.1.clone()));
+                let n = self.menus.borrow().as_ref().and_then(|m| m.walk.found.iter().find(|x| menu_name(&x.0) == *path).map(|x| x.1.clone()));
                 let ok = ax.press(&n.ok_or("That menu is gone")?, false);
                 *self.menus.borrow_mut() = None; // its names and what is greyed out may change
                 if ok { Ok(()) } else { Err("The menu did not open".into()) }
@@ -1447,7 +1459,7 @@ impl Linux {
         match a {
             Act::Open(name) => self.open_beside_wayland(ax, name),
             Act::Menu(path) => {
-                let n = self.menus.borrow().as_ref().and_then(|m| m.all.iter().find(|x| tidy(&x.0) == *path).map(|x| x.1.clone()));
+                let n = self.menus.borrow().as_ref().and_then(|m| m.walk.found.iter().find(|x| menu_name(&x.0) == *path).map(|x| x.1.clone()));
                 let ok = ax.press(&n.ok_or("That menu is gone")?, false);
                 *self.menus.borrow_mut() = None;
                 if ok { Ok(()) } else { Err("The menu did not open".into()) }
@@ -1614,7 +1626,7 @@ impl Linux {
         let window = self.target_window();
         let press_named = |names: &[&str]| window.as_ref().and_then(|w| ax.find_named(w, names)).is_some_and(|n| ax.press(&n, false));
         let menu = |path: &str| {
-            let n = self.menus.borrow().as_ref().and_then(|m| m.all.iter().find(|x| tidy(&x.0) == path).map(|x| x.1.clone()));
+            let n = self.menus.borrow().as_ref().and_then(|m| m.walk.found.iter().find(|x| menu_name(&x.0) == path).map(|x| x.1.clone()));
             n.is_some_and(|n| ax.press(&n, false))
         };
         match k {

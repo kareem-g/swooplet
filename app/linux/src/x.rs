@@ -1,11 +1,17 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: 2026 kareem-g
+// SPDX-License-Identifier: Apache-2.0 AND PolyForm-Noncommercial-1.0.0
 //! X11: mouse, keyboard, windows and pictures of the screen. Needs no permission.
+//! Desktop geometry/transforms, cursor-composited capture, topmost-window
+//! checks and held-input cleanup follow NVIDIA NOCA's Linux visual adapter
+//! (controllers/computer_controller/platforms/linux/{x11,visual}.py).
 use crate::keys;
 use crate::picture::Picture;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use swooplet_brain::run::Rect;
 use x11rb::connection::Connection;
 use x11rb::protocol::composite::ConnectionExt as _;
@@ -14,13 +20,14 @@ use x11rb::protocol::xinput::{self, ChangeMode, ConnectionExt as _, HierarchyCha
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{self, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask, CreateWindowAux, ImageFormat, InputFocus, KeyButMask, MapState, ModMask, NotifyDetail, NotifyMode, PropMode, Window, WindowClass};
+use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
-        _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST_STACKING, _NET_WM_PID, _NET_WM_NAME, _NET_WM_STATE, _NET_WM_STATE_MAXIMIZED_VERT, _NET_WM_STATE_MAXIMIZED_HORZ, _NET_CLOSE_WINDOW,
+        _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST_STACKING, _NET_WM_PID, _NET_WM_NAME, _NET_WM_STATE, _NET_WM_STATE_MAXIMIZED_VERT, _NET_WM_STATE_MAXIMIZED_HORZ, _NET_WM_STATE_HIDDEN, _NET_CLOSE_WINDOW,
         _NET_MOVERESIZE_WINDOW, _NET_WORKAREA, _NET_FRAME_EXTENTS, _GTK_FRAME_EXTENTS, WM_CHANGE_STATE, _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_DOCK, _NET_WM_WINDOW_TYPE_DESKTOP, _NET_WM_USER_TIME, _NET_WM_USER_TIME_WINDOW, _SWOOPLET_CLOCK,
     }
 }
@@ -185,6 +192,9 @@ pub struct X {
     xkb: bool,
     /// its own line, and a window that nobody sees: only for asking what time it is
     clock: Option<(RustConnection, Window)>,
+    /// buttons and key codes this connection pressed and has not released yet
+    held_buttons: RefCell<Vec<u8>>,
+    held_keys: RefCell<Vec<u8>>,
 }
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 fn say<T>(r: R<T>) -> Result<T, String> {
@@ -198,6 +208,63 @@ fn clock() -> R<(RustConnection, Window)> {
     c.create_window(0, w, root, -9, -9, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE))?.check()?;
     Ok((c, w))
 }
+/// Turns RandR monitors (raw root coordinates) into primary-relative desktop
+/// geometry. An output left of or above the primary gets a negative origin;
+/// the primary display becomes (0, 0, w, h).
+fn desktop_geometry(raw: &[(String, bool, f64, f64, f64, f64)], root_w: f64, root_h: f64) -> ScreenGeometry {
+    let primary_idx = raw.iter().position(|m| m.1).unwrap_or(0);
+    let (px, py) = (raw[primary_idx].2, raw[primary_idx].3);
+    let displays: Vec<Display> = raw
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _, x, y, w, h))| Display {
+            name: name.clone(),
+            bounds: Rect { x: x - px, y: y - py, w: *w, h: *h },
+            primary: i == primary_idx,
+        })
+        .collect();
+    let left = displays.iter().map(|d| d.bounds.x).fold(f64::INFINITY, f64::min);
+    let top = displays.iter().map(|d| d.bounds.y).fold(f64::INFINITY, f64::min);
+    let right = displays.iter().map(|d| d.bounds.x + d.bounds.w).fold(f64::NEG_INFINITY, f64::max);
+    let bottom = displays.iter().map(|d| d.bounds.y + d.bounds.h).fold(f64::NEG_INFINITY, f64::max);
+    let (pw, ph) = (raw[primary_idx].4, raw[primary_idx].5);
+    ScreenGeometry {
+        primary: Rect { x: 0.0, y: 0.0, w: pw, h: ph },
+        displays,
+        virtual_bounds: Rect { x: left, y: top, w: right - left, h: bottom - top },
+        root_bounds: Rect { x: -px, y: -py, w: root_w, h: root_h },
+        primary_origin: (px, py),
+    }
+}
+/// One physical display in primary-relative desktop coordinates. An output
+/// left of or above the primary display has a negative origin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Display {
+    pub name: String,
+    pub bounds: Rect,
+    pub primary: bool,
+}
+/// RandR geometry mapped into NOCA's desktop coordinates: (0, 0) is the
+/// primary display's top-left; raw root coordinates stay internal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScreenGeometry {
+    /// primary display bounds in desktop coordinates: always (0, 0, w, h)
+    pub primary: Rect,
+    pub displays: Vec<Display>,
+    pub virtual_bounds: Rect,
+    /// the whole X root in desktop coordinates (may start negative)
+    pub root_bounds: Rect,
+    /// raw root coordinate of the primary display's top-left
+    pub primary_origin: (f64, f64),
+}
+impl ScreenGeometry {
+    pub fn root_to_desktop(&self, x: f64, y: f64) -> (f64, f64) {
+        (x - self.primary_origin.0, y - self.primary_origin.1)
+    }
+    pub fn desktop_to_root(&self, x: f64, y: f64) -> (f64, f64) {
+        (x + self.primary_origin.0, y + self.primary_origin.1)
+    }
+}
 impl X {
     pub fn new() -> Result<X, String> {
         say((|| {
@@ -206,7 +273,7 @@ impl X {
             let a = Atoms::new(&c)?.reply()?;
             c.xtest_get_version(2, 2)?.reply()?;
             let xkb = c.xkb_use_extension(1, 0)?.reply().is_ok_and(|r| r.supported);
-            let x = X { c, second: RefCell::default(), beside: Cell::new(false), root, a, keys: RefCell::default(), xkb, clock: clock().ok() };
+            let x = X { c, second: RefCell::default(), beside: Cell::new(false), root, a, keys: RefCell::default(), xkb, clock: clock().ok(), held_buttons: RefCell::default(), held_keys: RefCell::default() };
             x.learn_keys()?;
             Ok(x)
         })())
@@ -223,26 +290,80 @@ impl X {
 
     // ---------- windows ----------
 
-    /// The main screen.
+    /// RandR monitor geometry in primary-relative desktop coordinates,
+    /// including displays with a negative origin left of or above the primary.
+    pub fn geometry(&self) -> ScreenGeometry {
+        let root = self.c.setup().roots[0].clone();
+        let (root_w, root_h) = (root.width_in_pixels as f64, root.height_in_pixels as f64);
+        let fallback = || ScreenGeometry {
+            primary: Rect { x: 0.0, y: 0.0, w: root_w, h: root_h },
+            displays: vec![Display { name: "screen".into(), bounds: Rect { x: 0.0, y: 0.0, w: root_w, h: root_h }, primary: true }],
+            virtual_bounds: Rect { x: 0.0, y: 0.0, w: root_w, h: root_h },
+            root_bounds: Rect { x: 0.0, y: 0.0, w: root_w, h: root_h },
+            primary_origin: (0.0, 0.0),
+        };
+        let Ok(cookie) = self.c.randr_get_monitors(self.root, true) else { return fallback() };
+        let Ok(reply) = cookie.reply() else { return fallback() };
+        let raw: Vec<(String, bool, f64, f64, f64, f64)> = reply
+            .monitors
+            .iter()
+            .filter(|m| m.width > 0 && m.height > 0)
+            .enumerate()
+            .map(|(i, m)| {
+                let name = self.c.get_atom_name(m.name).ok().and_then(|c| c.reply().ok()).map(|r| String::from_utf8_lossy(&r.name).into_owned()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| format!("display-{i}"));
+                (name, m.primary, m.x as f64, m.y as f64, m.width as f64, m.height as f64)
+            })
+            .collect();
+        if raw.is_empty() {
+            return fallback();
+        }
+        desktop_geometry(&raw, root_w, root_h)
+    }
+    /// The primary display, in desktop coordinates.
     pub fn area(&self) -> Rect {
-        let r: R<Rect> = (|| {
-            let m = self.c.randr_get_monitors(self.root, true)?.reply()?.monitors;
-            let m = m.iter().find(|m| m.primary).or(m.first()).ok_or("no screen")?;
-            Ok(Rect { x: m.x.into(), y: m.y.into(), w: m.width.into(), h: m.height.into() })
-        })();
-        r.unwrap_or_else(|_| {
-            let s = &self.c.setup().roots[0];
-            Rect { x: 0.0, y: 0.0, w: s.width_in_pixels.into(), h: s.height_in_pixels.into() }
-        })
+        self.geometry().primary
+    }
+    /// Every display the desktop reports, primary flag and negative origins included.
+    pub fn displays(&self) -> Vec<Display> {
+        self.geometry().displays
     }
     /// The window the desktop says has the keyboard, also when it is Swooplet's own.
     pub fn active(&self) -> Option<Window> {
         self.numbers(self.root, self.a._NET_ACTIVE_WINDOW).into_iter().next().filter(|w| *w != 0)
     }
+    /// The client window that really owns X input focus: climb parents until
+    /// reaching a window in the EWMH client list, like NOCA's focus preflight.
+    pub fn focus_owner(&self) -> Option<Window> {
+        let focus = self.c.get_input_focus().ok()?.reply().ok()?.focus;
+        let clients = self.numbers(self.root, self.a._NET_CLIENT_LIST_STACKING);
+        let mut w = focus;
+        let mut seen = Vec::new();
+        while w != 0 && w != self.root && !seen.contains(&w) {
+            if clients.contains(&w) {
+                return Some(w);
+            }
+            seen.push(w);
+            let parent = self.c.query_tree(w).ok()?.reply().ok()?.parent;
+            if parent == w {
+                break;
+            }
+            w = parent;
+        }
+        None
+    }
     /// The window in front, if it belongs to another program.
     pub fn front(&self) -> Option<Window> {
         let w = self.active()?;
         (self.pid(w) != Some(std::process::id())).then_some(w)
+    }
+    /// A window that is active, owns focus, is mapped and not minimized.
+    pub fn focused_window(&self) -> Option<Window> {
+        let active = self.active()?;
+        if self.focus_owner() != Some(active) || self.pid(active) == Some(std::process::id()) {
+            return None;
+        }
+        let viewable = self.c.get_window_attributes(active).ok()?.reply().ok().is_some_and(|a| a.map_state == MapState::VIEWABLE);
+        (viewable && !self.is_hidden(active)).then_some(active)
     }
     /// All windows of other programs, the topmost one last. Panels and the desktop are not windows to work in.
     pub fn windows(&self) -> Vec<Window> {
@@ -269,26 +390,52 @@ impl X {
         }
         None
     }
-    /// Is another program's window in the way at this place?
-    pub fn covered(&self, w: Window, x: f64, y: f64) -> bool {
-        let Some(top) = self.c.translate_coordinates(self.root, self.root, x as i16, y as i16).ok().and_then(|r| r.reply().ok()).map(|r| r.child) else { return true };
-        if self.frame(w) == Some(top) {
-            return false;
+    fn is_viewable(&self, w: Window) -> bool {
+        self.c.get_window_attributes(w).ok().and_then(|c| c.reply().ok()).is_some_and(|a| a.map_state == MapState::VIEWABLE)
+    }
+    fn is_hidden(&self, w: Window) -> bool {
+        self.numbers(w, self.a._NET_WM_STATE).contains(&self.a._NET_WM_STATE_HIDDEN)
+    }
+    /// NOCA client bounds in desktop coordinates, without shadow/decorations.
+    fn client_rect(&self, w: Window) -> Option<Rect> {
+        let g = self.c.get_geometry(w).ok()?.reply().ok()?;
+        let at = self.c.translate_coordinates(w, self.root, 0, 0).ok()?.reply().ok()?;
+        let geo = self.geometry();
+        let (x, y) = geo.root_to_desktop(at.dst_x as f64, at.dst_y as f64);
+        Some(Rect { x, y, w: g.width as f64, h: g.height as f64 })
+    }
+    /// The topmost visible, non-minimized window at a desktop point, resolved
+    /// from EWMH stacking order instead of hit-testing one child window.
+    pub fn top_at(&self, x: f64, y: f64) -> Option<Window> {
+        for w in self.windows().into_iter().rev() {
+            if !self.is_viewable(w) || self.is_hidden(w) {
+                continue;
+            }
+            if let Some(r) = self.client_rect(w) {
+                if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h {
+                    return Some(w);
+                }
+            }
         }
-        // menus and other small things have no frame: they belong to the window that opened them
-        top == 0 || self.windows().into_iter().any(|o| o != w && self.frame(o) == Some(top) && self.pid(o) != self.pid(w))
+        None
+    }
+    /// Is another program's window really on top at this place (desktop coords)?
+    pub fn covered(&self, w: Window, x: f64, y: f64) -> bool {
+        self.top_at(x, y).is_some_and(|top| top != w)
     }
     /// The process that a window belongs to.
     pub fn pid(&self, w: Window) -> Option<u32> {
         self.numbers(w, self.a._NET_WM_PID).first().copied()
     }
-    /// Where the visible window begins, without its shadow.
+    /// Where the visible window begins, without its shadow, in desktop coordinates.
     pub fn rect(&self, w: Window) -> Option<Rect> {
         let g = self.c.get_geometry(w).ok()?.reply().ok()?;
         let at = self.c.translate_coordinates(w, self.root, 0, 0).ok()?.reply().ok()?;
         let s = self.numbers(w, self.a._GTK_FRAME_EXTENTS);
         let s: Vec<f64> = if s.len() == 4 { s.into_iter().map(f64::from).collect() } else { vec![0.0; 4] };
-        Some(Rect { x: at.dst_x as f64 + s[0], y: at.dst_y as f64 + s[2], w: g.width as f64 - s[0] - s[1], h: g.height as f64 - s[2] - s[3] })
+        let geo = self.geometry();
+        let (x, y) = geo.root_to_desktop(at.dst_x as f64 + s[0], at.dst_y as f64 + s[2]);
+        Some(Rect { x, y, w: (g.width as f64 - s[0] - s[1]).max(0.0), h: (g.height as f64 - s[2] - s[3]).max(0.0) })
     }
     /// Brings a window to the front and waits until it is there. False: something else has the keyboard.
     pub fn activate(&self, w: Window) -> bool {
@@ -321,9 +468,9 @@ impl X {
     pub fn typing_in(&self) -> Option<Window> {
         self.keyboard_in().filter(|w| self.pid(*w) != Some(std::process::id()))
     }
-    /// The same, also when it is Swooplet's popup.
+    /// The client window that owns the X input focus, also when it is Swooplet's popup.
     fn keyboard_in(&self) -> Option<Window> {
-        self.top(self.c.get_input_focus().ok()?.reply().ok()?.focus)
+        self.focus_owner()
     }
     /// The window on the desktop to which this part belongs.
     fn top(&self, mut w: Window) -> Option<Window> {
@@ -467,7 +614,8 @@ impl X {
                 std::thread::sleep(Duration::from_millis(60));
                 let (s, f) = (self.numbers(w, a._GTK_FRAME_EXTENTS), self.numbers(w, a._NET_FRAME_EXTENTS));
                 let of = |v: &[u32], i: usize| v.get(i).copied().unwrap_or(0) as i32;
-                let m = self.area();
+                let geo = self.geometry();
+                let m = Rect { x: geo.primary_origin.0, y: geo.primary_origin.1, w: geo.primary.w, h: geo.primary.h };
                 // the free part without panels, on the main screen
                 let work = self.numbers(self.root, a._NET_WORKAREA);
                 let free = if work.len() >= 4 { Rect { x: work[0].into(), y: work[1].into(), w: work[2].into(), h: work[3].into() } } else { m };
@@ -490,6 +638,24 @@ impl X {
         c.xtest_fake_input(kind, detail, 0, self.root, x, y, 0)?;
         c.flush()?;
         Ok(())
+    }
+    /// Releases every button and key this connection pressed and has not
+    /// paired with a release yet: buttons first, then keys in reverse order.
+    /// Called after any failed input step; never replays the action itself.
+    pub fn release_held(&self) {
+        let buttons: Vec<u8> = std::mem::take(&mut *self.held_buttons.borrow_mut());
+        for b in buttons {
+            if self.fake(xproto::BUTTON_RELEASE_EVENT, b, 0, 0).is_err() {
+                self.held_buttons.borrow_mut().push(b);
+            }
+        }
+        let mut keys: Vec<u8> = std::mem::take(&mut *self.held_keys.borrow_mut());
+        keys.reverse();
+        for k in keys {
+            if self.fake(xproto::KEY_RELEASE_EVENT, k, 0, 0).is_err() {
+                self.held_keys.borrow_mut().insert(0, k);
+            }
+        }
     }
     /// From now on the second mouse pointer and keyboard are used (`Some`: the window that gets the keys) or the person's own (`None`).
     pub fn work_beside(&self, w: Option<Window>) -> Result<(), String> {
@@ -520,25 +686,93 @@ impl X {
         c.xinput_xi_set_client_pointer(x11rb::NONE, pointer)?.check()?;
         Ok(Second { c, keyboard })
     }
-    /// Puts the second pointer into the corner, out of the way.
+    /// Puts the second pointer into the corner of the primary display, out of the way.
     pub fn park(&self) -> Result<(), String> {
-        let s = &self.c.setup().roots[0];
-        self.go(s.width_in_pixels as f64 - 1.0, s.height_in_pixels as f64 - 1.0)
+        let a = self.area();
+        self.go(a.x + a.w - 1.0, a.y + a.h - 1.0)
+    }
+    /// The cursor position in primary-relative desktop coordinates (XFixes, then pointer query).
+    pub fn cursor(&self) -> Option<(f64, f64)> {
+        let g = self.geometry();
+        if let Ok(cookie) = self.c.xfixes_get_cursor_image() {
+            if let Ok(r) = cookie.reply() {
+                return Some(g.root_to_desktop(r.x as f64, r.y as f64));
+            }
+        }
+        let p = self.c.query_pointer(self.root).ok()?.reply().ok()?;
+        Some(g.root_to_desktop(p.root_x as f64, p.root_y as f64))
     }
     pub fn pointer(&self) -> Option<(f64, f64)> {
-        let p = self.c.query_pointer(self.root).ok()?.reply().ok()?;
-        Some((p.root_x.into(), p.root_y.into()))
+        self.cursor()
+    }
+    fn go_root_now(&self, rx: f64, ry: f64) -> Result<(), String> {
+        say(self.fake(xproto::MOTION_NOTIFY_EVENT, 0, rx.round() as i16, ry.round() as i16))
+    }
+    fn go_now(&self, x: f64, y: f64) -> Result<(), String> {
+        let g = self.geometry();
+        let (rx, ry) = g.desktop_to_root(x, y);
+        self.go_root_now(rx, ry)
     }
     pub fn go(&self, x: f64, y: f64) -> Result<(), String> {
-        say(self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x.round() as i16, y.round() as i16))?;
+        self.go_now(x, y)?;
         std::thread::sleep(Duration::from_millis(12));
         Ok(())
     }
-    /// 1 left, 3 right; 4 to 7 turn the wheel up, down, left, right
+    /// 60-Hz timed movement from `from` to `to` while `button` is held, with
+    /// paired release of the held button after any failure.
+    pub fn drag(&self, from: (f64, f64), to: (f64, f64), button: u8, duration: Duration) -> Result<(), String> {
+        let r = (|| -> Result<(), String> {
+            let geo = self.geometry();
+            let (fx, fy) = geo.desktop_to_root(from.0, from.1);
+            let (tx, ty) = geo.desktop_to_root(to.0, to.1);
+            self.go_root_now(fx, fy)?;
+            self.button(button, true)?;
+            std::thread::sleep(Duration::from_millis(30));
+            let duration = duration.max(Duration::from_millis(17));
+            let steps = ((duration.as_secs_f64() * 60.0).ceil() as u32).max(1);
+            let start = Instant::now();
+            for i in 1..=steps {
+                let due = start + duration.mul_f64(i as f64 / steps as f64);
+                let now = Instant::now();
+                if due > now {
+                    std::thread::sleep(due - now);
+                }
+                let t = i as f64 / steps as f64;
+                self.go_root_now(fx + (tx - fx) * t, fy + (ty - fy) * t)?;
+            }
+            self.button(button, false)
+        })();
+        if r.is_err() {
+            self.release_held();
+        }
+        r
+    }
+    /// 1 left, 3 right; 4 to 7 turn the wheel up, down, left, right.
+    /// Records presses until paired with a release; on failure releases the button.
     pub fn button(&self, b: u8, down: bool) -> Result<(), String> {
-        say(self.fake(if down { xproto::BUTTON_PRESS_EVENT } else { xproto::BUTTON_RELEASE_EVENT }, b, 0, 0))?;
-        std::thread::sleep(Duration::from_millis(if b > 3 { 4 } else { 12 }));
-        Ok(())
+        if down {
+            if !self.held_buttons.borrow().contains(&b) {
+                self.held_buttons.borrow_mut().push(b);
+            }
+            if let Err(e) = self.fake(xproto::BUTTON_PRESS_EVENT, b, 0, 0) {
+                // the press may have reached the server before the error
+                if self.fake(xproto::BUTTON_RELEASE_EVENT, b, 0, 0).is_ok() {
+                    self.held_buttons.borrow_mut().retain(|x| *x != b);
+                }
+                return Err(format!("The screen does not answer: {e}"));
+            }
+            std::thread::sleep(Duration::from_millis(if b > 3 { 4 } else { 12 }));
+            Ok(())
+        } else {
+            match self.fake(xproto::BUTTON_RELEASE_EVENT, b, 0, 0) {
+                Ok(()) => {
+                    self.held_buttons.borrow_mut().retain(|x| *x != b);
+                    std::thread::sleep(Duration::from_millis(if b > 3 { 4 } else { 12 }));
+                    Ok(())
+                }
+                Err(e) => Err(format!("The screen does not answer: {e}")),
+            }
+        }
     }
 
     // ---------- keyboard ----------
@@ -599,27 +833,51 @@ impl X {
         self.c.sync_now()?;
         Ok(())
     }
+    /// A key press/release. Presses are recorded until their release succeeds;
+    /// a failed press immediately gets a paired release attempt.
     fn key(&self, code: u8, down: bool) -> R<()> {
-        self.fake(if down { xproto::KEY_PRESS_EVENT } else { xproto::KEY_RELEASE_EVENT }, code, 0, 0)
+        if down {
+            if !self.held_keys.borrow().contains(&code) {
+                self.held_keys.borrow_mut().push(code);
+            }
+            let r = self.fake(xproto::KEY_PRESS_EVENT, code, 0, 0);
+            if r.is_err() {
+                if self.fake(xproto::KEY_RELEASE_EVENT, code, 0, 0).is_ok() {
+                    self.held_keys.borrow_mut().retain(|x| *x != code);
+                }
+            }
+            r
+        } else {
+            let r = self.fake(xproto::KEY_RELEASE_EVENT, code, 0, 0);
+            if r.is_ok() {
+                self.held_keys.borrow_mut().retain(|x| *x != code);
+            }
+            r
+        }
     }
     fn tap(&self, hold: &[u32], y: u32) -> R<()> {
         let (code, shift) = self.code(y)?;
         let mut held = vec![];
-        for &h in hold.iter().chain(shift.then_some(&keys::SHIFT)) {
-            let c = self.code(h)?.0;
-            if !held.contains(&c) {
-                self.key(c, true)?;
-                held.push(c);
+        let r = (|| -> R<()> {
+            for &h in hold.iter().chain(shift.then_some(&keys::SHIFT)) {
+                let c = self.code(h)?.0;
+                if !held.contains(&c) {
+                    self.key(c, true)?;
+                    held.push(c);
+                }
             }
-        }
-        self.key(code, true)?;
-        std::thread::sleep(Duration::from_millis(1));
-        self.key(code, false)?;
+            self.key(code, true)?;
+            std::thread::sleep(Duration::from_millis(1));
+            self.key(code, false)?;
+            Ok(())
+        })();
         for c in held.into_iter().rev() {
-            self.key(c, false)?;
+            let _ = self.key(c, false);
         }
-        std::thread::sleep(Duration::from_millis(1));
-        Ok(())
+        if r.is_err() {
+            self.release_held();
+        }
+        r
     }
     /// Runs with the first keyboard layout, because the other ones have other letters on the same keys.
     fn first_layout(&self, f: impl FnOnce() -> R<()>) -> R<()> {
@@ -642,34 +900,102 @@ impl X {
         r
     }
     pub fn press(&self, hold: &[u32], y: u32) -> Result<(), String> {
-        say(self.first_layout(|| self.tap(hold, y)).and_then(|_| self.give_back()))
+        let r = self.first_layout(|| self.tap(hold, y));
+        let back = self.give_back();
+        if r.is_err() || back.is_err() {
+            self.release_held();
+        }
+        r.map_err(|e| format!("The screen does not answer: {e}"))?;
+        back.map_err(|e| format!("The screen does not answer: {e}"))
     }
     pub fn write(&self, t: &str, soft: bool) -> Result<(), String> {
-        let _ = self.learn_keys(); // the person may have changed the layout
-        say(self
-            .first_layout(|| {
-                for c in t.chars() {
-                    self.tap(if c == '\n' && soft { &[keys::SHIFT] } else { &[] }, keys::of_char(c))?;
-                }
-                Ok(())
-            })
-            .and_then(|_| self.give_back()))
+        let learned = self.learn_keys(); // the person may have changed the layout
+        if let Err(e) = learned {
+            return Err(format!("The screen does not answer: {e}"));
+        }
+        let r = self.first_layout(|| {
+            for c in t.chars() {
+                self.tap(if c == '\n' && soft { &[keys::SHIFT] } else { &[] }, keys::of_char(c))?;
+            }
+            Ok(())
+        });
+        let back = self.give_back();
+        if r.is_err() || back.is_err() {
+            self.release_held();
+        }
+        r.map_err(|e| format!("The screen does not answer: {e}"))?;
+        back.map_err(|e| format!("The screen does not answer: {e}"))
     }
 
     // ---------- pictures ----------
 
+    /// Captures the full root, crops the requested desktop rectangle (which
+    /// can have a negative origin on a display left of/above the primary),
+    /// and composites the real XFixes cursor pixels (hotspot-correct, clipped).
     pub fn picture(&self, r: &Rect) -> Result<Picture, String> {
-        let (w, h) = (r.w as usize, r.h as usize);
-        let i = say((|| Ok(self.c.get_image(ImageFormat::Z_PIXMAP, self.root, r.x as i16, r.y as i16, w as u16, h as u16, !0)?.reply()?))())?;
-        if i.data.len() < w * h * 4 {
+        let geo = self.geometry();
+        let (rw, rh) = (geo.root_bounds.w.round().max(1.0) as usize, geo.root_bounds.h.round().max(1.0) as usize);
+        let img = say((|| Ok(self.c.get_image(ImageFormat::Z_PIXMAP, self.root, 0, 0, rw as u16, rh as u16, !0)?.reply()?))())?;
+        if img.data.len() < rw * rh * 4 {
             return Err("This screen uses colours I don't know".into());
         }
-        Ok(Picture { w, h, rgb: i.data[..w * h * 4].chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect() })
+        let (rx, ry) = geo.desktop_to_root(r.x, r.y);
+        let x0 = rx.round().max(0.0) as usize;
+        let y0 = ry.round().max(0.0) as usize;
+        let x1 = (rx.round() + r.w.round()).clamp(0.0, rw as f64) as usize;
+        let y1 = (ry.round() + r.h.round()).clamp(0.0, rh as f64) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return Err("That part of the screen is outside every display".into());
+        }
+        let (w, h) = (x1 - x0, y1 - y0);
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = (y * rw + x) * 4;
+                rgb.extend_from_slice(&[img.data[i + 2], img.data[i + 1], img.data[i]]);
+            }
+        }
+        let mut p = Picture { w, h, rgb };
+        let (crop_x, crop_y) = geo.root_to_desktop(x0 as f64, y0 as f64);
+        if let Ok(cookie) = self.c.xfixes_get_cursor_image() {
+            if let Ok(cursor) = cookie.reply() {
+                let (cw, ch) = (cursor.width as i32, cursor.height as i32);
+                let cx = cursor.x as i32 - cursor.xhot as i32;
+                let cy = cursor.y as i32 - cursor.yhot as i32;
+                if cw > 0 && ch > 0 && cursor.cursor_image.len() >= (cw * ch) as usize {
+                    for row in 0..ch {
+                        for col in 0..cw {
+                            let (sx, sy) = (cx + col, cy + row);
+                            if sx < 0 || sy < 0 || sx >= rw as i32 || sy >= rh as i32 {
+                                continue;
+                            }
+                            let px = cursor.cursor_image[(row * cw + col) as usize];
+                            let a = ((px >> 24) & 0xff) as u32;
+                            if a == 0 {
+                                continue;
+                            }
+                            let (dx, dy) = geo.root_to_desktop(sx as f64, sy as f64);
+                            let px_x = dx - crop_x;
+                            let px_y = dy - crop_y;
+                            if px_x < 0.0 || px_y < 0.0 || px_x >= w as f64 || px_y >= h as f64 {
+                                continue;
+                            }
+                            let at = (px_y as usize * w + px_x as usize) * 3;
+                            let through = 255 - a;
+                            for (k, c) in [((px >> 16) & 0xff) as u32, ((px >> 8) & 0xff) as u32, (px & 0xff) as u32].into_iter().enumerate() {
+                                p.rgb[at + k] = ((c * a + p.rgb[at + k] as u32 * through) / 255).min(255) as u8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(p)
     }
     /// Puts a window on top in a picture of the screen, also when other windows cover it. Needs a desktop with effects (a compositor).
     pub fn on_top(&self, p: &mut Picture, w: Window) -> Option<()> {
         let f = self.frame(w)?;
-        let (g, m) = (self.c.get_geometry(f).ok()?.reply().ok()?, self.area());
+        let (g, geo) = (self.c.get_geometry(f).ok()?.reply().ok()?, self.geometry());
         self.c.composite_query_version(0, 4).ok()?.reply().ok()?;
         let id = self.c.generate_id().ok()?;
         self.c.composite_name_window_pixmap(f, id).ok()?.check().ok()?;
@@ -677,7 +1003,8 @@ impl X {
         let i = self.c.get_image(ImageFormat::Z_PIXMAP, id, 0, 0, gw, gh, !0).ok().and_then(|r| r.reply().ok());
         let _ = self.c.free_pixmap(id);
         let i = i.filter(|i| i.data.len() >= gw as usize * gh as usize * 4)?;
-        let (x0, y0) = (g.x as i64 - m.x as i64, g.y as i64 - m.y as i64);
+        let (fx, fy) = geo.root_to_desktop(g.x as f64, g.y as f64);
+        let (x0, y0) = (fx.round() as i64, fy.round() as i64);
         for (n, d) in i.data.chunks_exact(4).take(gw as usize * gh as usize).enumerate() {
             let (x, y) = (x0 + (n % gw as usize) as i64, y0 + (n / gw as usize) as i64);
             if x < 0 || y < 0 || x >= p.w as i64 || y >= p.h as i64 {
@@ -690,6 +1017,11 @@ impl X {
             }
         }
         Some(())
+    }
+}
+impl Drop for X {
+    fn drop(&mut self) {
+        self.release_held();
     }
 }
 trait Sync {
@@ -705,6 +1037,34 @@ impl Sync for RustConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn geometry_keeps_negative_origins_and_round_trips() {
+        // raw root 3840x1080: primary is the right-hand output at x=1920;
+        // the left-hand output therefore sits at desktop x = -1920.
+        let raw = vec![
+            ("HDMI-1".to_string(), false, 0.0, 0.0, 1920.0, 1080.0),
+            ("DP-1".to_string(), true, 1920.0, 0.0, 1920.0, 1080.0),
+        ];
+        let g = desktop_geometry(&raw, 3840.0, 1080.0);
+        assert_eq!(g.primary, Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 });
+        assert_eq!(g.displays[1].bounds, Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 });
+        assert_eq!(g.displays[0].bounds, Rect { x: -1920.0, y: 0.0, w: 1920.0, h: 1080.0 });
+        assert_eq!(g.virtual_bounds, Rect { x: -1920.0, y: 0.0, w: 3840.0, h: 1080.0 });
+        assert_eq!(g.root_bounds, Rect { x: -1920.0, y: 0.0, w: 3840.0, h: 1080.0 });
+        assert_eq!(g.root_to_desktop(0.0, 0.0), (-1920.0, 0.0));
+        assert_eq!(g.desktop_to_root(-1920.0, 0.0), (0.0, 0.0));
+        assert_eq!(g.root_to_desktop(1920.0, 500.0), (0.0, 500.0));
+        assert_eq!(g.desktop_to_root(10.0, 20.0), (1930.0, 20.0));
+    }
+    #[test]
+    fn geometry_without_a_primary_mark_uses_the_first_display() {
+        let raw = vec![("only".to_string(), false, 100.0, 50.0, 800.0, 600.0)];
+        let g = desktop_geometry(&raw, 1000.0, 700.0);
+        assert_eq!(g.primary, Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 });
+        assert!(g.displays[0].primary);
+        assert_eq!(g.displays[0].bounds, Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 });
+        assert_eq!(g.root_bounds, Rect { x: -100.0, y: -50.0, w: 1000.0, h: 700.0 });
+    }
     #[test]
     fn remembers_where_the_person_was() {
         let mut s = Seen::default();

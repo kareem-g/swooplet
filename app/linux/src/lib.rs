@@ -161,17 +161,25 @@ pub fn glance(want: &str) -> Result<Vec<u8>, String> {
             return Ok(jpeg);
         }
     }
-    let p = if wayland() {
-        portal::picture()?
-    } else {
-        let x = X::new()?;
-        x.picture(&x.area())?
-    };
     // No choice made means the main display, never every display at once.
     let want = if want.is_empty() { cast::main_display().unwrap_or_default() } else { want.to_string() };
-    let p = match parse_display(&want) {
-        Some([x, y, w, h]) => p.cut(x.max(0) as usize, y.max(0) as usize, w as usize, h as usize),
-        None => p,
+    let (p, already_cut) = if wayland() {
+        (portal::picture()?, false)
+    } else {
+        let x = X::new()?;
+        match parse_display(&want) {
+            // Request that display directly: its desktop origin can be negative.
+            Some([dx, dy, dw, dh]) => (x.picture(&Rect { x: dx as f64, y: dy as f64, w: dw as f64, h: dh as f64 })?, true),
+            None => (x.picture(&x.area())?, false),
+        }
+    };
+    let p = if already_cut {
+        p
+    } else {
+        match parse_display(&want) {
+            Some([x, y, w, h]) => p.cut(x.max(0) as usize, y.max(0) as usize, w as usize, h as usize),
+            None => p,
+        }
     };
     let w = p.w.min(1920);
     let h = (p.h * w / p.w.max(1)).max(1);
@@ -185,9 +193,21 @@ pub fn parse_display(id: &str) -> Option<[i64; 4]> {
 pub fn choose_display(want: &str) {
     cast::choose(want);
 }
-/// Displays from the compositor itself (main first), empty when not available on Wayland.
+/// Displays from the compositor (Wayland) or RandR (X11), main first, with
+/// primary-relative positions that can be negative.
 pub fn displays_list() -> Vec<(String, String, i64, i64, i64, i64, bool)> {
-    if wayland() && cast::available() { cast::displays_list() } else { vec![] }
+    if wayland() {
+        return if cast::available() { cast::displays_list() } else { vec![] };
+    }
+    let Ok(x) = X::new() else { return vec![] };
+    let mut list = x.displays();
+    list.sort_by_key(|d| (!d.primary, d.bounds.x as i64, d.bounds.y as i64));
+    list.iter()
+        .map(|d| {
+            let (dx, dy, dw, dh) = (d.bounds.x as i64, d.bounds.y as i64, d.bounds.w as i64, d.bounds.h as i64);
+            (format!("{dx},{dy},{dw},{dh}"), d.name.clone(), dx, dy, dw, dh, d.primary)
+        })
+        .collect()
 }
 pub fn main_display() -> Option<String> {
     cast::main_display()
@@ -1999,45 +2019,73 @@ impl Hands<'_> {
     fn click(self, how: How, p: (f64, f64)) -> Result<(), String> {
         let back = if let Hands::X(h, _) = self { h.pointer() } else { None };
         let beside = matches!(self, Hands::X(h, _) if h.is_beside());
-        self.go(p)?;
-        for _ in 0..if how == How::Double { 2 } else { 1 } {
-            self.button(how == How::Right, true)?;
-            self.button(how == How::Right, false)?;
+        let r = (|| -> Result<(), String> {
+            self.go(p)?;
+            for _ in 0..if how == How::Double { 2 } else { 1 } {
+                self.button(how == How::Right, true)?;
+                self.button(how == How::Right, false)?;
+            }
+            // the person's pointer goes back to where it was, unless a menu is open under it
+            if let (Hands::X(h, _), Some((x, y)), false) = (self, back, how == How::Right) {
+                std::thread::sleep(Duration::from_millis(40));
+                if beside { h.park()? } else { h.go(x, y)? }
+            }
+            Ok(())
+        })();
+        if r.is_err() {
+            if let Hands::X(h, _) = self {
+                h.release_held();
+            }
         }
-        // the person's pointer goes back to where it was, unless a menu is open under it
-        if let (Hands::X(h, _), Some((x, y)), false) = (self, back, how == How::Right) {
-            std::thread::sleep(Duration::from_millis(40));
-            if beside { h.park()? } else { h.go(x, y)? }
-        }
-        Ok(())
+        r
     }
     fn drag(self, a: (f64, f64), b: (f64, f64)) -> Result<(), String> {
-        self.go(a)?;
-        self.button(false, true)?;
-        std::thread::sleep(Duration::from_millis(120));
-        for i in 1..=20 {
-            let k = i as f64 / 20.0;
-            self.go((a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k))?;
+        if let Hands::X(h, (ax, ay)) = self {
+            return h.drag((a.0 + ax, a.1 + ay), (b.0 + ax, b.1 + ay), 1, Duration::from_millis(320));
         }
-        std::thread::sleep(Duration::from_millis(150));
-        self.button(false, false)
+        let r = (|| -> Result<(), String> {
+            self.go(a)?;
+            self.button(false, true)?;
+            std::thread::sleep(Duration::from_millis(120));
+            let steps = 20;
+            let start = std::time::Instant::now();
+            let span = Duration::from_millis(320);
+            for i in 1..=steps {
+                let due = start + span.mul_f64(i as f64 / steps as f64);
+                let now = std::time::Instant::now();
+                if due > now {
+                    std::thread::sleep(due - now);
+                }
+                let k = i as f64 / steps as f64;
+                self.go((a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k))?;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            self.button(false, false)
+        })();
+        r
     }
     fn scroll(self, way: &str, by: u32, middle: Option<(f64, f64)>) -> Result<(), String> {
         match self {
             Hands::X(h, _) => {
                 let back = h.pointer();
-                if let Some(m) = middle {
-                    self.go(m)?;
+                let r = (|| -> Result<(), String> {
+                    if let Some(m) = middle {
+                        self.go(m)?;
+                    }
+                    let b = match way { "up" => 4, "down" => 5, "left" => 6, _ => 7 };
+                    for _ in 0..by {
+                        h.button(b, true)?;
+                        h.button(b, false)?;
+                    }
+                    if h.is_beside() {
+                        return h.park();
+                    }
+                    back.map_or(Ok(()), |(x, y)| h.go(x, y))
+                })();
+                if r.is_err() {
+                    h.release_held();
                 }
-                let b = match way { "up" => 4, "down" => 5, "left" => 6, _ => 7 };
-                for _ in 0..by {
-                    h.button(b, true)?;
-                    h.button(b, false)?;
-                }
-                if h.is_beside() {
-                    return h.park();
-                }
-                back.map_or(Ok(()), |(x, y)| h.go(x, y))
+                r
             }
             Hands::Portal(h, _) => h.wheel(matches!(way, "left" | "right"), if matches!(way, "up" | "left") { -(by as i32) } else { by as i32 }),
         }

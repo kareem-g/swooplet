@@ -468,7 +468,7 @@ fn talk_now(app: &AppHandle, on: bool) {
         say(app, "idle", "");
     }
 }
-fn open(app: &AppHandle, talk: bool) {
+fn open(app: &AppHandle, talk: bool, focus: bool) {
     let Some(w) = window(app, "pill") else { return };
     let s = app.state::<App>();
     place_pill(app);
@@ -477,12 +477,12 @@ fn open(app: &AppHandle, talk: bool) {
         let _ = s.jobs.send(Job::Open(talk));
         return;
     }
-    show(app, &w, talk);
+    show(app, &w, talk, focus);
 }
-fn show(app: &AppHandle, w: &WebviewWindow, talk: bool) {
+fn show(app: &AppHandle, w: &WebviewWindow, talk: bool, focus: bool) {
     let s = app.state::<App>();
     // Windows: the pill at startup is shown without taking the keyboard from the person's app.
-    host::show(w, if cfg!(target_os = "windows") && w.label() == "pill" { talk } else { true });
+    host::show(w, if cfg!(target_os = "windows") && w.label() == "pill" { focus } else { true });
     settle(app);
     // keep_engine owns starting/restarting the model. Asking it to restart
     // here raced with the first start and could leave a long task without a
@@ -515,7 +515,7 @@ fn key(app: &AppHandle, down: bool) {
         *p = Some((Instant::now(), was_open));
         drop(p);
         // a tap with "listen when it opens" off still has to record from the start, in case it becomes a hold
-        if was_open { talk_now(app, true) } else { open(app, true) }
+        if was_open { talk_now(app, true) } else { open(app, true, true) }
     } else {
         let Some((t, was_open)) = s.pressed.lock().unwrap().take() else { return };
         if t.elapsed() > Duration::from_millis(400) {
@@ -1258,7 +1258,7 @@ fn alert_updates(app: &AppHandle) {
     }
     if !is_open(app) {
         let a = app.clone();
-        let _ = app.run_on_main_thread(move || open(&a, false));
+        let _ = app.run_on_main_thread(move || open(&a, false, false));
     }
     s.panel.store(true, SeqCst);
     let _ = app.emit_to("pill", "panel", true);
@@ -1861,7 +1861,7 @@ impl Tell for Popup {
         // person is away on their phone (the phone gets the same events).
         if !s.phones.far.load(SeqCst) && !is_open(&self.0) {
             let app = self.0.clone();
-            let _ = self.0.run_on_main_thread(move || open(&app, false));
+            let _ = self.0.run_on_main_thread(move || open(&app, false, false));
         }
         say(&self.0, "sorry", blocker_pill_text(why));
         show_all(&self.0, "card", "blocked", view);
@@ -1925,7 +1925,7 @@ impl Popup {
         if !s.phones.far.load(SeqCst) {
             if !is_open(&self.0) {
                 let app = self.0.clone();
-                let _ = self.0.run_on_main_thread(move || open(&app, false));
+                let _ = self.0.run_on_main_thread(move || open(&app, false, false));
             }
             let _ = s.mic.send(mic::Order::On);
         }
@@ -2119,7 +2119,7 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                 if let Some(b) = behind {
                     let _ = app.emit_to("pill", "behind", b);
                 }
-                show(&app, &w, talk);
+                show(&app, &w, talk, true);
                 if !talk && !s.stopper.active() {
                     brain.look_ahead();
                 }
@@ -3743,7 +3743,7 @@ fn main() {
                 return;
             }
             if _args.iter().any(|a| a == "--open") {
-                open(app, app.state::<App>().set().listen);
+                open(app, app.state::<App>().set().listen, true);
                 return;
             }
             // only for tests: `swooplet --do "open notes"`. Never in the finished app, because any program could use it
@@ -3794,14 +3794,14 @@ fn main() {
                     "--clear" => return drop(s.jobs.send(Job::Clear)),
                     #[cfg(target_os = "macos")]
                     "--film-end" => return drop(s.jobs.send(Job::Film(None))),
-                    "--show" => return if is_open(app) {} else { open(app, false) },
-                    "--talk" => return if is_open(app) { talk_now(app, true) } else { open(app, true) },
+                    "--show" => return if is_open(app) {} else { open(app, false, true) },
+                    "--talk" => return if is_open(app) { talk_now(app, true) } else { open(app, true, true) },
                     "--quit" => return app.exit(0),
                     _ => {}
                 }
             }
             // opened again, for example by a shortcut of the desktop: works like a tap on the key
-            if is_open(app) { close(app) } else { open(app, app.state::<App>().set().listen) }
+            if is_open(app) { close(app) } else { open(app, app.state::<App>().set().listen, true) }
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _, e| key(app, e.state == ShortcutState::Pressed)).build())
         .plugin(tauri_plugin_dialog::init())
@@ -3930,12 +3930,12 @@ fn main() {
                 host::choose_display(&chosen);
             }
             build(&h)?;
-            open(&h, false); // pill always on from startup
+            open(&h, false, false); // pill always on from startup
             let item = |id: &str, name: &str, keys: Option<&str>| MenuItem::with_id(app, id, name, true, keys);
             let line = PredefinedMenuItem::separator(app)?;
             let menu = Menu::with_items(app, &[&item("open", "Open Swooplet", None)?, &item("clear", "Clear drawings", None)?, &line, &item("settings", "Settings\u{2026}", Some("CmdOrCtrl+,"))?, &line, &item("quit", "Quit", None)?])?;
             let mut tray = tauri::tray::TrayIconBuilder::new().menu(&menu).tooltip("Swooplet").on_menu_event(|app, e| match e.id.as_ref() {
-                "open" => open(app, app.state::<App>().set().listen),
+                "open" => open(app, app.state::<App>().set().listen, true),
                 "clear" => drop(app.state::<App>().jobs.send(Job::Clear)),
                 "settings" => open_settings(app),
                 "quit" => app.exit(0),
@@ -4021,7 +4021,7 @@ fn main() {
                 });
             }
             if taken || cfg!(debug_assertions) && std::env::var_os("SWOOPLET_OPEN").is_some() {
-                open(&h, false); // another program uses the key: show that Swooplet is here
+                open(&h, false, true); // another program uses the key: show that Swooplet is here
             }
             Ok(())
         })

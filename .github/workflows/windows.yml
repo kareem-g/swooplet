@@ -1,0 +1,193 @@
+# Builds Swooplet for Windows, runs unit tests and a real desktop test with the model, and on main (or by hand) puts the tested installer in a pre-release.
+name: Windows
+on:
+  push:
+    branches: [main, task/09-windows]
+    paths: ["app/**", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+concurrency: { group: windows, cancel-in-progress: true }
+permissions: { contents: write }
+env:
+  ENGINE: b13368
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 70
+    permissions: { contents: write }
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+
+      - name: Engine (llama.cpp b13368, Windows CPU)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          curl.exe -fsSL --retry 8 --retry-all-errors --retry-delay 10 -o engine.zip "https://github.com/ggml-org/llama.cpp/releases/download/$env:ENGINE/llama-$env:ENGINE-bin-win-cpu-x64.zip"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Expand-Archive engine.zip -DestinationPath engine_all -Force
+          $server = Get-ChildItem engine_all -Recurse -Filter llama-server.exe | Select-Object -First 1
+          if (-not $server) { throw "llama-server.exe not found in the engine archive" }
+          New-Item -ItemType Directory -Force app/desktop/engine | Out-Null
+          Copy-Item $server.FullName app/desktop/engine/
+          Get-ChildItem $server.DirectoryName -Filter *.dll | Copy-Item -Destination app/desktop/engine/
+          Get-ChildItem engine_all -Recurse -Filter LICENSE* | ForEach-Object { Copy-Item $_.FullName app/desktop/engine/ }
+          Remove-Item -Recurse -Force engine.zip, engine_all
+          Get-ChildItem app/desktop/engine | Format-Table Name, Length
+          & app/desktop/engine/llama-server.exe --version
+
+      - name: Live words (Earlybird-29M, MIT)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force app/desktop/voice | Out-Null
+          $base = "https://huggingface.co/sahilmahendrakar/Earlybird-29M/resolve/b24d6bd6b92ab2a0ef31e438b775662d495c0860"
+          foreach ($f in "earlybird.safetensors", "tokenizer.json", "LICENSE", "NOTICE") {
+            curl.exe -fsSL --retry 8 --retry-all-errors --retry-delay 10 -o "app/desktop/voice/$f" "$base/$f"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          $h = (Get-FileHash app/desktop/voice/earlybird.safetensors -Algorithm SHA256).Hash.ToLower()
+          if ($h -ne "ef56c731f5270515e27f2fbd32a95b86b47b34874a58fccd1800d4f154695be2") { throw "earlybird.safetensors checksum mismatch: $h" }
+          $h = (Get-FileHash app/desktop/voice/tokenizer.json -Algorithm SHA256).Hash.ToLower()
+          if ($h -ne "3f8d7c0b5de24149c35ed0a56d88af2ab2a2a0b6c25a90448efa802b074ab987") { throw "tokenizer.json checksum mismatch: $h" }
+
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            app/target
+          key: windows-${{ hashFiles('app/Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: windows-
+
+      - name: Unit tests
+        working-directory: app
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test -p swooplet-brain
+          cargo test -p swooplet --bin swooplet
+
+      - name: Build app and NSIS installer
+        working-directory: app/desktop
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          npx --yes @tauri-apps/cli@2 build --bundles nsis
+          $setup = Get-ChildItem ../target/release/bundle/nsis/*.exe | Select-Object -First 1
+          if (-not $setup) { throw "no NSIS installer was built" }
+          Get-Item $setup.FullName | Format-List FullName, Length
+
+      - name: Build desktop test harness
+        working-directory: app
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release -p swooplet --example windows_try
+
+      - name: Small model from Hugging Face
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:APPDATA "app.swooplet.desktop\models"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $base = "https://huggingface.co/kareemgameel/Swooplet-Omni-2B/resolve/main"
+          foreach ($f in "Swooplet-Omni-2B.Q4_K_M.gguf", "Swooplet-Omni-2B.mmproj-Q4_K_M.gguf", "LICENSE", "NOTICE.txt") {
+            curl.exe -fsSL --retry 8 --retry-all-errors --retry-delay 10 -o (Join-Path $dir $f) "$base/$f"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          Get-ChildItem $dir | Format-Table Name, Length
+
+      - name: Install Swooplet (per user, no admin)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = (Get-ChildItem app/target/release/bundle/nsis/*.exe | Select-Object -First 1).FullName
+          $p = Start-Process -FilePath $setup -ArgumentList "/S" -Wait -PassThru
+          "installer exit: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "installer failed" }
+          $exe = Get-ChildItem $env:LOCALAPPDATA -Recurse -Depth 5 -Filter Swooplet.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $exe) { throw "installed Swooplet.exe was not found under LOCALAPPDATA" }
+          "installed: $($exe.FullName)"
+          $dir = $exe.DirectoryName
+          Get-ChildItem $dir | Format-Table Name, Length
+          if (-not (Test-Path (Join-Path $dir "engine\llama-server.exe"))) { throw "engine is missing next to Swooplet.exe" }
+          if (-not (Test-Path (Join-Path $dir "voice\earlybird.safetensors"))) { throw "live words files are missing next to Swooplet.exe" }
+          $exe.FullName | Out-File -Encoding utf8 "$PWD\installed-exe.txt"
+
+      - name: Desktop apps present
+        continue-on-error: true
+        run: |
+          Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs", "$env:ProgramData\Microsoft\Windows\Start Menu\Programs" -Recurse -Include *.lnk, *.url -ErrorAction SilentlyContinue | Select-Object -First 80 -ExpandProperty FullName
+          foreach ($p in "$env:WINDIR\System32\notepad.exe", "$env:WINDIR\System32\calc.exe", "$env:WINDIR\explorer.exe", "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe") { "$p : $(Test-Path $p)" }
+          Get-Process | Where-Object { $_.MainWindowTitle } | Select-Object Name, MainWindowTitle | Format-Table -AutoSize
+
+      - name: Real desktop test (host)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force out | Out-Null
+          $try = "$PWD\app\target\release\examples\windows_try.exe"
+          & $try host "$PWD\out\host"
+          $code = $LASTEXITCODE
+          Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process -Force
+          exit $code
+
+      - name: Real desktop test (Swooplet with the model)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $exe = (Get-Content "$PWD\installed-exe.txt").Trim()
+          $try = "$PWD\app\target\release\examples\windows_try.exe"
+          & $try app $exe "$env:APPDATA\app.swooplet.desktop" "$PWD\out\app"
+          exit $LASTEXITCODE
+
+      - name: Screenshot of the runner desktop
+        if: always()
+        continue-on-error: true
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          New-Item -ItemType Directory -Force out | Out-Null
+          $bmp.Save("$PWD\out\runner-desktop.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          $g.Dispose(); $bmp.Dispose()
+
+      - name: Stop test apps
+        if: always()
+        continue-on-error: true
+        run: |
+          foreach ($n in "Swooplet", "llama-server", "notepad", "CalculatorApp", "Calculator", "msedge") { Get-Process $n -ErrorAction SilentlyContinue | Stop-Process -Force }
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: |
+            ~/.cargo/registry
+            app/target
+          key: windows-${{ hashFiles('app/Cargo.lock') }}-${{ github.run_id }}
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: windows-test-results, path: out, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: windows-installer, path: app/target/release/bundle/nsis/*.exe, if-no-files-found: ignore }
+
+      - name: Release
+        if: success() && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main')
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Get-ChildItem app/target/release/bundle/nsis/*.exe | Select-Object -First 1
+          $hash = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLower()
+          $notes = @"
+          Swooplet for Windows (64-bit), per-user installer; it does not need administrator rights. Swooplet downloads the Swooplet-Omni-2B model from Hugging Face on first start.
+
+          1. Run ``$($setup.Name)``. Windows shows a SmartScreen warning because this test build is not signed: choose **More info**, then **Run anyway**.
+          2. Swooplet opens at the bottom of the screen. Press **Ctrl+Alt+Space** (or start Swooplet again) to open the popup, then type or say what to do.
+          3. Windows that run as administrator cannot be controlled by Swooplet; it says so plainly.
+
+          ``$hash  $($setup.Name)``
+          "@
+          $notes | Out-File -Encoding utf8 notes.md
+          gh release create "win-${{ github.run_number }}" $setup.FullName --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Windows test ${{ github.run_number }}" --notes-file notes.md

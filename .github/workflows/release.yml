@@ -6,17 +6,19 @@ on:
       version: { type: string, required: true, description: "such as v0.1.0" }
       mac: { type: string, required: true, description: "a Mac test, such as mac-2" }
       linux: { type: string, required: true, description: "a Linux test, such as test-31" }
+      windows: { type: string, required: true, description: "a Windows test, such as win-3" }
 permissions: { contents: write }
 jobs:
   release:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env: { GH_TOKEN: "${{ github.token }}", VERSION: "${{ inputs.version }}", MAC: "${{ inputs.mac }}", LINUX: "${{ inputs.linux }}" }
+    env: { GH_TOKEN: "${{ github.token }}", VERSION: "${{ inputs.version }}", MAC: "${{ inputs.mac }}", LINUX: "${{ inputs.linux }}", WINDOWS: "${{ inputs.windows }}" }
     steps:
       - run: |
           mkdir files
           gh release download "$MAC" --repo "$GITHUB_REPOSITORY" --pattern "*.dmg" --dir files
           gh release download "$LINUX" --repo "$GITHUB_REPOSITORY" --pattern "Swooplet_*.deb" --dir files
+          gh release download "$WINDOWS" --repo "$GITHUB_REPOSITORY" --pattern "Swooplet_*_x64-setup.exe" --dir files
           cd files; ls -la
           cat > ../notes.md <<'N'
           Early test version. Everything runs on your own computer; Swooplet pulls Swooplet-Omni-2B from Hugging Face on first start.
@@ -25,9 +27,9 @@ jobs:
           |---|---|---|
           | **Mac** (M1 or newer) | `Swooplet-Mac.dmg` | drag Swooplet into Applications. macOS stops it the first time, because the app is not registered with Apple: System Settings, Privacy & Security, **Open Anyway**. Then allow Accessibility and Screen Recording |
           | **Linux** (Debian, Ubuntu, Mint, 64-bit) | `Swooplet_…_amd64.deb` | `sudo apt install ./Swooplet_*_amd64.deb`. Swooplet downloads the model from Hugging Face on first start |
-          | **Windows** | not yet | [the model by itself works](https://huggingface.co/kareemgameel/Swooplet-Omni-2B#how-to-use-it) |
+          | **Windows** (64-bit) | `Swooplet_…_x64-setup.exe` | run it; it installs for you and does not need administrator rights. Windows shows a SmartScreen warning because this test build is not signed: choose **More info**, then **Run anyway**. Swooplet downloads the model from Hugging Face on first start |
 
-          Open it with **Option+Space** on a Mac or **Ctrl+Alt+Space** on Linux, then say or type what to do.
+          Open it with **Option+Space** on a Mac, or **Ctrl+Alt+Space** on Linux and Windows, then say or type what to do.
 
           Free for personal and other noncommercial use. Commercial use is not allowed, see LICENSE.md. The model has its own licence.
 

@@ -45,7 +45,7 @@ use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken,
     QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::Variant::VARIANT;
@@ -65,10 +65,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, KEYBD_EVENT_FLAGS,
     MAPVK_VK_TO_VSC, MOUSEINPUT, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_APPS, VK_BACK, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MEDIA_NEXT_TRACK,
-    VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
-    VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_MEDIA_NEXT_TRACK,
+    VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP,
 };
 use windows::Win32::UI::Shell::{
     IShellLinkW, SHGetKnownFolderPath, ShellExecuteW, ShellLink, FOLDERID_CommonPrograms, FOLDERID_Programs,
@@ -183,36 +181,12 @@ fn process_elevated(pid: u32) -> bool {
     let _ = unsafe { CloseHandle(proc) };
     elevated
 }
-fn self_elevated() -> bool {
-    let mut token = windows::Win32::Foundation::HANDLE::default();
-    let mut elevated = false;
-    unsafe {
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_ok() {
-            let mut info = TOKEN_ELEVATION::default();
-            let mut len = 0u32;
-            if GetTokenInformation(
-                token,
-                TokenElevation,
-                Some(&mut info as *mut _ as *mut c_void),
-                size_of::<TOKEN_ELEVATION>() as u32,
-                &mut len,
-            )
-            .is_ok()
-            {
-                elevated = info.TokenIsElevated != 0;
-            }
-            let _ = CloseHandle(token);
-        }
-    }
-    elevated
-}
 
 #[derive(Clone)]
 struct WinInfo {
     hwnd: isize,
     pid: u32,
     title: String,
-    class: String,
     exe: String,
     rect: Option<Rect>,
     minimized: bool,
@@ -220,36 +194,37 @@ struct WinInfo {
 fn visible_windows() -> Vec<WinInfo> {
     let mut out: Vec<WinInfo> = Vec::new();
     unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
-        let list = unsafe { &mut *(lp.0 as *mut Vec<WinInfo>) };
-        let pid = pid_of(h);
-        let class = class_name(h);
-        if pid == GetCurrentProcessId() || class == "Progman" || class == "WorkerW" || class == "Shell_TrayWnd" {
-            return BOOL(1);
+        unsafe {
+            let list = &mut *(lp.0 as *mut Vec<WinInfo>);
+            let pid = pid_of(h);
+            let class = class_name(h);
+            if pid == GetCurrentProcessId() || class == "Progman" || class == "WorkerW" || class == "Shell_TrayWnd" {
+                return BOOL(1);
+            }
+            if !IsWindowVisible(h).as_bool() {
+                return BOOL(1);
+            }
+            let exstyle = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            if exstyle & (WS_EX_TOOLWINDOW.0 as isize) != 0 && exstyle & (WS_EX_APPWINDOW.0 as isize) == 0 {
+                return BOOL(1);
+            }
+            let title = window_title(h);
+            if title.trim().is_empty() {
+                return BOOL(1);
+            }
+            let exe = exe_of_pid(pid).unwrap_or_default();
+            if exe.to_ascii_lowercase().ends_with("\\swooplet.exe") {
+                return BOOL(1);
+            }
+            list.push(WinInfo {
+                hwnd: hval(h),
+                pid,
+                title,
+                exe,
+                rect: rect_of_window(h),
+                minimized: IsIconic(h).as_bool(),
+            });
         }
-        if !IsWindowVisible(h).as_bool() {
-            return BOOL(1);
-        }
-        let exstyle = GetWindowLongPtrW(h, GWL_EXSTYLE);
-        if exstyle & (WS_EX_TOOLWINDOW.0 as isize) != 0 && exstyle & (WS_EX_APPWINDOW.0 as isize) == 0 {
-            return BOOL(1);
-        }
-        let title = window_title(h);
-        if title.trim().is_empty() {
-            return BOOL(1);
-        }
-        let exe = exe_of_pid(pid).unwrap_or_default();
-        if exe.to_ascii_lowercase().ends_with("\\swooplet.exe") {
-            return BOOL(1);
-        }
-        list.push(WinInfo {
-            hwnd: hval(h),
-            pid,
-            title,
-            class,
-            exe,
-            rect: rect_of_window(h),
-            minimized: IsIconic(h).as_bool(),
-        });
         BOOL(1)
     }
     unsafe {
@@ -422,17 +397,6 @@ struct Picture {
     rgb: Vec<u8>,
 }
 impl Picture {
-    fn cut(&self, x: i32, y: i32, w: usize, h: usize) -> Picture {
-        let (x0, y0) = (x.clamp(0, self.w as i32 - 1) as usize, y.clamp(0, self.h as i32 - 1) as usize);
-        let w = w.clamp(1, self.w - x0);
-        let h = h.clamp(1, self.h - y0);
-        let mut rgb = Vec::with_capacity(w * h * 3);
-        for row in y0..y0 + h {
-            let a = (row * self.w + x0) * 3;
-            rgb.extend_from_slice(&self.rgb[a..a + w * 3]);
-        }
-        Picture { w, h, rgb }
-    }
     fn resize(&self, w: usize, h: usize) -> Picture {
         let (w, h) = (w.max(1), h.max(1));
         let side = |from: usize, to: usize| -> Vec<Vec<(usize, f32)>> {
@@ -605,6 +569,7 @@ enum Req {
     IsRowFocused { id: u64 },
     Signature { hwnd: isize },
     PasswordRects,
+    ScrollPercent { hwnd: isize },
 }
 enum Resp {
     Screen(ScreenData),
@@ -618,6 +583,7 @@ enum Resp {
     FocusedRect(Option<Rect>),
     Sig(u64),
     Rects(Vec<Rect>),
+    Percent(Option<f64>),
     Err(String),
 }
 #[derive(Default)]
@@ -1251,8 +1217,8 @@ impl UiaWorker {
         el_rect(el)
     }
 
-    fn scroll_edge(&self, hwnd: isize, bottom: bool) -> bool {
-        let Ok(root) = (unsafe { self.uia.ElementFromHandle(h_from(hwnd)) }) else { return false };
+    fn scrollable(&self, hwnd: isize) -> Option<IUIAutomationElement> {
+        let root = (unsafe { self.uia.ElementFromHandle(h_from(hwnd)) }).ok()?;
         let until = Instant::now() + Duration::from_millis(400);
         let mut queue = VecDeque::from([(root, 0u32)]);
         let mut best: Option<(Rect, IUIAutomationElement)> = None;
@@ -1283,15 +1249,22 @@ impl UiaWorker {
                 }
             }
         }
-        if let Some((_, e)) = best {
-            if let Ok(sp) = unsafe { e.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) } {
-                let v = if bottom { 100.0 } else { 0.0 };
-                if unsafe { sp.SetScrollPercent(-1.0, v) }.is_ok() {
-                    return true;
-                }
+        best.map(|(_, e)| e)
+    }
+    fn scroll_edge(&self, hwnd: isize, bottom: bool) -> bool {
+        let Some(e) = self.scrollable(hwnd) else { return false };
+        if let Ok(sp) = unsafe { e.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) } {
+            let v = if bottom { 100.0 } else { 0.0 };
+            if unsafe { sp.SetScrollPercent(-1.0, v) }.is_ok() {
+                return true;
             }
         }
         false
+    }
+    fn scroll_percent(&self, hwnd: isize) -> Option<f64> {
+        let e = self.scrollable(hwnd)?;
+        let sp = unsafe { e.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) }.ok()?;
+        unsafe { sp.CurrentVerticalScrollPercent().ok() }
     }
 
     fn focused_element(&self) -> Option<IUIAutomationElement> {
@@ -1441,6 +1414,7 @@ impl UiaClient {
                         Req::IsRowFocused { id } => Resp::Bool(worker.is_row_focused(id)),
                         Req::Signature { hwnd } => Resp::Sig(worker.signature(hwnd)),
                         Req::PasswordRects => Resp::Rects(worker.password_rects()),
+                        Req::ScrollPercent { hwnd } => Resp::Percent(worker.scroll_percent(hwnd)),
                     };
                     let _ = reply.send(resp);
                 }
@@ -2362,6 +2336,16 @@ impl Core {
     }
     pub fn act(&self, a: &Act) -> Result<(), String> {
         self.check_elevated(a)?;
+        // If Swooplet's own popup has the keyboard, give it back to the app that is being worked in.
+        if !matches!(a, Act::Open(_)) && !is_uac_foreground() {
+            let fg = unsafe { GetForegroundWindow() };
+            if !fg.0.is_null() && pid_of(fg) == unsafe { GetCurrentProcessId() } {
+                if let Some(t) = target_hwnd() {
+                    activate_window(t);
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }
+        }
         let r = self.do_it(a);
         if r.is_err() {
             // never leave a key or mouse button held after a failed step
@@ -2815,6 +2799,65 @@ impl Core {
     }
     pub fn release_held(&self) {
         release_held_input();
+    }
+    /// Visible top-level windows (not Swooplet's own): handle, title, executable path.
+    pub fn windows(&self) -> Vec<(isize, String, String)> {
+        visible_windows().into_iter().map(|w| (w.hwnd, w.title, w.exe)).collect()
+    }
+    /// Every visible top-level window with a title, including tool windows: handle, process, title, rect.
+    pub fn all_windows(&self) -> Vec<(isize, u32, String, Rect)> {
+        let mut out: Vec<(isize, u32, String, Rect)> = Vec::new();
+        unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+            unsafe {
+                let list = &mut *(lp.0 as *mut Vec<(isize, u32, String, Rect)>);
+                if IsWindowVisible(h).as_bool() {
+                    let title = window_title(h);
+                    if !title.trim().is_empty() {
+                        if let Some(r) = rect_of_window(h) {
+                            list.push((hval(h), pid_of(h), title, r));
+                        }
+                    }
+                }
+            }
+            BOOL(1)
+        }
+        unsafe {
+            let _ = EnumWindows(Some(cb), LPARAM(&mut out as *mut _ as isize));
+        }
+        out
+    }
+    /// Reads one window through UI Automation by its handle, whatever is in front.
+    pub fn window_screen(&self, hwnd: isize) -> Option<Screen> {
+        let h = h_from(hwnd);
+        let view = view_rect();
+        let mut s = Screen { title: window_title(h), size: (view.w, view.h), scale: 1.0, ..Default::default() };
+        let exe = exe_of_pid(pid_of(h)).unwrap_or_default();
+        s.app = if exe.is_empty() { s.title.clone() } else { stem(&exe) };
+        if let Ok(Resp::Screen(data)) = self.uia.ask(Req::Screen { hwnd }, Duration::from_millis(2200)) {
+            if data.denied {
+                return Some(s);
+            }
+            s.items = data.items;
+            s.menus = data.menus;
+            s.dialog = data.dialog || class_name(h) == "#32770";
+        }
+        Some(s)
+    }
+    pub fn window_rect_of(&self, hwnd: isize) -> Option<Rect> {
+        rect_of_window(h_from(hwnd)).map(|r| self.to_local(r))
+    }
+    pub fn activate_window(&self, hwnd: isize) -> bool {
+        activate_window(h_from(hwnd))
+    }
+    pub fn scroll_percent_of(&self, hwnd: isize) -> Option<f64> {
+        match self.uia.ask(Req::ScrollPercent { hwnd }, Duration::from_millis(900)).ok()? {
+            Resp::Percent(p) => p,
+            _ => None,
+        }
+    }
+    pub fn view_size(&self) -> (f64, f64) {
+        let v = view_rect();
+        (v.w, v.h)
     }
 }
 fn parse_command_exe(cmd: &str) -> String {

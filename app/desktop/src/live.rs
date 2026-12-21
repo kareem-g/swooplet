@@ -36,8 +36,16 @@ const SURE_AFTER: u32 = 3;
 pub fn foreign(sure: f32, changes: u32) -> bool {
     changes >= SURE_AFTER && sure / (changes as f32) < FOREIGN
 }
+/// A sentence that was written down from its sound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Written {
+    /// the person's own words, in their language and script: only to show them
+    pub said: String,
+    /// the same in English: only for the job
+    pub text: String,
+}
 /// Writes down a sentence in any language, from its sound.
-pub type Writer = Arc<dyn Fn(&[i16]) -> Option<String> + Send + Sync>;
+pub type Writer = Arc<dyn Fn(&[i16]) -> Option<Written> + Send + Sync>;
 #[derive(Clone)]
 pub struct Live {
     bird: Arc<Mutex<Option<Arc<Bird>>>>,
@@ -45,7 +53,7 @@ pub struct Live {
     parts: Sender<Part>,
     writer: Arc<Mutex<Option<Writer>>>,
     /// the sentence that was written down last, by its turn, first piece and length
-    written: Arc<Mutex<Option<((u64, usize, usize), String)>>>,
+    written: Arc<Mutex<Option<((u64, usize, usize), Written)>>>,
 }
 impl Live {
     /// `folders`: where its files may be. `tell` gets the sentence, the words so far, whether they changed, and whether the sentence is in another language, every 80 ms.
@@ -77,14 +85,14 @@ impl Live {
         let _ = self.parts.send(p);
     }
     /// What is used when Earlybird does not know the language.
-    pub fn set_writer(&self, w: impl Fn(&[i16]) -> Option<String> + Send + Sync + 'static) {
+    pub fn set_writer(&self, w: impl Fn(&[i16]) -> Option<Written> + Send + Sync + 'static) {
         *self.writer.lock().unwrap() = Some(Arc::new(w));
     }
-    /// Were the words of this sentence written down from its sound (another language)?
-    pub fn written(&self, s: &Speech) -> bool {
-        matches!(&*self.written.lock().unwrap(), Some(((turn, from, _), _)) if (*turn, *from) == (s.turn, s.from))
+    /// The sentence in another language, when its words were written down from its sound.
+    pub fn written(&self, s: &Speech) -> Option<Written> {
+        self.written.lock().unwrap().as_ref().filter(|((turn, from, _), _)| (*turn, *from) == (s.turn, s.from)).map(|(_, w)| w.clone())
     }
-    /// What was said. None: the speech part is missing.
+    /// What was said, for the job: in English when it was in another language. None: the speech part is missing.
     pub fn words(&self, s: &Speech) -> Option<String> {
         let b = self.bird.lock().unwrap().clone()?;
         let (words, sure, changes) = {
@@ -110,6 +118,10 @@ impl Live {
         if !s.last {
             return Some(heard.text);
         }
+        Some(self.write(s).map_or(heard.text, |w| w.text))
+    }
+    /// Writes a whole sentence down, once.
+    fn write(&self, s: &Speech) -> Option<Written> {
         // Held while writing: another call for the same sentence waits for it.
         let mut written = self.written.lock().unwrap();
         if let Some(((turn, from, len), w)) = &*written {
@@ -118,15 +130,10 @@ impl Live {
                 return Some(w.clone());
             }
         }
-        let key = (s.turn, s.from, s.sound.len());
         let writer = self.writer.lock().unwrap().clone();
-        match writer.and_then(|w| w(&s.sound)) {
-            Some(w) => {
-                *written = Some((key, w.clone()));
-                Some(w)
-            }
-            None => Some(heard.text),
-        }
+        let w = writer.and_then(|w| w(&s.sound))?;
+        *written = Some(((s.turn, s.from, s.sound.len()), w.clone()));
+        Some(w)
     }
 }
 /// The words of a whole sentence as they come live, with how sure they were each time they changed.
@@ -190,6 +197,25 @@ mod tests {
         assert!(!foreign(0.08 + 0.5 * 9.0, 10));
         // too early to tell
         assert!(!foreign(0.0, 2));
+    }
+    #[test]
+    fn another_language_keeps_the_own_words_beside_the_english() {
+        let live = Live::start(vec!["/nowhere".into()], |_, _, _, _| {});
+        let calls = Arc::new(Mutex::new(0));
+        let n = calls.clone();
+        live.set_writer(move |_| {
+            *n.lock().unwrap() += 1;
+            Some(Written { said: "打开YouTube".into(), text: "Open YouTube".into() })
+        });
+        let s = Speech { sound: vec![1000; PIECE], turn: 4, from: 0, last: true };
+        assert_eq!(live.written(&s), None);
+        assert_eq!(live.write(&s).unwrap().text, "Open YouTube", "the job gets the English");
+        assert_eq!(live.written(&s).unwrap().said, "打开YouTube", "the box gets the person's words");
+        // with some silence after it, it is still the same sentence
+        let longer = Speech { sound: [vec![1000; PIECE], vec![0; PIECE]].concat(), turn: 4, from: 0, last: true };
+        assert_eq!(live.write(&longer).unwrap().said, "打开YouTube");
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert_eq!(live.written(&Speech { turn: 5, ..s }), None);
     }
     /// SWOOPLET_BIRD_TEST: a file made by train/bird_check.py
     #[test]

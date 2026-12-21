@@ -11,6 +11,7 @@ mod host;
 mod live;
 mod local_models;
 mod mic;
+mod own;
 mod phone;
 mod settings;
 mod sound;
@@ -196,6 +197,8 @@ struct App {
     file: PathBuf,
     mind: Mutex<Result<Mind, String>>,
     live: live::Live,
+    /// what the person said in another language, to show it in place of its English
+    own: Mutex<own::Own>,
     /// the running request has its own panel
     panel: AtomicBool,
     /// the panel is showing a blocker and waiting for the person's choice
@@ -237,6 +240,22 @@ impl App {
     }
     fn round(&self) -> u64 {
         self.round.load(SeqCst)
+    }
+    /// A new request begins. The answer to a blocker goes on with the old one.
+    fn begins(&self, request: &str) {
+        if !self.blocker.active() {
+            self.own.lock().unwrap().begin(request);
+        }
+    }
+    /// A request, or a part of one, in the words that the person used.
+    fn shown(&self, text: &str) -> String {
+        self.own.lock().unwrap().shown(text)
+    }
+    /// Steps for the card. A step that is all of what was said is shown as it
+    /// was said; one of several has only its English words.
+    fn shown_steps(&self, steps: &[String]) -> Vec<String> {
+        let own = self.own.lock().unwrap();
+        steps.iter().map(|s| own.whole(s).unwrap_or_else(|| s.clone())).collect()
     }
     /// Is the job currently in the brain still the current request?
     fn job_current(&self) -> bool {
@@ -645,6 +664,7 @@ fn submit(app: AppHandle, s: State<App>, text: String) {
     } else {
         let _ = s.mic.send(mic::Order::Off);
     }
+    s.begins(&text);
     say(&app, "think", &text);
     s.stopper.make_way();
     // An option tap answers a waiting blocker; any other request is a fresh
@@ -1664,7 +1684,9 @@ impl Tell for Popup {
         // The blocker's own stopped-task sentence repeats the options; keep
         // the pill on the concise reason, the card has the choices.
         let why = if block == BlockStatus::Own { s.blocker.why() } else { String::new() };
-        let shown = if why.trim().is_empty() { text } else { why.as_str() };
+        // What is being done is told in the request's words: show the person's own.
+        let own = if matches!(kind, Kind::Think | Kind::Look) { s.shown(text) } else { text.to_string() };
+        let shown = if why.trim().is_empty() { own.as_str() } else { why.as_str() };
         say(&self.0, match kind { Kind::Think => "think", Kind::Look => "look", Kind::Write => "write", Kind::Sorry => "sorry" }, shown);
         if kind == Kind::Sorry {
             if !text.is_empty() && text != "One moment" && !text.starts_with("Stopped") {
@@ -1717,12 +1739,13 @@ impl Tell for Popup {
         let _ = self.0.emit_to("pill", "panel", true);
         *s.plan_steps.lock().unwrap() = steps.to_vec();
         let _ = self.0.emit_to("pill", "plan", json!({"clear": true}));
-        show_all(&self.0, "card", "card", json!({"ask": ask, "steps": steps}));
+        let ask = s.shown(ask);
+        show_all(&self.0, "card", "card", json!({"ask": ask, "steps": s.shown_steps(steps)}));
         // A voice answer resumes the plan without going through submit's
         // "think" pill state; replace the old blocker question on the pill
         // now that the task is running again (also cancels its rest timer).
         if was_blocked {
-            let shown = if ask.trim().is_empty() { "Working" } else { ask };
+            let shown = if ask.trim().is_empty() { "Working" } else { ask.as_str() };
             say(&self.0, "think", shown);
         }
     }
@@ -1731,8 +1754,9 @@ impl Tell for Popup {
             return;
         }
         // always the whole plan so far, not only what is new
-        *self.0.state::<App>().plan_steps.lock().unwrap() = steps.to_vec();
-        show_all(&self.0, "card", "more", json!({"steps": steps}));
+        let s = self.0.state::<App>();
+        *s.plan_steps.lock().unwrap() = steps.to_vec();
+        show_all(&self.0, "card", "more", json!({"steps": s.shown_steps(steps)}));
     }
     fn step(&self, at: usize, how: Progress, text: &str) {
         if !self.live() {
@@ -1741,7 +1765,7 @@ impl Tell for Popup {
         if how == Progress::Now {
             let steps = self.0.state::<App>().plan_steps.lock().unwrap().clone();
             if steps.len() > 1 && at < steps.len() {
-                let _ = self.0.emit_to("pill", "plan", json!({"at": at, "total": steps.len(), "label": steps[at]}));
+                let _ = self.0.emit_to("pill", "plan", json!({"at": at, "total": steps.len(), "label": self.0.state::<App>().shown(&steps[at])}));
             }
             if let Some(t) = self.0.state::<App>().speech_at.lock().unwrap().take() {
                 log(format_args!("latency: speech-start->first-action {} ms", t.elapsed().as_millis()));
@@ -1952,6 +1976,11 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                     let _ = s.mic.send(mic::Order::Used(done.0, done.1));
                     continue;
                 }
+                let written = s.live.written(&h);
+                s.begins(words.as_deref().unwrap_or_default());
+                if let Some(w) = &written {
+                    s.own.lock().unwrap().add(&w.text, &w.said);
+                }
                 let said = match &brain.mind {
                     // the sound stays here: a provider only gets the words, and only once the sentence is over
                     Some(Mind::Provider(_)) => match words {
@@ -1967,7 +1996,7 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
                     },
                     // Another language, written down and put into English: the
                     // sound would only pull the model away from the English words.
-                    _ if s.live.written(&h) => Said::Text(words.unwrap_or_default()),
+                    _ if written.is_some() => Said::Text(words.unwrap_or_default()),
                     _ => Said::Sound { wav: base64(&wav(&h.sound)), words: words.unwrap_or_default(), last: h.last },
                 };
                 brain.host.seen.set(Some(seen));
@@ -2312,6 +2341,8 @@ struct CancelCheck {
 struct PartialRun {
     key: (u64, usize),
     latest: String,
+    /// what was said, when `latest` is its English
+    own: Option<String>,
     changed_at: Instant,
     cursor: Cursor,
     line: Option<Line>,
@@ -2332,6 +2363,7 @@ impl PartialRun {
         PartialRun {
             key,
             latest: String::new(),
+            own: None,
             changed_at: Instant::now(),
             cursor: Cursor::default(),
             line: None,
@@ -2352,13 +2384,22 @@ impl PartialRun {
     /// The sentence was in another language and its words were written down at
     /// the end: what was begun on Earlybird's guesses is dropped, and the
     /// written words are looked at from their start.
-    fn in_other_words(&mut self) {
+    fn in_other_words(&mut self, said: String) {
+        self.own = Some(said);
         if self.started.len() > self.before {
             // a new line, which stops what the guesses started
             (self.line, self.before, self.unsure) = (None, 0, false);
             self.started.clear();
         }
         (self.cursor, self.waiting) = (Cursor::default(), vec![]);
+    }
+    /// These steps come from this sentence: keep its own words for the popup.
+    fn keep_own(&self, own: &mut own::Own, steps: &[String]) {
+        if let Some(said) = &self.own {
+            own.add(&self.latest, said);
+            // as the brain names a request of several steps
+            own.add(&steps.join(", then "), said);
+        }
     }
     /// What to look at next: the words that were not started yet.
     fn extract(&self) -> Extract {
@@ -2547,6 +2588,7 @@ fn push_steps(app: &AppHandle, p: &mut PartialRun, t: &mut Talk, steps: Vec<Stri
     let speaking = app.state::<App>().speaking.load(SeqCst);
     match p.line.clone() {
         Some(line) => {
+            p.keep_own(&mut app.state::<App>().own.lock().unwrap(), &steps);
             for st in &steps {
                 line.push(st.clone());
             }
@@ -2557,6 +2599,9 @@ fn push_steps(app: &AppHandle, p: &mut PartialRun, t: &mut Talk, steps: Vec<Stri
             for st in &steps {
                 line.push(st.clone());
             }
+            let s = app.state::<App>();
+            s.begins(&steps.join(", then "));
+            p.keep_own(&mut s.own.lock().unwrap(), &steps);
             begin_partial_line(app, line.clone(), &steps, speaking);
             p.line = Some(line);
             t.claim_line(p.key);
@@ -2572,7 +2617,7 @@ fn begin_partial_line(app: &AppHandle, line: Line, steps: &[String], speaking: b
     hush_voice(app);
     s.stop_all();
     let _ = s.jobs.send(Job::Interrupt);
-    say(app, "think", &steps.join(", "));
+    say(app, "think", &s.own.lock().unwrap().whole(&steps.join(", then ")).unwrap_or_else(|| steps.join(", ")));
     s.stopper.go_on();
     s.stopper.make_way();
     let _ = s.mic.send(mic::Order::Long);
@@ -2733,6 +2778,9 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
             Talking::Final { key, steps } if before.as_ref().is_some_and(|b| b.key == key) => {
                 let Some(old) = before.take() else { continue };
                 let fresh = old.left(&steps);
+                if !fresh.is_empty() {
+                    old.keep_own(&mut s.own.lock().unwrap(), &fresh);
+                }
                 trace::emit("partial_append", json!({"steps": &fresh, "speaking": s.speaking.load(SeqCst), "before": true}));
                 for step in &fresh {
                     if let Some(line) = &old.line {
@@ -2837,7 +2885,7 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
                     if p.key == key && p.streaming() {
                         if h.last {
                             let final_words = s.live.words(&h).unwrap_or_else(|| p.latest.clone());
-                            if s.live.written(&h) {
+                            if let Some(w) = s.live.written(&h) {
                                 trace::emit("voice_other_language", json!({"guessed": p.latest, "begun": p.started.len() - p.before}));
                                 if p.started.len() > p.before {
                                     // stopped first, then forgotten, then the written words
@@ -2845,7 +2893,7 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
                                     let _ = s.jobs.send(Job::Interrupt);
                                     let _ = s.jobs.send(Job::Misheard);
                                 }
-                                p.in_other_words();
+                                p.in_other_words(w.said);
                             }
                             trace::emit("voice_final", json!({"text": final_words}));
                             p.latest = final_words;
@@ -2887,6 +2935,20 @@ fn word_spans(s: &str) -> Vec<(usize, usize)> {
     out
 }
 
+/// The words of a sentence in another language, in the pill as soon as they
+/// are written down, like the live words of an English one.
+fn show_own(app: &AppHandle, said: &str) {
+    let s = app.state::<App>();
+    // An open question keeps its buttons, and a new sentence its own words.
+    if s.asked.lock().unwrap().is_some() || s.speaking.load(SeqCst) {
+        return;
+    }
+    let spoken = s.spoken.lock().unwrap().clone();
+    let ends = *s.speech_ends.lock().unwrap();
+    if live_partial_is_candidate(said, &spoken, own_voice_window(ends, &spoken)) {
+        show_all(app, "pill", "pill", json!({"state": "hear", "text": said, "guess": ""}));
+    }
+}
 /// Decides what a pause means for the whole-sentence flow when no partial
 /// line started yet. Partial speech never asks until the final pause.
 fn pause_actions(t: &mut Talk, h: &Speech, words: Option<String>, other: bool) -> Vec<Do> {
@@ -3292,6 +3354,7 @@ fn from_phone(app: &AppHandle, id: u64, g: phone::Got) {
             s.talking.store(false, SeqCst);
             s.speaking.store(false, SeqCst);
             let _ = s.talk.send(Talking::Off);
+            s.begins(&t);
             say(app, "think", &t);
             s.stopper.make_way();
             if !s.blocker.active() {
@@ -3571,6 +3634,7 @@ fn main() {
             #[cfg(debug_assertions)]
             if let Some(t) = _args.iter().position(|a| a == "--do").and_then(|i| _args.get(i + 1)) {
                 let s = app.state::<App>();
+                s.begins(t);
                 let _ = s.jobs.send(Job::Type(t.clone(), host::seen(), s.round()));
                 return;
             }
@@ -3706,7 +3770,7 @@ fn main() {
                     let _ = s.talk.send(Talking::Words(key, w.text.clone()));
                 }
             });
-            app.manage(App { heard: Arc::default(), live, talk, round: AtomicU64::new(0), job_round: AtomicU64::new(0), halted: Mutex::default(), speech_at: Mutex::default(), speech_ends: Mutex::default(), spoken: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), memory, panel: AtomicBool::new(false), blocker: Blocker::default(), card_height: Mutex::new(120.0), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), plan_steps: Mutex::default(), approval_waiting: AtomicBool::new(false), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), talk_key: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, pasted: Mutex::default(), updates: Mutex::new(updates), update_file, updating: AtomicBool::new(false), mind: Mutex::new(Err("The model is starting".into())) });
+            app.manage(App { heard: Arc::default(), live, own: Mutex::default(), talk, round: AtomicU64::new(0), job_round: AtomicU64::new(0), halted: Mutex::default(), speech_at: Mutex::default(), speech_ends: Mutex::default(), spoken: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), memory, panel: AtomicBool::new(false), blocker: Blocker::default(), card_height: Mutex::new(120.0), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), plan_steps: Mutex::default(), approval_waiting: AtomicBool::new(false), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), talk_key: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, pasted: Mutex::default(), updates: Mutex::new(updates), update_file, updating: AtomicBool::new(false), mind: Mutex::new(Err("The model is starting".into())) });
             let h = app.handle().clone();
             {
                 let h = h.clone();
@@ -3715,15 +3779,16 @@ fn main() {
                     let t = Instant::now();
                     let said = m.write_down(&base64(&wav(sound)), &Stopper::default()).ok().filter(|w| !w.is_empty())?;
                     let written = t.elapsed().as_millis() as u64;
+                    show_own(&h, &said);
                     // The rest of Swooplet reads English.
-                    let w = if said.chars().any(|c| c.is_alphabetic() && !c.is_ascii()) {
+                    let text = if said.chars().any(|c| c.is_alphabetic() && !c.is_ascii()) {
                         m.to_english(&said, &Stopper::default()).ok().filter(|w| !w.is_empty()).unwrap_or_else(|| said.clone())
                     } else {
                         said.clone()
                     };
-                    log(format_args!("written down: {said} = {w} ({written} + {} ms)", t.elapsed().as_millis() as u64 - written));
-                    trace::emit("voice_written", json!({"said": said, "text": w, "ms": t.elapsed().as_millis() as u64}));
-                    Some(w)
+                    log(format_args!("written down: {said} = {text} ({written} + {} ms)", t.elapsed().as_millis() as u64 - written));
+                    trace::emit("voice_written", json!({"said": said, "text": text, "ms": t.elapsed().as_millis() as u64}));
+                    Some(live::Written { said, text })
                 });
             }
             // Default display is the MAIN one everywhere (agent vision,
@@ -4053,6 +4118,30 @@ mod tests {
         let cursor = Cursor::advanced(&words, 2);
         assert!(fresh_steps(&cursor, &words, &["save".to_string()]).is_empty());
         assert_eq!(last_steps(&cursor, &words, &["save".to_string()]).len(), 1);
+    }
+    #[test]
+    fn a_foreign_sentence_does_english_steps_and_shows_the_own_words() {
+        let said = "打开YouTube，放点音乐";
+        let mut p = PartialRun::new((1, 0));
+        p.in_other_words(said.into());
+        p.latest = "Open YouTube and play some music.".into();
+        // what the job gets
+        let steps = p.left(&["Open YouTube".into(), "play some music".into()]);
+        assert_eq!(steps, ["Open YouTube", "play some music"]);
+        let line = Line::default();
+        steps.iter().for_each(|x| line.push(x.clone()));
+        assert_eq!(line.all(), steps);
+        // what the popup shows for it: the request, and the step it is at
+        let mut own = own::Own::default();
+        p.keep_own(&mut own, &steps);
+        assert_eq!(own.shown(&line.all().join(", then ")), said);
+        assert_eq!(own.shown(&p.latest), said);
+        assert_eq!(own.shown(&steps[1]), said);
+        // an English sentence is left as it is
+        let (mut own, mut p) = (own::Own::default(), PartialRun::new((2, 0)));
+        p.latest = "open notes".into();
+        p.keep_own(&mut own, &["open notes".into()]);
+        assert_eq!(own.shown("open notes"), "open notes");
     }
     #[test]
     fn rest_of_starts_at_the_first_word_not_started() {

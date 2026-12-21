@@ -199,6 +199,9 @@ struct App {
     live: live::Live,
     /// what the person said in another language, to show it in place of its English
     own: Mutex<own::Own>,
+    /// a sentence and its steps that the model was asked to put into words, and whether it is at it
+    worded: Mutex<Option<(String, Vec<String>)>>,
+    wording: AtomicBool,
     /// the running request has its own panel
     panel: AtomicBool,
     /// the panel is showing a blocker and waiting for the person's choice
@@ -250,12 +253,6 @@ impl App {
     /// A request, or a part of one, in the words that the person used.
     fn shown(&self, text: &str) -> String {
         self.own.lock().unwrap().shown(text)
-    }
-    /// Steps for the card. A step that is all of what was said is shown as it
-    /// was said; one of several has only its English words.
-    fn shown_steps(&self, steps: &[String]) -> Vec<String> {
-        let own = self.own.lock().unwrap();
-        steps.iter().map(|s| own.whole(s).unwrap_or_else(|| s.clone())).collect()
     }
     /// Is the job currently in the brain still the current request?
     fn job_current(&self) -> bool {
@@ -1739,8 +1736,12 @@ impl Tell for Popup {
         let _ = self.0.emit_to("pill", "panel", true);
         *s.plan_steps.lock().unwrap() = steps.to_vec();
         let _ = self.0.emit_to("pill", "plan", json!({"clear": true}));
-        let ask = s.shown(ask);
-        show_all(&self.0, "card", "card", json!({"ask": ask, "steps": s.shown_steps(steps)}));
+        let (ask, shown) = {
+            let mut own = s.own.lock().unwrap();
+            (own.card(ask), own.steps(steps))
+        };
+        // `ids` tell the steps apart while they have no words yet
+        show_all(&self.0, "card", "card", json!({"ask": ask, "steps": shown, "ids": steps}));
         // A voice answer resumes the plan without going through submit's
         // "think" pill state; replace the old blocker question on the pill
         // now that the task is running again (also cancels its rest timer).
@@ -1756,7 +1757,8 @@ impl Tell for Popup {
         // always the whole plan so far, not only what is new
         let s = self.0.state::<App>();
         *s.plan_steps.lock().unwrap() = steps.to_vec();
-        show_all(&self.0, "card", "more", json!({"steps": s.shown_steps(steps)}));
+        let shown = s.own.lock().unwrap().steps(steps);
+        show_all(&self.0, "card", "more", json!({"steps": shown, "ids": steps}));
     }
     fn step(&self, at: usize, how: Progress, text: &str) {
         if !self.live() {
@@ -1765,7 +1767,7 @@ impl Tell for Popup {
         if how == Progress::Now {
             let steps = self.0.state::<App>().plan_steps.lock().unwrap().clone();
             if steps.len() > 1 && at < steps.len() {
-                let _ = self.0.emit_to("pill", "plan", json!({"at": at, "total": steps.len(), "label": self.0.state::<App>().shown(&steps[at])}));
+                let _ = self.0.emit_to("pill", "plan", json!({"at": at, "total": steps.len(), "label": self.0.state::<App>().own.lock().unwrap().now(&steps[at])}));
             }
             if let Some(t) = self.0.state::<App>().speech_at.lock().unwrap().take() {
                 log(format_args!("latency: speech-start->first-action {} ms", t.elapsed().as_millis()));
@@ -1773,6 +1775,10 @@ impl Tell for Popup {
         }
         let how = match how { Progress::Now => "now", Progress::Done => "done", Progress::Wrong => "wrong" };
         log(format_args!("step {} {how}: {text}", at + 1));
+        // How a step went is told in English: for one that was asked for in another language, its mark tells it.
+        let s = self.0.state::<App>();
+        let foreign = s.plan_steps.lock().unwrap().get(at).is_some_and(|p| s.own.lock().unwrap().foreign(p));
+        let text = if foreign { "" } else { text };
         show_all(&self.0, "card", "step", json!({"at": at, "state": how, "text": text}));
     }
     fn seen(&self, picture: &str) {
@@ -2073,10 +2079,47 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
             Err(RecvTimeoutError::Timeout) => {
                 // Keep the single local model free for real requests: the screen
                 // is read ahead only when the person begins (Job::Ready).
+                word_steps(&app);
             }
             Err(RecvTimeoutError::Disconnected) => return,
         }
     }
+}
+/// Finds words in the person's language for the steps on the card. The model
+/// does one thing at a time, so this only happens once no request is being
+/// done, and any other question breaks it off. Until then the card shows the
+/// steps without words.
+fn word_steps(app: &AppHandle) {
+    let s = app.state::<App>();
+    let quiet = || !s.stopper.active() && !s.speaking.load(SeqCst);
+    let steps = s.plan_steps.lock().unwrap().clone();
+    let Some((said, open)) = s.own.lock().unwrap().missing(&steps) else { return };
+    if !quiet() || s.worded.lock().unwrap().as_ref() == Some(&(said.clone(), open.clone())) {
+        return;
+    }
+    let Ok(Mind::Local(m)) = s.mind.lock().unwrap().clone() else { return };
+    if s.wording.swap(true, SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let (s, t) = (app.state::<App>(), Instant::now());
+        // broken off: it is asked again when it is quiet
+        if let Some(found) = m.steps_as_said(&said, &open) {
+            trace::emit("steps_as_said", json!({"said": said, "steps": open, "words": found, "ms": t.elapsed().as_millis() as u64}));
+            let shown = {
+                let mut own = s.own.lock().unwrap();
+                own.learn(&said, &open, found.unwrap_or_default());
+                own.steps(&steps)
+            };
+            // an answer that is no use is not asked for twice
+            *s.worded.lock().unwrap() = Some((said, open));
+            if *s.plan_steps.lock().unwrap() == steps {
+                let _ = app.emit_to("card", "labels", json!({"steps": shown, "ids": steps}));
+            }
+        }
+        s.wording.store(false, SeqCst);
+    });
 }
 /// A step that stopped making progress is cancelled by the watchdog, so a
 /// hung model call or desktop call can never freeze the popup forever. The
@@ -2401,6 +2444,13 @@ impl PartialRun {
             own.add(&steps.join(", then "), said);
         }
     }
+    /// The same for steps that join a request which is already being done.
+    fn joins(&self, own: &mut own::Own, steps: &[String]) {
+        if self.own.is_none() {
+            own.add_plain(steps);
+        }
+        self.keep_own(own, steps);
+    }
     /// What to look at next: the words that were not started yet.
     fn extract(&self) -> Extract {
         Extract { key: self.key, text: self.latest.clone(), cursor: self.cursor.clone(), started: self.started.clone(), stopped: self.over && self.stopped, last: self.over }
@@ -2588,7 +2638,7 @@ fn push_steps(app: &AppHandle, p: &mut PartialRun, t: &mut Talk, steps: Vec<Stri
     let speaking = app.state::<App>().speaking.load(SeqCst);
     match p.line.clone() {
         Some(line) => {
-            p.keep_own(&mut app.state::<App>().own.lock().unwrap(), &steps);
+            p.joins(&mut app.state::<App>().own.lock().unwrap(), &steps);
             for st in &steps {
                 line.push(st.clone());
             }
@@ -2779,7 +2829,7 @@ fn follow(app: AppHandle, news: Receiver<Talking>) {
                 let Some(old) = before.take() else { continue };
                 let fresh = old.left(&steps);
                 if !fresh.is_empty() {
-                    old.keep_own(&mut s.own.lock().unwrap(), &fresh);
+                    old.joins(&mut s.own.lock().unwrap(), &fresh);
                 }
                 trace::emit("partial_append", json!({"steps": &fresh, "speaking": s.speaking.load(SeqCst), "before": true}));
                 for step in &fresh {
@@ -3770,7 +3820,7 @@ fn main() {
                     let _ = s.talk.send(Talking::Words(key, w.text.clone()));
                 }
             });
-            app.manage(App { heard: Arc::default(), live, own: Mutex::default(), talk, round: AtomicU64::new(0), job_round: AtomicU64::new(0), halted: Mutex::default(), speech_at: Mutex::default(), speech_ends: Mutex::default(), spoken: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), memory, panel: AtomicBool::new(false), blocker: Blocker::default(), card_height: Mutex::new(120.0), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), plan_steps: Mutex::default(), approval_waiting: AtomicBool::new(false), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), talk_key: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, pasted: Mutex::default(), updates: Mutex::new(updates), update_file, updating: AtomicBool::new(false), mind: Mutex::new(Err("The model is starting".into())) });
+            app.manage(App { heard: Arc::default(), live, own: Mutex::default(), worded: Mutex::default(), wording: AtomicBool::new(false), talk, round: AtomicU64::new(0), job_round: AtomicU64::new(0), halted: Mutex::default(), speech_at: Mutex::default(), speech_ends: Mutex::default(), spoken: Mutex::default(), still: Mutex::default(), chimes: AtomicU64::new(0), web: Mutex::default(), sources: Mutex::default(), trouble: Mutex::default(), phones: Arc::default(), memory, panel: AtomicBool::new(false), blocker: Blocker::default(), card_height: Mutex::new(120.0), jobs, mic: mic.clone(), engine: change, stopper: Stopper::default(), asked: Mutex::default(), plan_steps: Mutex::default(), approval_waiting: AtomicBool::new(false), talking: AtomicBool::new(false), speaking: AtomicBool::new(false), talk_key: AtomicBool::new(false), pressed: Mutex::default(), settings: Mutex::new(set.clone()), file, pasted: Mutex::default(), updates: Mutex::new(updates), update_file, updating: AtomicBool::new(false), mind: Mutex::new(Err("The model is starting".into())) });
             let h = app.handle().clone();
             {
                 let h = h.clone();

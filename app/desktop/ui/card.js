@@ -87,17 +87,18 @@
     follow(); fit();
   }
   /** A new plan, or a replan: steps that still have the same label at the same index keep their state and result. */
-  function merge(labels) {
+  function merge(labels, ids) {
     let same = true;
     const next = labels.map((label, i) => {
-      const old = steps[i];
-      if (same && old && old.label === label) return old;
-      same = false; return { label, state: "later", result: "", el: null, parts: null };
+      const old = steps[i], id = ids[i] ?? label;
+      if (same && old && old.id === id) { old.label = label; return old; }
+      same = false; return { id, label, state: "later", result: "", el: null, parts: null };
     });
     steps.forEach((s) => { if (!next.includes(s) && s.el) s.el.remove(); });
     steps = next;
   }
-  /** c: {ask, steps} */
+  /** c: {ask, steps, ids}. A step whose words are not known yet in the person's language is "";
+      its id tells it apart from the others and is never shown. */
   /** u: {offers: [{kind, title, notes, size_text}]} — the glass update card */
   function update(u) {
     const box = $("update"), offers = (u && u.offers) || [];
@@ -126,13 +127,13 @@
   function begin(c) {
     $("update").hidden = true; $("blocked").hidden = true; $("blocked").replaceChildren();
     $("approval").hidden = true; $("approval").replaceChildren(); $("worked").hidden = false;
-    merge((c.steps || []).map(String)); from = performance.now(); high = 0;
+    merge((c.steps || []).map(String), c.ids || []); from = performance.now(); high = 0;
     $("ask").textContent = c.ask; $("asked").hidden = !c.ask; $("seen").hidden = true; $("answer").replaceChildren(); $("answer").className = ""; $("sources").hidden = true; worked(true); show(true); paint();
   }
   /** s: {at, state: now | done | wrong, text} */
   function step(s) {
     const at = Number(s.at) || 0; if (at < 0 || at > 500) return;
-    while (steps.length <= at) steps.push({ label: "", state: "later", result: "", el: null, parts: null });
+    while (steps.length <= at) steps.push({ id: "", label: "", state: "later", result: "", el: null, parts: null });
     const x = steps[at];
     if (s.state === "now" || s.state === "done" || s.state === "wrong") x.state = s.state;
     const text = typeof s.text === "string" ? s.text.trim() : "";
@@ -146,8 +147,14 @@
   function more(c) {
     const all = (c.steps || []).map(String);
     if (!steps.length) { begin(c); return; }
-    all.forEach((label, i) => { if (i < steps.length) { if (!steps[i].label && label) steps[i].label = label; } else steps.push({ label, state: "later", result: "", el: null, parts: null }); });
+    all.forEach((label, i) => { if (i < steps.length) { if (!steps[i].label && label) steps[i].label = label; } else steps.push({ id: (c.ids || [])[i] ?? label, label, state: "later", result: "", el: null, parts: null }); });
     paint();
+  }
+  /** The words of steps that had none, once they are known. Never opens the card. */
+  function labels(c) {
+    let any = false;
+    steps.forEach((s, i) => { if (s.id === (c.ids || [])[i] && c.steps[i] && s.label !== c.steps[i]) { s.label = c.steps[i]; any = true; } });
+    if (any) paint();
   }
   function end() {
     $("blocked").hidden = true; $("blocked").replaceChildren();
@@ -282,7 +289,7 @@
   });
 
   if (T) {
-    for (const [name, f] of Object.entries({ card: begin, more, step, blocked, approval, answer, sources, end, update })) T.event.listen(name, (e) => f(e.payload));
+    for (const [name, f] of Object.entries({ card: begin, more, labels, step, blocked, approval, answer, sources, end, update })) T.event.listen(name, (e) => f(e.payload));
     T.event.listen("approval_clear", () => clearApproval(true));
     T.event.listen("reset", reset);
     T.event.listen("seen", (e) => { $("seen").onload = fit; $("seen").src = e.payload; $("seen").hidden = false; });

@@ -295,7 +295,17 @@ fn chime(app: &AppHandle, c: Cue) {
 /// For tests: with SWOOPLET_LOG set, everything the popup shows is also printed.
 fn log(what: std::fmt::Arguments) {
     if cfg!(debug_assertions) || std::env::var_os("SWOOPLET_LOG").is_some() {
-        eprintln!("{}", what.to_string().replace('\n', " / "));
+        let text = what.to_string().replace('\n', " / ");
+        eprintln!("{text}");
+        #[cfg(target_os = "windows")]
+        if let Some(v) = std::env::var_os("SWOOPLET_LOG") {
+            // A Windows GUI program has no console: with SWOOPLET_LOG set, also keep the lines in a file.
+            let path = if v == "1" { std::env::temp_dir().join("swooplet.log") } else { std::path::PathBuf::from(v) };
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                use std::io::Write;
+                let _ = writeln!(f, "{text}");
+            }
+        }
     }
 }
 fn say(app: &AppHandle, state: &str, text: &str) {
@@ -471,7 +481,8 @@ fn open(app: &AppHandle, talk: bool) {
 }
 fn show(app: &AppHandle, w: &WebviewWindow, talk: bool) {
     let s = app.state::<App>();
-    host::show(w, true);
+    // Windows: the pill at startup is shown without taking the keyboard from the person's app.
+    host::show(w, if cfg!(target_os = "windows") && w.label() == "pill" { talk } else { true });
     settle(app);
     // keep_engine owns starting/restarting the model. Asking it to restart
     // here raced with the first start and could leave a long task without a
@@ -1064,8 +1075,36 @@ fn check_json(app: &AppHandle, s: &App) -> Value {
     let others = rows.iter().filter(|r| r["state"] != "ok" && r["optional"] != true).count();
     json!({"rows": rows, "notice": if wayland { soon } else { String::new() }, "meta": if wayland { "Wayland — some things wait" } else if others == 0 { "All good" } else { "See below" }, "at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs())})
 }
-/// Only Linux has a system to check today; other platforms answer with nothing.
-#[cfg(not(target_os = "linux"))]
+/// One honest look at what this Windows desktop gives Swooplet today.
+#[cfg(target_os = "windows")]
+fn check_json(app: &AppHandle, s: &App) -> Value {
+    let set = s.set();
+    let row = |id: &str, what: &str, state: &str, note: &str, optional: bool| json!({"id": id, "what": what, "state": state, "note": note, "optional": optional});
+    let mut rows = Vec::new();
+    rows.push(row("session", "Session", "ok", "Windows desktop. Swooplet reads windows through UI Automation and uses the mouse and keyboard with SendInput.", false));
+    rows.push(row("see", "See the screen", "ok", "Swooplet can look at the screen. Its own windows are left out of pictures, and password fields are covered.", false));
+    rows.push(row("hands", "Mouse and keyboard", "ok", "Swooplet can use the mouse and the keyboard. Windows that run as administrator cannot be controlled; Swooplet says so plainly.", false));
+    rows.push(row("access", "Reading apps", "ok", "Swooplet can read what is inside windows and press their buttons. Windows that run as administrator are not readable.", false));
+    let key = s.talk_key.load(SeqCst);
+    rows.push(row("key", "Talk key", if key { "ok" } else { "warn" }, if key { format!("{} opens Swooplet.", set.key) } else { "Nobody has given Swooplet its talk key. Open it from the tray icon, or try a different key under Behaviour.".into() }.as_str(), false));
+    let (folder, beside) = folders(app);
+    let files = engine::look(&folder, &beside, &set);
+    rows.push(row("eyes", "Eyes for pictures", if files[2].is_ok() { "ok" } else { "warn" }, if files[2].is_ok() { "Swooplet can look at pictures of the screen, not only read windows." } else { "The eyes-and-ears file is not here yet, so Swooplet reads windows the plain way instead." }, true));
+    let voice = speak::voice_ready(app);
+    rows.push(row("voice", "Speaking replies", if voice { "ok" } else { "warn" }, if voice { "Swooplet's voice is on this computer." } else { "The voice is not set up on this computer yet. It downloads with the model, or switch Speaking under Behaviour on and it will be fetched." }, true));
+    let trouble = s.trouble.lock().unwrap().clone();
+    rows.push(row("ears", "Listening", if trouble.is_empty() { "ok" } else { "warn" }, if trouble.is_empty() { "The microphone is ready." } else { &trouble }, true));
+    let status = match &*s.mind.lock().unwrap() {
+        Ok(Mind::Local(_)) => "Ready. Runs on this computer".to_string(),
+        Ok(Mind::Provider(_)) => format!("Ready. Uses {}", VENDORS.iter().find(|v| v.id == set.vendor).map_or("", |v| v.name)),
+        Err(e) => e.clone(),
+    };
+    rows.push(row("model", "Model", if status.starts_with("Ready") { "ok" } else if status == "The model is starting" { "warn" } else { "missing" }, &status, false));
+    let others = rows.iter().filter(|r| r["state"] != "ok" && r["optional"] != true).count();
+    json!({"rows": rows, "notice": String::new(), "meta": if others == 0 { "All good" } else { "See below" }, "at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs())})
+}
+/// Other platforms answer with nothing.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn check_json(_app: &AppHandle, _s: &App) -> Value {
     Value::Null
 }
@@ -3488,7 +3527,7 @@ fn from_phone(app: &AppHandle, id: u64, g: phone::Got) {
             let _ = s.jobs.send(Job::Control(Act::Type(t, false)));
         }
         Got::Key(k) => {
-            let k = swooplet_brain::words::shortcut(&k.to_lowercase(), if cfg!(target_os = "macos") { swooplet_brain::words::Platform::Mac } else { swooplet_brain::words::Platform::Linux });
+            let k = swooplet_brain::words::shortcut(&k.to_lowercase(), if cfg!(target_os = "macos") { swooplet_brain::words::Platform::Mac } else if cfg!(target_os = "windows") { swooplet_brain::words::Platform::Windows } else { swooplet_brain::words::Platform::Linux });
             let _ = s.jobs.send(Job::Control(Act::Key(k, 1)));
         }
         Got::Scroll(x, y, lines) => {

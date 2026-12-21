@@ -9,9 +9,13 @@ pub use mac::film;
 mod linux;
 #[cfg(target_os = "linux")]
 use linux as native;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+use windows as native;
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod blank;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 use blank as native;
 
 pub use native::{ask_permission, choose_display, float, glance, permissions, show};
@@ -170,6 +174,10 @@ impl Host for Computer {
         let (mx, my) = self.native.mouse();
         (mx - x).hypot(my - y) > 12.0
     }
+    fn release_held(&self) {
+        #[cfg(target_os = "windows")]
+        self.native.release_held();
+    }
     fn media(&self, action: &str) -> Result<(), String> {
         self.native.media(action)
     }
@@ -279,6 +287,10 @@ impl Host for Computer {
     fn in_a_field(&self) -> Option<bool> {
         Some(self.native.focused_field())
     }
+    #[cfg(target_os = "windows")]
+    fn in_a_field(&self) -> Option<bool> {
+        Some(self.native.focused_field())
+    }
     #[cfg(target_os = "macos")]
     fn full_screen(&self) -> Option<bool> {
         self.native.full_screen()
@@ -286,6 +298,10 @@ impl Host for Computer {
     #[cfg(target_os = "macos")]
     fn knows_key(&self, keys: &str) -> bool {
         mac::knows_key(keys)
+    }
+    #[cfg(target_os = "windows")]
+    fn knows_key(&self, keys: &str) -> bool {
+        windows::knows_key(keys)
     }
     #[cfg(target_os = "macos")]
     fn digits(&self, words: &str) -> Option<String> {

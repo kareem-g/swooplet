@@ -13,3 +13,12 @@ will be corrected on request.
 
 Other components keep their own licences, listed in the README
 "Thanks to" section and in LICENSE.md.
+
+## Windows host
+
+The Windows host in `app/desktop/src/host/windows.rs` ports the approach of
+NVIDIA NOCA for UI Automation walking and caching, call deadlines, DPI
+awareness, stale/covered target checks and input cleanup. Files derived from
+it keep their Apache-2.0 notice and credit:
+
+NVIDIA NOCA, Apache-2.0, https://github.com/NVIDIA/NOCA

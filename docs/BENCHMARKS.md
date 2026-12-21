@@ -310,3 +310,23 @@ baselines.
 CI compile/dry-run is safe: `.github/workflows/app.yml` builds the Linux
 examples and runs `real_bench --mock --json` and `real_bench --dry-run
 --markdown` without a display or model.
+
+## Drags and long tasks on a Mac
+
+`app/desktop/mac_bench.py` says nine drags and eight tasks of four to eighteen
+steps to the real app, and looks at the result itself: files on the disk, the
+text of a file, and small pages served on `127.0.0.1` that report their own
+state. It counts how many parts of a long task were done, and for drags on a
+page how many moves came, the biggest one, how long it took, and whether the
+button came up again.
+
+```sh
+python3 app/desktop/mac_bench.py            # lists the tasks, does nothing
+python3 app/desktop/mac_bench.py --mock     # checks the set itself: no desktop, app or model
+app/desktop/mac_app.sh                      # test build
+python3 app/desktop/mac_bench.py --real --json before.json --label before
+python3 app/desktop/mac_bench.py --compare before.json after.json
+```
+
+`--real` takes the mouse and the screen for some minutes. Choose tasks by
+name or kind (`drag`, `long`). No real results are recorded here yet.

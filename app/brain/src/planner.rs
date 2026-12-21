@@ -391,7 +391,7 @@ pub fn split_schema() -> Value {
                 "type": "array",
                 "items": {"type": "string"},
                 "minItems": 1,
-                "maxItems": plan::MAX_SUBGOALS
+                "maxItems": plan::MAX_STEPS
             }
         },
         "required": ["steps"],

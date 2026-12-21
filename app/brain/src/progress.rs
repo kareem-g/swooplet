@@ -12,6 +12,11 @@ use serde_json::Value;
 
 /// Upper bound on retained action attempts.
 pub const MAX_ATTEMPTS: usize = 48;
+/// Steps kept in the ledger of a longer task, how many of them a model is
+/// shown, and how long the line of one can be.
+pub const MAX_NOTES: usize = 48;
+const SHOWN_NOTES: usize = 8;
+const MAX_NOTE_LINE: usize = 240;
 /// Upper bound on retained evidence records.
 pub const MAX_EVIDENCE: usize = 96;
 /// Upper bound on retained checkpoint choices.
@@ -121,6 +126,32 @@ impl AttemptStatus {
     }
 }
 
+/// What became of one step of a longer task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepOutcome {
+    /// done, and the screen changed with it
+    Seen,
+    /// done, but nothing on the screen has shown it yet
+    Unknown,
+    Failed,
+}
+
+/// One line of the ledger of a longer task: what the later steps need to know
+/// about this one, instead of everything that was on the screen.
+/// (The idea of such a ledger is from NVIDIA NOCA, see docs/NOTICES.md.)
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StepNote {
+    pub step: String,
+    pub outcome: StepOutcome,
+    /// what was in front once it was done
+    pub left: String,
+    /// what was done exactly: names and values that later steps may need
+    pub facts: Vec<String>,
+    /// the attempt it ended with
+    pub seq: u64,
+}
+
 /// One recorded attempt and its verification status.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AttemptRecord {
@@ -190,6 +221,8 @@ pub struct ProgressLedger {
     total_attempts: u64,
     verified_attempts: u64,
     last_changed: Option<bool>,
+    #[serde(default)]
+    notes: Vec<StepNote>,
 }
 
 impl Default for ProgressLedger {
@@ -207,6 +240,7 @@ impl Default for ProgressLedger {
             total_attempts: 0,
             verified_attempts: 0,
             last_changed: None,
+            notes: Vec::new(),
         }
     }
 }
@@ -433,6 +467,92 @@ impl ProgressLedger {
         };
         self.push_attempt(attempt);
         changed
+    }
+
+    /// A step of a longer task ended.
+    pub fn note_step(&mut self, step: &str, failed: bool, facts: &[String]) {
+        let last = self.attempts.last();
+        let outcome = match last {
+            _ if failed => StepOutcome::Failed,
+            Some(a) if a.changed => StepOutcome::Seen,
+            _ => StepOutcome::Unknown,
+        };
+        let seq = last.map_or(0, |a| a.seq);
+        self.notes.push(StepNote {
+            step: clip(step.trim(), MAX_ACTION_CHARS),
+            outcome,
+            left: String::new(),
+            facts: facts.iter().rev().take(4).rev().map(|f| clip(f, MAX_ACTION_CHARS)).collect(),
+            seq,
+        });
+        let over = self.notes.len().saturating_sub(MAX_NOTES);
+        self.notes.drain(..over);
+    }
+    /// What is in front when the screen is read again after a step.
+    pub fn note_left(&mut self, in_front: &str) {
+        if let Some(n) = self.notes.last_mut().filter(|n| n.left.is_empty()) {
+            n.left = clip(in_front, MAX_ACTION_CHARS);
+        }
+    }
+    pub fn notes(&self) -> &[StepNote] {
+        &self.notes
+    }
+    /// The ledger for a model, a line for each step. Short, however long the task is.
+    pub fn notes_text(&self) -> String {
+        let old = self.notes.len().saturating_sub(SHOWN_NOTES);
+        let mut out = if old > 0 { format!("({old} earlier steps are done)\n") } else { String::new() };
+        for n in &self.notes[old..] {
+            let outcome = match n.outcome {
+                StepOutcome::Seen => "done, seen on the screen",
+                StepOutcome::Unknown => "done, nothing seen yet",
+                StepOutcome::Failed => "failed",
+            };
+            let mut line = format!("- {}: {outcome}", n.step);
+            if !n.facts.is_empty() {
+                line.push_str(&format!("; {}", n.facts.join(", ")));
+            }
+            if !n.left.is_empty() {
+                line.push_str(&format!("; in front: {}", n.left));
+            }
+            out.push_str(&clip(&line, MAX_NOTE_LINE));
+            out.push('\n');
+        }
+        out
+    }
+
+    /// The screen was read after the last action, by the step that follows it:
+    /// a live desktop does not read it once more for every action. A change
+    /// counts for that action the same way as one seen at once.
+    pub fn observe_after(&mut self, before: &str, now: &str) -> bool {
+        if before == now {
+            return false;
+        }
+        let Some(last) = self.attempts.last_mut() else { return false };
+        if last.changed {
+            return true;
+        }
+        last.changed = true;
+        last.status = AttemptStatus::Verified;
+        last.after = Some(clip(now, MAX_KEY_CHARS));
+        last.note = "observable change".into();
+        let (step, action) = (last.seq, last.action.clone());
+        if let Some(note) = self.notes.iter_mut().rev().find(|n| n.seq == step && n.outcome == StepOutcome::Unknown) {
+            note.outcome = StepOutcome::Seen;
+        }
+        self.verified_attempts = self.verified_attempts.saturating_add(1).min(self.total_attempts);
+        self.last_changed = Some(true);
+        self.push_evidence(EvidenceRecord {
+            kind: EvidenceKind::ScreenChanged,
+            step,
+            action: Some(action),
+            before: Some(clip(before, MAX_KEY_CHARS)),
+            after: Some(clip(now, MAX_KEY_CHARS)),
+            changed: true,
+            detail: "screen changed when it was read again".into(),
+            condition: None,
+            screen_key: None,
+        });
+        true
     }
 
     /// Record an action that failed or could not be verified at all.
@@ -687,6 +807,30 @@ fn clip(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ledger_of_a_long_task_stays_short_and_exact() {
+        let mut l = ProgressLedger::new();
+        l.start_task("many things");
+        assert_eq!(l.notes_text(), "");
+        l.record_action("Typed 509.20", Some("a"), None, None, None);
+        l.note_step("copy the price", false, &["Typed 509.20".into()]);
+        assert_eq!(l.notes()[0].outcome, StepOutcome::Unknown);
+        l.note_left("Notes, Prices");
+        assert!(l.observe_after("a", "b"), "it showed when the screen was read again");
+        assert_eq!(l.notes_text(), "- copy the price: done, seen on the screen; Typed 509.20; in front: Notes, Prices\n");
+        l.note_step("press the elephant", true, &[]);
+        assert!(l.notes_text().contains("- press the elephant: failed\n"));
+        for i in 0..200 {
+            l.note_step(&format!("step {i} {}", "long ".repeat(100)), false, &["fact ".repeat(100)]);
+        }
+        assert_eq!(l.notes().len(), MAX_NOTES);
+        assert!(l.notes_text().chars().count() <= SHOWN_NOTES * (MAX_NOTE_LINE + 1) + 40);
+        // One that was saved by an older version can still be read.
+        let mut old = l.to_json();
+        old.as_object_mut().unwrap().remove("notes");
+        assert!(ProgressLedger::from_json(&old).unwrap().notes().is_empty());
+    }
 
     #[test]
     fn serde_round_trip_is_json_friendly() {

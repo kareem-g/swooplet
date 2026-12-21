@@ -438,6 +438,13 @@ impl Host for MockHost {
         self.0.borrow_mut().grid_shots += 1;
         Ok("cGlj".into())
     }
+    fn shot_pair(&self, _part: Option<[f64; 4]>, _w: u32, _h: u32) -> Result<(String, String), String> {
+        self.0.borrow_mut().grid_shots += 1;
+        Ok(("cGlj".into(), "cGlj".into()))
+    }
+    fn probe_shot(&self, _part: [f64; 4]) -> Option<String> {
+        None
+    }
     fn act(&self, action: &Act) -> Result<(), String> {
         let mut state = self.0.borrow_mut();
         state.actions.push(action.clone());

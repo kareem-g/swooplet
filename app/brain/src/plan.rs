@@ -32,6 +32,10 @@ use serde_json::{Value, json};
 
 /// Maximum subgoals retained in a plan.
 pub const MAX_SUBGOALS: usize = 16;
+/// Maximum steps a request may be split into. They are done one after the
+/// other as they were said, so there can be more of them than subgoals that
+/// are each verified; still fewer than the controller's own limit.
+pub const MAX_STEPS: usize = 32;
 /// Maximum characters kept in a subgoal description.
 pub const MAX_DESCRIPTION_CHARS: usize = 280;
 /// Maximum characters kept in a normalized visible completion condition.
@@ -948,8 +952,8 @@ pub fn validate_split(request: &str, steps: &[String]) -> Result<Vec<String>, St
     if steps.is_empty() {
         return Err("the split has no steps".into());
     }
-    if steps.len() > MAX_SUBGOALS {
-        return Err(format!("the split has {} steps, more than {MAX_SUBGOALS}", steps.len()));
+    if steps.len() > MAX_STEPS {
+        return Err(format!("the split has {} steps, more than {MAX_STEPS}", steps.len()));
     }
     let request_words = word_tokens(request);
     if request_words.is_empty() {

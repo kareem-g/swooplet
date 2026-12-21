@@ -117,6 +117,7 @@ impl Host for Computer {
         self.native.shot(part, w, h)
     }
     fn act(&self, a: &Act) -> Result<(), String> {
+        let mut drag = None;
         // the glass cursor swoops to where this will land, as it lands
         let shown = self.app.state::<crate::App>().set().agent_cursor;
         let k = if shown { self.dots() } else { 1.0 };
@@ -136,10 +137,14 @@ impl Host for Computer {
                 if let Some(name) = matches!(a, Act::Open(_)).then(|| self.native.app_name(&e.name)).flatten() {
                     e.name = name; // not its id
                 }
-                self.mark(e);
+                self.mark(e.clone());
+                drag = Some(e).filter(|e| e.kind == "dragStart");
             }
         }
         let r = self.native.act(a);
+        if let Some(end) = drag.filter(|_| r.is_ok()).and_then(|e| crate::cursor::dragged(&e, next_seq())) {
+            self.mark(end);
+        }
         if shown && r.is_ok() {
             // and a window is marked again where it went
             if let Some(e) = crate::cursor::after_act(a, next_seq(), || self.native.window_rect().map(points)) {
@@ -148,6 +153,10 @@ impl Host for Computer {
         }
         self.own_cursor.set(Some(self.native.mouse()));
         r
+    }
+    #[cfg(target_os = "macos")]
+    fn window_frame(&self) -> Option<swooplet_brain::view::WindowFrame> {
+        self.native.window_frame()
     }
     fn frame_key(&self) -> Option<u64> {
         // Cheap fingerprint of the frame the live capture lane last produced:

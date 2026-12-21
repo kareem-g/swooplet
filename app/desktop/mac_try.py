@@ -28,12 +28,15 @@ def ask(name, words, right, before=None, answer=None, most=60):
     if not ok: print("      " + "\n      ".join(log()[n:].strip().splitlines()[-12:])); print("      on screen:", see()[:700])
 text = lambda f: (time.sleep(0.5), f.read_text(errors="replace"))[1]
 done = lambda e: e and e[1] == "done"
-if __name__ == "__main__":
+def start():
+    """the test build of Swooplet, started anew, with its log"""
     tell("--quit") if sp.run(["pgrep", "-f", str(EXE)], capture_output=True).stdout else None; time.sleep(1); LOG.write_text("")
     sp.run(["open", "--env", "SWOOPLET_LOG=1", "--env", "SWOOPLET_EAR=1", "--stdout", LOG, "--stderr", LOG, APP], check=True)
     until(lambda: "model: ready" in log(), 60); time.sleep(1)                      # a second start before that would become a second Swooplet
     s = until(lambda: see(), 30); print("Swooplet runs:", (s or "no answer")[:160])
     if "permissions (true" not in (s or ""): sys.exit("Accessibility is not allowed yet: System Settings, Privacy & Security, Accessibility, Swooplet")
+if __name__ == "__main__":
+    start()
     save = lambda f: (tell("--do", "save it"), time.sleep(1.2), text(f))[2]
     ask("open", "open the calculator", lambda f, e: done(e) and "Calculator" in see())
     ask("list", "make me a grocery list with milk, eggs and bread", lambda f, e: all(w in save(f).lower() for w in ("milk", "egg", "bread")), paper)

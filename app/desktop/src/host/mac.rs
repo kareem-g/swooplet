@@ -27,9 +27,11 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use swooplet_brain::apps::AppEntry;
+use swooplet_brain::drag::{self, Hand, What};
 use swooplet_brain::ears::base64;
 use swooplet_brain::menus::{Entry, Walk};
 use swooplet_brain::run::{Act, Rect, Spot};
+use swooplet_brain::view::WindowFrame;
 use swooplet_brain::words::{How, Item, Platform, Row, Screen};
 use tauri::{AppHandle, Manager, WebviewWindow};
 
@@ -135,6 +137,23 @@ impl El {
     }
     fn rect(&self) -> Option<Rect> {
         rect(&self.get("AXPosition")?, &self.get("AXSize")?)
+    }
+    /// Where the pictures and names in a row are, in order.
+    fn inner_rects(&self) -> Vec<Rect> {
+        let mut found = vec![];
+        let mut next = std::collections::VecDeque::from([(self.clone(), 0)]);
+        let until = Instant::now() + Duration::from_millis(120);
+        while let Some((e, deep)) = next.pop_front() {
+            if found.len() > 3 || Instant::now() > until {
+                break;
+            }
+            if deep > 0 && matches!(e.text("AXRole").as_str(), "AXImage" | "AXStaticText" | "AXTextField") {
+                found.extend(e.rect());
+            } else if deep < 4 {
+                next.extend(e.els("AXChildren").into_iter().take(8).map(|k| (k, deep + 1)));
+            }
+        }
+        found
     }
     fn set(&self, name: &str, v: &CFType) -> bool {
         unsafe { AXUIElementSetAttributeValue(self.raw(), CFString::new(name).as_concrete_TypeRef(), v.as_CFTypeRef()) == kAXErrorSuccess }
@@ -1538,6 +1557,11 @@ fn type_text(t: &str, soft: bool, by: usize) -> Result<(), String> {
     Ok(())
 }
 fn mouse(kind: CGEventType, x: f64, y: f64, button: CGMouseButton, clicks: i64) -> Result<(), String> {
+    post(&mouse_event(kind, x, y, button, clicks)?);
+    std::thread::sleep(Duration::from_millis(12));
+    Ok(())
+}
+fn mouse_event(kind: CGEventType, x: f64, y: f64, button: CGMouseButton, clicks: i64) -> Result<CGEvent, String> {
     let e = CGEvent::new_mouse_event(source()?, kind, CGPoint::new(x, y), button).map_err(|_| "The mouse is not reachable")?;
     e.set_flags(CGEventFlags::empty());
     e.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, clicks);
@@ -1545,8 +1569,52 @@ fn mouse(kind: CGEventType, x: f64, y: f64, button: CGMouseButton, clicks: i64) 
         e.set_integer_value_field(EventField::MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER, window);
         e.set_integer_value_field(EventField::MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE_THIS_EVENT, window);
     }
-    post(&e);
-    std::thread::sleep(Duration::from_millis(12));
+    Ok(e)
+}
+/// The mouse during one drag. The time between the steps is kept by the clock
+/// and not added to what each event takes, so the speed stays even.
+struct Mouse {
+    began: Instant,
+    at: (f64, f64),
+}
+impl Hand for Mouse {
+    fn until(&mut self, at: Duration) -> Duration {
+        let now = self.began.elapsed();
+        if now < at {
+            std::thread::sleep(at - now);
+        }
+        self.began.elapsed().saturating_sub(at)
+    }
+    fn put(&mut self, what: What, x: f64, y: f64) -> Result<(), String> {
+        let (kind, clicks) = match what {
+            What::Move => (CGEventType::MouseMoved, 0),
+            What::Press => (CGEventType::LeftMouseDown, 1),
+            What::Drag => (CGEventType::LeftMouseDragged, 1),
+            What::Release => (CGEventType::LeftMouseUp, 1),
+        };
+        let e = mouse_event(kind, x, y, CGMouseButton::Left, clicks)?;
+        // Some apps follow how far the mouse went and not where it is.
+        if matches!(what, What::Move | What::Drag) {
+            e.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, (x.round() - self.at.0.round()) as i64);
+            e.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, (y.round() - self.at.1.round()) as i64);
+        }
+        self.at = (x, y);
+        post(&e);
+        Ok(())
+    }
+}
+fn drag_from_to(from: (f64, f64), to: (f64, f64)) -> Result<(), String> {
+    drag::perform(from, to, &mut Mouse { began: Instant::now(), at: pointer() })?;
+    // The pointer arrives a moment after its last event. Who asks where it is
+    // before that would think that the person has moved it, and stop the task.
+    let until = Instant::now() + Duration::from_millis(250);
+    while TO.get().is_none() && Instant::now() < until {
+        let (x, y) = pointer();
+        if (x - to.0).hypot(y - to.1) < 2.0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     Ok(())
 }
 fn click(how: How, x: f64, y: f64) -> Result<(), String> {
@@ -2008,6 +2076,18 @@ impl Native {
         }
         Some(s)
     }
+    /// Cheap state of the front window for state-bound visual clicks: app,
+    /// title, bounds in logical points and display scale, without an AX tree scan.
+    pub fn window_frame(&self) -> Option<WindowFrame> {
+        let d = CGDisplay::main();
+        let scale = d.display_mode().map(|m| m.pixel_width() as f64 / m.width().max(1) as f64).unwrap_or(1.0);
+        let f = self.target()?;
+        let app = f.localizedName().map(|n| n.to_string()).unwrap_or_default();
+        let pid = f.processIdentifier();
+        let w = window_of(&El::app(pid))?;
+        let r = w.rect()?;
+        Some(WindowFrame { app, title: w.text("AXTitle"), bounds: [r.x, r.y, r.w, r.h], scale })
+    }
     pub fn shot(&self, part: Option<[f64; 4]>, w: u32, h: u32) -> Result<String, String> {
         picture(part, w, h, 0.9).map(|b| base64(&b))
     }
@@ -2075,18 +2155,14 @@ impl Native {
                 mouse(CGEventType::MouseMoved, x, y, CGMouseButton::Left, 0)
             }
             Act::Drag(from, to) => {
-                use CGEventType::*;
-                let ((ax, ay), (bx, by)) = (self.spot(from)?, self.spot(to)?);
-                let l = CGMouseButton::Left;
-                mouse(MouseMoved, ax, ay, l, 0)?;
-                mouse(LeftMouseDown, ax, ay, l, 1)?;
-                std::thread::sleep(Duration::from_millis(120));
-                for i in 1..=20 {
-                    let k = i as f64 / 20.0;
-                    mouse(LeftMouseDragged, ax + (bx - ax) * k, ay + (by - ay) * k, l, 1)?;
-                }
-                std::thread::sleep(Duration::from_millis(150));
-                mouse(LeftMouseUp, bx, by, l, 1)
+                let hold = match from {
+                    Spot::Row(r) if r.role == "item" => {
+                        let (e, at) = self.element(r)?;
+                        drag::hold_of(at, &e.inner_rects())
+                    }
+                    s => self.spot(s)?,
+                };
+                drag_from_to(hold, self.spot(to)?)
             }
             Act::Scroll(way, by) => self.scroll(way, *by),
             Act::Type(t, soft) => {

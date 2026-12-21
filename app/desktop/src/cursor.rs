@@ -179,6 +179,15 @@ pub fn stays(since_last_mark: Option<Duration>) -> Duration {
     since_last_mark.map_or(Duration::ZERO, |t| SEEN.saturating_sub(t))
 }
 
+/// The end of the drag that `start` began, once the button is up again: the
+/// marker shows the drop when and where it really happened.
+pub fn dragged(start: &CursorEvent, seq: u64) -> Option<CursorEvent> {
+    let end = start.rect.filter(|_| start.kind == "dragStart")?;
+    let mut e = CursorEvent { kind: "dragEnd", at: Some((end.x, end.y)), rect: None, seq, ..start.clone() };
+    e.label.clear();
+    Some(e)
+}
+
 /// Human-readable key/shortcut label for the cursor chip. Keeps the
 /// structure of the shortcut but never carries typed text.
 pub fn key_label(k: &str) -> String {
@@ -370,6 +379,17 @@ mod tests {
         assert_eq!(v["label"], "dynamic label");
         assert_eq!(v["lang"], "xx");
         assert_eq!(CursorEvent::new("click", 3).label, "");
+    }
+
+    #[test]
+    fn a_drag_ends_where_and_when_it_was_let_go() {
+        let to = |s: &Spot| match s { Spot::At(x, y) => Some(((*x, *y), None)), _ => None };
+        let start = for_act(&Act::Drag(Spot::At(10.0, 20.0), Spot::At(300.0, 40.0)), 4, to, |_| None).unwrap();
+        assert_eq!((start.kind, start.at), ("dragStart", Some((10.0, 20.0))));
+        let end = dragged(&start, 5).unwrap();
+        assert_eq!((end.kind, end.at, end.rect, end.seq), ("dragEnd", Some((300.0, 40.0)), None, 5));
+        let click = for_act(&Act::Click(How::Click, Spot::At(1.0, 2.0)), 6, to, |_| None).unwrap();
+        assert!(dragged(&click, 7).is_none());
     }
 
     #[test]

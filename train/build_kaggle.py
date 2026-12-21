@@ -4,14 +4,14 @@
   python build_kaggle.py OUT.ipynb '{}' VERSION_ID ... --round measure                            the same tests on the weights as they are, nothing is trained
   python build_kaggle.py OUT.ipynb '{"MAX_PICS": 60000}' --round steps                            real long tasks, drags and Windows (agentnet_steps.py), no graphics card
 Add --gpu one for one A100, RTX 5090 or RTX PRO 6000 instead of the two T4s of Kaggle, and --big for a bigger model on such a card.
-VERSION_ID: the notebook versions whose output it needs (real clicks, real long tasks, spoken commands, the trained weights).
+VERSION_ID: the notebook versions whose output it needs: real clicks 383669844, spoken commands 383782700, and the real long tasks once the notebook of --round steps has run. The trained weights come from the public model page.
 In Kaggle: new notebook > File > Import Notebook, accelerator "GPU T4 x2" (none for steps), internet on, then Save Version > Save & Run All."""
 import argparse, json
 from pathlib import Path
 A = argparse.ArgumentParser(usage=__doc__); A.add_argument("out"); A.add_argument("settings"); A.add_argument("versions", nargs="*", type=int); A.add_argument("--round", default="lfm", choices=["lfm", "omni", "next", "measure", "steps"]); A.add_argument("--gpu", default="t4", choices=["t4", "one"]); A.add_argument("--big", action="store_true")
-NEXT = {"START_FROM": "swooplet_lora.safetensors", "START_AT": 60090, "LR": 1e-4, "LR_VISION": 5e-5, "SHARE": {"picture": 0.40, "steps": 0.15, "list": 0.11, "long": 0.08, "lang": 0.11, "windows": 0.03, "voice": 0.08, "keep": 0.04},
+NEXT = {"START_FROM": "https://huggingface.co/kareemgameel/Swooplet-Omni-2B/resolve/main/swooplet_lora.safetensors", "START_AT": 60090, "LR": 1e-4, "LR_VISION": 5e-5, "SHARE": {"picture": 0.40, "steps": 0.15, "list": 0.11, "long": 0.08, "lang": 0.11, "windows": 0.03, "voice": 0.08, "keep": 0.04},
         "WINDOWS_SHARE": 0.55, "HARD": 3, "LANG_CLICKS": 0.12, "DRAGS": 2, "DRAG_SHARE": 0.35, "SMALL_LOOK": 0.75, "SMALLEST": 200, "PARTS": [0.2, 0.55], "GRID": 0.35, "LONGEST": 3000,
-        "LOOKS": [[600, 0.3, 200, True], [400, 0.3, 200], [300, 0.35, 200], [200, 0.4, 256], [300, 0.35, 200, True]]}
+        "LOOKS": [[600, 0.3, 200, True], [300, 0.35, 200]]}
 ONE = {"BF16": True, "ACCUM": 16, "SAVE_MEMORY": False, "WORKERS": 8, "OUT": "out", "INPUT": "input", "RESUME": True, "SAVE_MINUTES": 20}
 # A bigger model has no ears: spoken commands stay with Swooplet-Omni-2B. The names of its layers and its licence are to be checked before the first run (NEXT_ROUND.md).
 BIG = {"BASE": "mPLUG/GUI-Owl-1.5-4B-Instruct", "NAME": "Swooplet-Eyes-4B", "TARGET": r"model\.language_model\..*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$|model\.visual\..*\.(qkv|proj|linear_fc1|linear_fc2)$", "MAX_TOKENS": 1000, "SAVE_MEMORY": True, "NEED_VOICE": 0, "GGUF": False, "R": 32}
@@ -22,7 +22,7 @@ def settings_of(kind, own, gpu="t4", big=False):
     if gpu == "one" and kind != "steps": s.update(ONE)
     if big:
         assert gpu == "one", "--big needs --gpu one"; s.update(BIG); [s.pop(k, None) for k in ("START_FROM", "START_AT")]; s.update(LR=2e-4, LR_VISION=1e-4); s["SHARE"] = {**s["SHARE"], "voice": 0}
-    if kind == "measure": s.update(TRAIN_MINUTES=0, KEEP_MINUTES=0, EXPORT=False, SCORE_PART=1); s["SHARE"] = {**s["SHARE"], "keep": 0}
+    if kind == "measure": s.update(TRAIN_MINUTES=0, EXPORT=False, LOOKS=[[600, 0.3, 200, True], [400, 0.3, 200], [300, 0.35, 200], [200, 0.4, 256], [300, 0.35, 200, True]]); s["SHARE"] = {**s["SHARE"], "keep": 0, "steps": 0}          # the real long tasks are tested when they are attached, but not needed
     share = {**s.get("SHARE", {}), **own.get("SHARE", {})}; return {**s, **own, **({"SHARE": share} if share else {})}
 def notebook(kind, settings, versions=(), gpu="t4"):
     here = Path(__file__).parent; cpu = kind == "steps"
@@ -42,8 +42,7 @@ os.environ["OMP_NUM_THREADS"] = "1"
 os.makedirs("input", exist_ok=True); os.environ["KAGGLEHUB_CACHE"] = os.path.abspath("input")
 !pip install -q kagglehub pyarrow 2>&1 | tail -1
 import kagglehub
-for name in ("swooplet-data", "aswooplet-voice", "swooplet-steps"): print(name, kagglehub.notebook_output_download(f"kareemgameel/{name}"))
-!curl -fL -o input/swooplet_lora.safetensors https://huggingface.co/kareemgameel/Swooplet-Omni-2B/resolve/main/swooplet_lora.safetensors"""
+for name in ("swooplet-data", "aswooplet-voice", "swooplet-steps"): print(name, kagglehub.notebook_output_download(f"kareemgameel/{name}"))"""
     kaggle = {**({} if cpu else {"accelerator": "nvidiaTeslaT4"}), "dataSources": [{"sourceType": "kernelVersion", "sourceId": v} for v in versions], "isGpuEnabled": not cpu, "isInternetEnabled": True, "language": "python", "sourceType": "notebook"}
     return {"cells": [code(f"%%writefile {where}{f}\n" + (here / f).read_text()) for f in files] + ([code(data)] if gpu == "one" and not cpu else []) + [code(run)],
             "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"}, "language_info": {"name": "python"}, "kaggle": kaggle}, "nbformat": 4, "nbformat_minor": 4}

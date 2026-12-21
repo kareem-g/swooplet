@@ -184,7 +184,7 @@ if WORLD > 1: [dist.broadcast(p.data, 0) for m in lora.values() for p in (m.a, m
 AGAIN = bool(G.get("RESUME")) and (OUT / "resume.pt").exists()
 if AGAIN or G.get("START_FROM"):
     from safetensors.torch import load_file
-    found = [OUT / "swooplet_lora.safetensors"] if AGAIN else find(G["START_FROM"]); assert found, "START_FROM was not found in INPUT"
+    found = [OUT / "swooplet_lora.safetensors"] if AGAIN else [in_turn(lambda: fetch(G["START_FROM"], WORK / "start.safetensors"))] if G["START_FROM"].startswith("https://") else find(G["START_FROM"]); assert found, "START_FROM was not found in INPUT"
     sd = load_file(found[0]); [(m.a.data.copy_(sd[n + ".a"]), m.b.data.copy_(sd[n + ".b"])) for n, m in lora.items()]; say("going on from", found[0])
 if G.get("SAVE_MEMORY", True): model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 say(len(lora), "layers get a trained part,", round(sum(m.a.numel() + m.b.numel() for m in lora.values()) / 1e6, 1), "million numbers")

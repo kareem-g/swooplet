@@ -103,7 +103,9 @@ def omni_tests(held, pools, seed=78):
         if k < 12: text, rows = a_list(); out.append(("question", text, TELL_TEST[k % 6], "tell"))
     return out
 
-def norm(t): return re.sub(r"[^a-z0-9 ]", "", t.lower()).split()
+def norm(t):
+    """The words without capitals and dots. Other languages do not all put spaces between words, so there only the letters count."""
+    return re.sub(r"[^a-z0-9 ]", "", t.lower()).split() if t.isascii() else [re.sub(r"[\W_]", "", t.lower())]
 def right(got, want):
     """Same action; the words after "next" may differ in capitals and dots."""
     g, w = got.strip().split("\n"), want.strip().split("\n")

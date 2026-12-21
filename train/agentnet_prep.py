@@ -95,6 +95,23 @@ def take(job):                                     # one worker: unpack some pic
             except Exception as e: done.append((k, repr(e)[:150]))
     return done
 
+def fetch_pictures(need, idx, pool, clock):            # {name: where it is now}; downloads the zip part by part
+    parts, where, bad, cpu = collections.defaultdict(list), {}, [], os.cpu_count() or 4
+    for k in need: parts[idx[k][0]].append((k, idx[k]))
+    with ThreadPoolExecutor(2) as net:
+        get = lambda k: curl(ZIP + part_name(k), dest=TMP / part_name(k)); coming = {k: net.submit(get, k) for k in (0, 1)} if not LIMIT else {}
+        for k in range(LAST + 1):
+            if not LIMIT:
+                coming[k].result()
+                if k < LAST: coming[k + 1].result()                        # a picture may end in the next part
+                if k + 2 <= LAST: coming[k + 2] = net.submit(get, k + 2)
+            it = parts[k]; jobs = [(f"pics_{k:02d}_{w}.bin", it[w::cpu]) for w in range(cpu) if it[w::cpu]]
+            for res in pool.map(take, jobs):
+                for key, v in res: (bad.append((key, v)) if isinstance(v, str) else where.__setitem__(key, v))
+            (TMP / part_name(k)).unlink(missing_ok=True)
+            if not LIMIT: print(clock(), f"part {k + 1}/24", len(where), "pictures", len(bad), "failed", bad[-1:], flush=True)
+    assert len(bad) < 0.02 * len(need) + 2, bad[:5]; return where
+
 # ---------- the same button in other pictures of the task ----------
 def open_pic(p):
     with open(OUT / p[0], "rb") as f: f.seek(p[1]); return Image.open(io.BytesIO(f.read(p[2])))
@@ -116,22 +133,10 @@ def spread(job):
 
 if __name__ == "__main__":
     t0 = time.time(); clock = lambda: f"[{(time.time() - t0) / 60:.1f} min]"; OUT.mkdir(parents=True, exist_ok=True); TMP.mkdir(parents=True, exist_ok=True); cpu = os.cpu_count() or 4
-    tasks = choose(); idx = directory(); need = sorted({k for _, f in tasks.values() for k in f if k in idx}, key=lambda k: idx[k][:2]); parts = collections.defaultdict(list)
-    for k in need: parts[idx[k][0]].append((k, idx[k]))
-    print(clock(), len(tasks), "tasks,", len(need), "pictures", flush=True); where, bad = {}, []
-    with ProcessPoolExecutor(cpu) as pool, ThreadPoolExecutor(2) as net:
-        get = lambda k: curl(ZIP + part_name(k), dest=TMP / part_name(k)); coming = {k: net.submit(get, k) for k in (0, 1)} if not LIMIT else {}
-        for k in range(LAST + 1):
-            if not LIMIT:
-                coming[k].result()
-                if k < LAST: coming[k + 1].result()                        # a picture may end in the next part
-                if k + 2 <= LAST: coming[k + 2] = net.submit(get, k + 2)
-            it = parts[k]; jobs = [(f"pics_{k:02d}_{w}.bin", it[w::cpu]) for w in range(cpu) if it[w::cpu]]
-            for res in pool.map(take, jobs):
-                for key, v in res: (bad.append((key, v)) if isinstance(v, str) else where.__setitem__(key, v))
-            (TMP / part_name(k)).unlink(missing_ok=True)
-            if not LIMIT: print(clock(), f"part {k + 1}/24", len(where), "pictures", len(bad), "failed", bad[-1:], flush=True)
-        assert len(bad) < 0.02 * len(need) + 2, bad[:5]
+    tasks = choose(); idx = directory(); need = sorted({k for _, f in tasks.values() for k in f if k in idx}, key=lambda k: idx[k][:2])
+    print(clock(), len(tasks), "tasks,", len(need), "pictures", flush=True)
+    with ProcessPoolExecutor(cpu) as pool:
+        where = fetch_pictures(need, idx, pool, clock)
         stat = collections.Counter()
         with open(OUT / "agentnet.jsonl", "w") as f:
             for rows in pool.map(spread, [(t, o, found, {k: where[k] for k in found if k in where}) for t, (o, found) in tasks.items()], chunksize=1 if LIMIT else 16):

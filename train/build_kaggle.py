@@ -3,7 +3,7 @@
   python build_kaggle.py OUT.ipynb '{"TRAIN_MINUTES": 170}' VERSION_ID ... --round next           the all-in-one Swooplet with everything new (NEXT_ROUND.md)
   python build_kaggle.py OUT.ipynb '{}' VERSION_ID ... --round measure                            the same tests on the weights as they are, nothing is trained
   python build_kaggle.py OUT.ipynb '{"MAX_PICS": 60000}' --round steps                            real long tasks, drags and Windows (agentnet_steps.py), no graphics card
-Add --gpu one for one A100, RTX 5090 or RTX PRO 6000 instead of the two T4s of Kaggle, and --big for a bigger model on such a card.
+Add --gpu one for one A100, RTX 5090 or RTX PRO 6000 instead of the two T4s of Kaggle, and --big (with --round next or measure) for a bigger model on such a card.
 VERSION_ID: the notebook versions whose output it needs: real clicks 383669844, spoken commands 383782700, and the real long tasks once the notebook of --round steps has run. The trained weights come from the public model page.
 In Kaggle: new notebook > File > Import Notebook, accelerator "GPU T4 x2" (none for steps), internet on, then Save Version > Save & Run All."""
 import argparse, json
@@ -21,7 +21,7 @@ def settings_of(kind, own, gpu="t4", big=False):
     s = {} if kind in ("lfm", "omni", "steps") else dict(NEXT)
     if gpu == "one" and kind != "steps": s.update(ONE)
     if big:
-        assert gpu == "one", "--big needs --gpu one"; s.update(BIG); [s.pop(k, None) for k in ("START_FROM", "START_AT")]; s.update(LR=2e-4, LR_VISION=1e-4); s["SHARE"] = {**s["SHARE"], "voice": 0}
+        assert gpu == "one", "--big needs --gpu one"; assert kind in ("next", "measure"), "--big is only for --round next or measure"; s.update(BIG); [s.pop(k, None) for k in ("START_FROM", "START_AT")]; s.update(LR=2e-4, LR_VISION=1e-4); s["SHARE"] = {**s["SHARE"], "voice": 0}
     if kind == "measure": s.update(TRAIN_MINUTES=0, EXPORT=False, LOOKS=[[600, 0.3, 200, True], [400, 0.3, 200], [300, 0.35, 200], [200, 0.4, 256], [300, 0.35, 200, True]]); s["SHARE"] = {**s["SHARE"], "keep": 0, "steps": 0}          # the real long tasks are tested when they are attached, but not needed
     share = {**s.get("SHARE", {}), **own.get("SHARE", {})}; return {**s, **own, **({"SHARE": share} if share else {})}
 def notebook(kind, settings, versions=(), gpu="t4"):

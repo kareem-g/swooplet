@@ -10,6 +10,7 @@
   function words(to, line) { line.split(/\*\*(.+?)\*\*/).forEach((t, i) => t && to.append(i % 2 ? make("strong", { textContent: t }) : t)); return to; }
   function read(text) {
     const all = []; let list = null;
+    const make = (tag, props) => Object.assign(document.createElement(tag), { dir: "auto" }, props);   // each paragraph runs its own way
     for (const line of text.split("\n")) {
       const [, title] = line.match(/^#{1,4}\s+(.*)/) || [], [, dot] = line.match(/^\s*[-*•]\s+(.*)/) || [], [, n, item] = line.match(/^\s*(\d+)[.)]\s+(.*)/) || [];
       if (dot !== undefined || item !== undefined) {

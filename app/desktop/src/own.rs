@@ -234,6 +234,28 @@ mod tests {
         assert_eq!(o.step("Close it"), None);
     }
     #[test]
+    fn every_script_is_shown_as_it_was_said() {
+        let english = "Open the mail, then read the last message";
+        let steps = list(&["Open the mail", "read the last message"]);
+        for said in [
+            "apri la posta e leggi l'ultimo messaggio",
+            "открой почту и прочитай последнее письмо",
+            "افتح البريد واقرأ آخر رسالة",
+            "मेल खोलो और आखिरी संदेश पढ़ो",
+            "メールを開いて最後のメッセージを読んで",
+            "메일을 열고 마지막 메시지를 읽어 줘",
+            "เปิดอีเมลแล้วอ่านข้อความล่าสุด",
+            "मेल खोलो और last message पढ़ो",
+        ] {
+            let mut o = Own::default();
+            o.begin(english);
+            o.add(english, said);
+            assert_eq!(o.card(english), said);
+            assert_eq!(o.steps(&steps), ["", ""], "{said}");
+            assert_eq!(o.missing(&steps), Some((said.into(), steps.clone())));
+        }
+    }
+    #[test]
     fn an_english_request_never_asks_for_step_words() {
         let mut o = Own::default();
         o.add("Open YouTube", "打开YouTube");

@@ -135,6 +135,10 @@ impl Blocker {
     fn payload(&self) -> Option<Value> {
         self.view.lock().unwrap().clone()
     }
+    /// Is this one of the choices on the card, word for word?
+    fn offers(&self, text: &str) -> bool {
+        self.payload().is_some_and(|v| v["options"].as_array().into_iter().flatten().any(|o| o.as_str() == Some(text)))
+    }
     fn why(&self) -> String {
         self.view.lock().unwrap().as_ref().and_then(|v| v["why"].as_str()).unwrap_or_default().to_string()
     }
@@ -1931,6 +1935,11 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
             Ok(Job::Type(_, _, round) | Job::Hear(_, _, round) | Job::Follow(_, _, round)) if round != s.round() => {} // stopped before it began
             Ok(Job::Type(t, seen, round)) => {
                 s.job_round.store(round, SeqCst);
+                let t = typed_in_english(&app, t);
+                if round != s.round() {
+                    continue; // stopped while it was read
+                }
+                s.job_round.store(round, SeqCst);
                 if update_choice(&app, &t) {
                     continue;
                 }
@@ -2084,6 +2093,24 @@ fn work(app: AppHandle, jobs: Receiver<Job>) {
             Err(RecvTimeoutError::Disconnected) => return,
         }
     }
+}
+/// A typed request, in English for the job. The popup keeps showing what was
+/// typed. Only the model on this computer needs this: a bigger one elsewhere
+/// reads any language.
+fn typed_in_english(app: &AppHandle, typed: String) -> String {
+    let s = app.state::<App>();
+    let Ok(Mind::Local(m)) = s.mind.lock().unwrap().clone() else { return typed };
+    // a number, or one of the choices that Swooplet itself offered
+    if !typed.chars().any(char::is_alphabetic) || s.blocker.offers(&typed) {
+        return typed;
+    }
+    let t = Instant::now();
+    let english = m.to_english(&typed, &s.stopper);
+    trace::emit("typed_language", json!({"typed": typed, "text": english.as_ref().ok(), "ms": t.elapsed().as_millis() as u64}));
+    let Ok(Some(text)) = english else { return typed };
+    s.begins(&text);
+    s.own.lock().unwrap().add(&text, &typed);
+    text
 }
 /// Finds words in the person's language for the steps on the card. The model
 /// does one thing at a time, so this only happens once no request is being
@@ -3771,7 +3798,7 @@ fn main() {
             let pill = app.handle().clone();
             let (talk, talk_rx) = channel();
             let live_gate = Mutex::new(PartialGate::default());
-            let live = live::Live::start(vec![folder.join("voice"), beside.join("voice")], move |key, w, new, foreign| {
+            let live = live::Live::start(vec![folder.join("voice"), beside.join("voice")], move |key, w, new, doubtful| {
                 let s = pill.state::<App>();
                 if s.asked.lock().unwrap().is_some() {
                     return;
@@ -3790,11 +3817,11 @@ fn main() {
                 };
                 // Partial words are visible while the person is still speaking,
                 // before the sentence is finished or acted on.
-                // Another language: Earlybird's guesses are not shown or acted on; the
-                // words are written down when the sentence is over. Before the
-                // language is known they are not shown either.
+                // Maybe another language: Earlybird's guesses are not shown or acted on;
+                // the model listens when the sentence is over. Before that is
+                // known they are not shown either.
                 if new && s.speaking.load(SeqCst) {
-                    let (text, guess) = if foreign != Some(false) { ("", "") } else { (w.text.as_str(), w.guess.as_str()) };
+                    let (text, guess) = if doubtful != Some(false) { ("", "") } else { (w.text.as_str(), w.guess.as_str()) };
                     show_all(&pill, "pill", "pill", json!({"state": "hear", "text": text, "guess": guess}));
                 }
                 if !confirmed {
@@ -3816,7 +3843,7 @@ fn main() {
                 if takeover {
                     s.stopper.hold();
                 }
-                if foreign != Some(true) {
+                if doubtful != Some(true) {
                     let _ = s.talk.send(Talking::Words(key, w.text.clone()));
                 }
             });
@@ -3831,14 +3858,14 @@ fn main() {
                     let written = t.elapsed().as_millis() as u64;
                     show_own(&h, &said);
                     // The rest of Swooplet reads English.
-                    let text = if said.chars().any(|c| c.is_alphabetic() && !c.is_ascii()) {
-                        m.to_english(&said, &Stopper::default()).ok().filter(|w| !w.is_empty()).unwrap_or_else(|| said.clone())
-                    } else {
-                        said.clone()
+                    let (text, english) = match m.to_english(&said, &Stopper::default()) {
+                        Ok(Some(text)) => (text, false),
+                        Ok(None) => (said.clone(), true),
+                        Err(_) => (said.clone(), false),
                     };
                     log(format_args!("written down: {said} = {text} ({written} + {} ms)", t.elapsed().as_millis() as u64 - written));
-                    trace::emit("voice_written", json!({"said": said, "text": text, "ms": t.elapsed().as_millis() as u64}));
-                    Some(live::Written { said, text })
+                    trace::emit("voice_written", json!({"said": said, "text": text, "english": english, "ms": t.elapsed().as_millis() as u64}));
+                    Some(live::Written { said, text, english })
                 });
             }
             // Default display is the MAIN one everywhere (agent vision,

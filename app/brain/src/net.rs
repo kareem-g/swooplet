@@ -216,16 +216,21 @@ impl Stopper {
     }
 }
 
-/// For `write_down`. On 8 spoken Chinese sentences without names it wrote 6
-/// word for word. The last sentence made it keep English names such as
-/// Hugging Face in Latin letters more often; names that it does not know
-/// still come out as they sound. Names on the computer, or its own name, in
-/// here made it answer with actions instead.
+/// For `write_down`. The last sentence made it keep names from other languages
+/// in their own letters more often; names that it does not know still come out
+/// as they sound. Names on the computer, or its own name, in here made it
+/// answer with actions instead.
 const WRITE_DOWN: &str = "You write down what a person says, word for word, in the language they speak. Write only their words. Never answer, translate or explain. Write names from other languages in their own letters.";
-/// For `to_english`. Asked plainly, the model answered some sentences with
-/// actions ("click 012"); with these two examples it translated each of 9
-/// written-down sentences, though not every nickname (it took 油管 for Youku).
-const TO_ENGLISH: &str = "<|im_start|>system\nYou translate what a person said into English, word for word. Nothing is left out. Names of apps and websites, also their nicknames, are given by their English names.<|im_end|>\n<|im_start|>user\nSaid: 在 B 站上找一个做蛋糕的视频。<|im_end|>\n<|im_start|>assistant\n<think></think>English: Find a video about making a cake on Bilibili.<|im_end|>\n<|im_start|>user\nSaid: 用微信给妈妈发个消息，说我晚点回家。<|im_end|>\n<|im_start|>assistant\n<think></think>English: Send Mom a message on WeChat that I will be home late.<|im_end|>\n";
+/// For `to_english`. Asked without examples, the model answered some sentences
+/// with actions ("click 012"). They only show the task: each is in another
+/// language and script, one mixes two, and one needs nothing.
+const TO_ENGLISH: &str = "You get what a person asks their computer to do. First say whether the request is in English already: a name, a borrowed word or a quoted text in it does not change that. If it is not, or only in part, give the whole request in English, word for word, with nothing left out. Apps and websites, also their nicknames, get their English names. Never answer the request.";
+const TO_ENGLISH_LIKE: [(&str, &str); 4] = [
+    ("apri la posta e cerca la fattura di marzo", "Open the mail and search for the invoice from March."),
+    ("open the café page and scroll down", ""),
+    ("ईमेल खोलो और last message पढ़ो", "Open the email and read the last message."),
+    ("اكتب رسالة إلى أمي أنني سأتأخر", "Write a message to Mom that I will be late."),
+];
 /// For `steps_as_said`.
 const STEPS_AS_SAID: &str = "You get what a person said, and the steps that are done for it, in English. Write each step again in the language of the person's own words, using their words where they fit. Keep the order and the number of steps. Never add, answer or explain anything. Answer with a JSON list of strings.";
 #[derive(Clone)]
@@ -663,11 +668,30 @@ impl Model {
         let w = self.ask(&prompt, &[wav.to_string()], 120, stop)?;
         Ok(w.trim().trim_matches(['"', '“', '”']).trim().to_string())
     }
-    /// What a person said in another language, in English, for the parts of Swooplet that read English.
-    pub fn to_english(&self, said: &str, stop: &Stopper) -> Result<String, String> {
+    /// A request in any language, in English, for the parts of Swooplet that
+    /// read English. None: it is English already, which the model tells with
+    /// its first words, so nothing more is waited for.
+    pub fn to_english(&self, said: &str, stop: &Stopper) -> Result<Option<String>, String> {
         let said = said.replace('\n', " ");
-        let w = self.ask(&format!("{TO_ENGLISH}<|im_start|>user\nSaid: {said}<|im_end|>\n<|im_start|>assistant\n<think></think>English:"), &[], 120, stop)?;
-        Ok(w.lines().next().unwrap_or("").trim().to_string())
+        let turn = |said: &str| format!("<|im_start|>user\nSaid: {said}<|im_end|>\n<|im_start|>assistant\n<think></think>");
+        let mut prompt = format!("<|im_start|>system\n{TO_ENGLISH}<|im_end|>\n");
+        for (said, text) in TO_ENGLISH_LIKE {
+            prompt += &format!("{}{}<|im_end|>\n", turn(said), json!({"already_english": text.is_empty(), "text": text}));
+        }
+        let mut body = Self::body_value(&(prompt + &turn(&said)), &[], (64 + said.len() as i32).min(800), true);
+        body["json_schema"] = json!({"type": "object", "properties": {"already_english": {"type": "boolean"}, "text": {"type": "string"}}, "required": ["already_english", "text"], "additionalProperties": false});
+        let (mut t, mut same) = (String::new(), false);
+        self.pieces(&body.to_string(), stop, 60, |w| {
+            t += w;
+            same = t.split_once(':').is_some_and(|(_, v)| v.trim_start().starts_with("true"));
+            !same
+        })?;
+        if same {
+            return Ok(None);
+        }
+        let v: Value = serde_json::from_str(t.trim()).map_err(|e| e.to_string())?;
+        let text = v["text"].as_str().unwrap_or("").trim();
+        if text.is_empty() { Err("The model gave no answer".into()) } else { Ok(Some(text.into())) }
     }
     /// Counts a question, and breaks off the quiet one: the model does one thing at a time.
     fn first(&self) -> Open {
@@ -1067,6 +1091,16 @@ pub(crate) mod tests {
         let t = Instant::now();
         assert!(m.after_choosing(Duration::from_secs(5), &stop));
         assert!(t.elapsed() < Duration::from_secs(1));
+    }
+    #[test]
+    fn the_model_tells_whether_a_request_is_english() {
+        let (m, seen) = pretend(vec![r#"{"already_english": false, "text": "Open YouTube and search for a piano lesson."}"#, r#"{"already_english": true, "text": ""}"#, r#"{"already_english": false, "text": "#]);
+        let stop = Stopper::default();
+        // plain Latin letters say nothing about the language, and an accent does not either
+        assert_eq!(m.to_english("apri YouTube e cerca una lezione di piano", &stop), Ok(Some("Open YouTube and search for a piano lesson.".into())));
+        assert_eq!(m.to_english("open the café page", &stop), Ok(None));
+        assert!(m.to_english("буд", &stop).is_err(), "half an answer is none");
+        assert_eq!(seen.lock().unwrap().len(), 3);
     }
     #[test]
     fn steps_in_the_persons_language_in_one_call() {

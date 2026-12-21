@@ -1051,19 +1051,25 @@ impl UiaWorker {
     }
     fn open_title(&self, title: &IUIAutomationElement) -> bool {
         unsafe {
+            let mut opened = false;
             if let Ok(inv) = title.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
-                let _ = inv.Invoke();
-                std::thread::sleep(Duration::from_millis(80));
+                if inv.Invoke().is_ok() {
+                    opened = true;
+                    std::thread::sleep(Duration::from_millis(200));
+                }
             }
             if let Ok(ec) = title.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
                 let state = ec.CurrentExpandCollapseState().map(|s| s.0).unwrap_or(0);
-                if state != 1 {
+                if state == 0 {
                     let _ = ec.Expand();
-                    std::thread::sleep(Duration::from_millis(80));
+                    std::thread::sleep(Duration::from_millis(200));
+                    opened = true;
+                } else if state == 1 {
+                    opened = true;
                 }
             }
+            opened
         }
-        true
     }
     fn close_menu(&self, hwnd: isize, title: &IUIAutomationElement) {
         self.collapse(title);
@@ -2073,8 +2079,12 @@ fn vk_name(key: &str) -> Option<u16> {
         "numlock" => 0x90,
         "printscreen" | "print" => 0x2C,
         "pause" => 0x13,
-        "plus" => 0xBB,
-        "minus" => 0xBD,
+        "equals" | "equal" => 0xBB,
+        "plus" | "add" => 0x6B,
+        "minus" | "subtract" => 0x6D,
+        "times" | "multiply" => 0x6A,
+        "divide" => 0x6F,
+        "decimal" | "period" | "dot" => 0xBE,
         "f1" => 0x70, "f2" => 0x71, "f3" => 0x72, "f4" => 0x73, "f5" => 0x74, "f6" => 0x75,
         "f7" => 0x76, "f8" => 0x77, "f9" => 0x78, "f10" => 0x79, "f11" => 0x7A, "f12" => 0x7B,
         _ => {
@@ -2464,6 +2474,28 @@ fn running_processes() -> Vec<(u32, String, String, usize, Option<Rect>)> {
     }
     map.into_iter().map(|(pid, (exe, name, windows, rect))| (pid, exe, name, windows, rect)).collect()
 }
+/// Does an installed app entry belong to this running executable?
+fn entry_matches_exe(e: &AppEntry, target: &str, exe: &str) -> bool {
+    if exe.is_empty() {
+        return false;
+    }
+    if !target.is_empty() && same_path(target, exe) {
+        return true;
+    }
+    let exe_stem = norm_app(&stem(exe));
+    if !exe_stem.is_empty() {
+        if !target.is_empty() && norm_app(&stem(target)) == exe_stem {
+            return true;
+        }
+        // shell shortcuts (File Explorer) have no target path: match the display name
+        let disp = norm_app(e.display_name());
+        if exe_stem.len() >= 3 && (disp == exe_stem || disp.contains(&exe_stem)) {
+            return true;
+        }
+    }
+    false
+}
+
 fn entry_target<'a>(id: &str, entry: &'a AppEntry, launches: &'a HashMap<String, LaunchInfo>) -> &'a str {
     if let Some(l) = launches.get(id) {
         if !l.target.is_empty() {
@@ -2479,7 +2511,7 @@ fn snapshot(reg: &Registry) -> Vec<AppEntry> {
         let nkey = norm_app(&name);
         let found = entries.iter().position(|e| {
             let t = entry_target(&e.id, e, &reg.launches);
-            (!t.is_empty() && same_path(t, &exe)) || (!exe.is_empty() && t.to_ascii_lowercase().ends_with(&format!("\\{}.exe", nkey.replace(' ', "")))) || norm_app(e.display_name()) == nkey
+            entry_matches_exe(e, t, &exe) || norm_app(e.display_name()) == nkey
         });
         if let Some(i) = found {
             entries[i].running = true;
@@ -2783,7 +2815,7 @@ impl Core {
         let exe = exe_of_pid(pid_of(target)).unwrap_or_default();
         let app_entry = entries.iter().find(|e| {
             let t = entry_target(&e.id, e, &launches);
-            (!t.is_empty() && same_path(t, &exe)) || (!exe.is_empty() && t.to_ascii_lowercase().ends_with(&format!("\\{}.exe", stem(&exe).to_lowercase())))
+            entry_matches_exe(e, t, &exe)
         });
         s.app = app_entry.map(|e| e.display_name().to_string()).unwrap_or_else(|| if exe.is_empty() { s.title.clone() } else { stem(&exe) });
         if is_uac_foreground() {
@@ -3184,7 +3216,7 @@ impl Core {
         let (entries, launches) = self.snapshot();
         if let Some(e) = entries.iter().find(|e| {
             let t = entry_target(&e.id, e, &launches);
-            same_path(t, &exe) || (!exe.is_empty() && t.to_ascii_lowercase().ends_with(&format!("\\{}.exe", stem(&exe).to_lowercase())))
+            entry_matches_exe(e, t, &exe)
         }) {
             return Some(e.stable_id().to_string());
         }
@@ -3199,14 +3231,38 @@ impl Core {
         if !valid {
             return Err("That is not an address".into());
         }
+        let before: HashSet<isize> = visible_windows().iter().map(|w| w.hwnd).collect();
         let op = wide("open");
         let wurl = wide(url);
         let h = unsafe { ShellExecuteW(None, PCWSTR(op.as_ptr()), PCWSTR(wurl.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
-        if h.0 as isize > 32 {
-            Ok(())
-        } else {
-            Err("The address did not open".into())
+        if (h.0 as isize) <= 32 {
+            return Err("The address did not open".into());
         }
+        // Bring the browser window to the front, so the person (and the screen reader) sees the page.
+        let handler_exe = {
+            let raw = self.default_handler("https").unwrap_or_default();
+            let (entries, launches) = self.snapshot();
+            if let Some(e) = entries.iter().find(|e| e.stable_id() == raw || e.id == raw) {
+                entry_target(&e.id, e, &launches).to_string()
+            } else {
+                raw
+            }
+        };
+        let until = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(200));
+            let now = visible_windows();
+            let found = now.iter().find(|w| !handler_exe.is_empty() && same_path(&w.exe, &handler_exe)).or_else(|| now.iter().find(|w| !before.contains(&w.hwnd) && !w.minimized));
+            if let Some(w) = found {
+                trace_line(format!("open_url window {:?} {:?}", w.title, w.exe));
+                if activate_window(h_from(w.hwnd)) {
+                    *LAST_FRONT.lock().unwrap() = w.hwnd;
+                    std::thread::sleep(Duration::from_millis(200));
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
     fn resolve_target(&self, query: &str) -> Option<AppEntry> {
         let (entries, launches) = self.snapshot();

@@ -124,6 +124,8 @@ fn save_screenshot(core: &Core, out: &Path, name: &str, own: &[swooplet_brain::r
 
 fn host_tests(out: &Path) -> usize {
     let mut rep = Report::new(out);
+    let _ = fs::create_dir_all(out);
+    unsafe { std::env::set_var("SWOOPLET_LOG", out.join("host.log")); }
     let core = Core::new();
     sleep_ms(900); // let the Start menu scan finish
     let (vw, vh) = core.view_size();

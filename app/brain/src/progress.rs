@@ -435,6 +435,38 @@ impl ProgressLedger {
         changed
     }
 
+    /// The screen was read after the last action, by the step that follows it:
+    /// a live desktop does not read it once more for every action. A change
+    /// counts for that action the same way as one seen at once.
+    pub fn observe_after(&mut self, before: &str, now: &str) -> bool {
+        if before == now {
+            return false;
+        }
+        let Some(last) = self.attempts.last_mut() else { return false };
+        if last.changed {
+            return true;
+        }
+        last.changed = true;
+        last.status = AttemptStatus::Verified;
+        last.after = Some(clip(now, MAX_KEY_CHARS));
+        last.note = "observable change".into();
+        let (step, action) = (last.seq, last.action.clone());
+        self.verified_attempts = self.verified_attempts.saturating_add(1).min(self.total_attempts);
+        self.last_changed = Some(true);
+        self.push_evidence(EvidenceRecord {
+            kind: EvidenceKind::ScreenChanged,
+            step,
+            action: Some(action),
+            before: Some(clip(before, MAX_KEY_CHARS)),
+            after: Some(clip(now, MAX_KEY_CHARS)),
+            changed: true,
+            detail: "screen changed when it was read again".into(),
+            condition: None,
+            screen_key: None,
+        });
+        true
+    }
+
     /// Record an action that failed or could not be verified at all.
     pub fn record_failed_attempt(&mut self, action: &str, note: &str) {
         self.seq = self.seq.saturating_add(1);

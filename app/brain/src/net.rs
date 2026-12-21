@@ -216,16 +216,23 @@ impl Stopper {
     }
 }
 
-/// For `write_down`. On 8 spoken Chinese sentences without names it wrote 6
-/// word for word. The last sentence made it keep English names such as
-/// Hugging Face in Latin letters more often; names that it does not know
-/// still come out as they sound. Names on the computer, or its own name, in
-/// here made it answer with actions instead.
+/// For `write_down`. The last sentence made it keep names from other languages
+/// in their own letters more often; names that it does not know still come out
+/// as they sound. Names on the computer, or its own name, in here made it
+/// answer with actions instead.
 const WRITE_DOWN: &str = "You write down what a person says, word for word, in the language they speak. Write only their words. Never answer, translate or explain. Write names from other languages in their own letters.";
-/// For `to_english`. Asked plainly, the model answered some sentences with
-/// actions ("click 012"); with these two examples it translated each of 9
-/// written-down sentences, though not every nickname (it took 油管 for Youku).
-const TO_ENGLISH: &str = "<|im_start|>system\nYou translate what a person said into English, word for word. Nothing is left out. Names of apps and websites, also their nicknames, are given by their English names.<|im_end|>\n<|im_start|>user\nSaid: 在 B 站上找一个做蛋糕的视频。<|im_end|>\n<|im_start|>assistant\n<think></think>English: Find a video about making a cake on Bilibili.<|im_end|>\n<|im_start|>user\nSaid: 用微信给妈妈发个消息，说我晚点回家。<|im_end|>\n<|im_start|>assistant\n<think></think>English: Send Mom a message on WeChat that I will be home late.<|im_end|>\n";
+/// For `to_english`. Asked without examples, the model answered some sentences
+/// with actions ("click 012"). They only show the task: each is in another
+/// language and script, one mixes two, and one needs nothing.
+const TO_ENGLISH: &str = "You get what a person asks their computer to do. First say whether the request is in English already: a name, a borrowed word or a quoted text in it does not change that. If it is not, or only in part, give the whole request in English, word for word, with nothing left out. Apps and websites, also their nicknames, get their English names. Never answer the request.";
+const TO_ENGLISH_LIKE: [(&str, &str); 4] = [
+    ("apri la posta e cerca la fattura di marzo", "Open the mail and search for the invoice from March."),
+    ("open the café page and scroll down", ""),
+    ("ईमेल खोलो और last message पढ़ो", "Open the email and read the last message."),
+    ("اكتب رسالة إلى أمي أنني سأتأخر", "Write a message to Mom that I will be late."),
+];
+/// For `steps_as_said`.
+const STEPS_AS_SAID: &str = "You get what a person said, and the steps that are done for it, in English. Write each step again in the language of the person's own words, using their words where they fit. Keep the order and the number of steps. Never add, answer or explain anything. Answer with a JSON list of strings.";
 #[derive(Clone)]
 pub struct Model {
     pub port: u16,
@@ -238,6 +245,19 @@ pub struct Model {
     choosing: Arc<AtomicUsize>,
     /// a long question that is being answered, but can be asked again later
     patient: Arc<Mutex<Option<(Stopper, Arc<AtomicBool>)>>>,
+    /// how many questions the model has now, without a quiet one
+    open: Arc<AtomicUsize>,
+    /// the quiet question that is being answered: every other one breaks it off
+    quiet: Arc<Mutex<Option<Stopper>>>,
+    /// this one asks the quiet question
+    quietly: bool,
+}
+/// A question that the model has, until its answer was read.
+struct Open(Arc<AtomicUsize>);
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
 }
 /// While one of these exists, an action is being chosen. It takes a few short
 /// questions, and the model answers one thing at a time.
@@ -367,6 +387,7 @@ struct Reply {
     started: Instant,
     failed: bool,
     reusable: bool,
+    open: Option<Open>,
 }
 
 impl Read for Reply {
@@ -423,7 +444,7 @@ pub struct Hint {
 }
 impl Model {
     pub fn new(port: u16, key: &str) -> Self {
-        Model { port, key: key.into(), mark: "<__media__>".into(), tools: false, choosing: Arc::default(), patient: Arc::default() }
+        Model { port, key: key.into(), mark: "<__media__>".into(), tools: false, choosing: Arc::default(), patient: Arc::default(), open: Arc::default(), quiet: Arc::default(), quietly: false }
     }
     /// Request timing counters accumulated for this local model port.
     pub fn metrics(&self) -> CallMetrics {
@@ -436,6 +457,10 @@ impl Model {
         s.set_read_timeout(Some(Duration::from_secs(wait))).ok();
         if let Some(stop) = stop {
             *stop.0.line.lock().unwrap_or_else(|e| e.into_inner()) = s.try_clone().ok();
+            // its stopper is new, so any other number means that it was broken off before it was asked
+            if self.quietly && stop.job() != 0 {
+                return Err(ExchangeError { message: "Something else came first".into(), retryable: false });
+            }
         }
         let head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", self.key, body.len());
         if let Err(e) = s.write_all(head.as_bytes()).and_then(|_| s.write_all(body.as_bytes())) {
@@ -482,11 +507,12 @@ impl Model {
             return Err(ExchangeError { message: format!("The model said no: {} {}", status.trim(), t.chars().take(200).collect::<String>()), retryable: false });
         }
         let reusable = keep_alive && (chunked || left.is_some());
-        Ok(Reply { reader: Some(BufReader::new(body_reader)), port: self.port, started, failed: false, reusable })
+        Ok(Reply { reader: Some(BufReader::new(body_reader)), port: self.port, started, failed: false, reusable, open: None })
     }
     fn send(&self, method: &str, path: &str, body: &str, stop: Option<&Stopper>, wait: u64) -> Result<impl BufRead + use<>, String> {
         let started = Instant::now();
         let job = stop.map(Stopper::job);
+        let mut open = (!self.quietly).then(|| self.first());
         let mut last_error = String::new();
         for attempt in 0..2u8 {
             let (stream, pooled) = if attempt == 0 {
@@ -512,7 +538,8 @@ impl Model {
                 }
             };
             match self.exchange(stream, pooled, method, path, body, stop, wait, started) {
-                Ok(reply) => {
+                Ok(mut reply) => {
+                    reply.open = open.take();
                     if std::env::var_os("SWOOPLET_CALLS").is_some() {
                         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
                         let v: Value = serde_json::from_str(body).unwrap_or_default();
@@ -641,11 +668,82 @@ impl Model {
         let w = self.ask(&prompt, &[wav.to_string()], 120, stop)?;
         Ok(w.trim().trim_matches(['"', '“', '”']).trim().to_string())
     }
-    /// What a person said in another language, in English, for the parts of Swooplet that read English.
-    pub fn to_english(&self, said: &str, stop: &Stopper) -> Result<String, String> {
+    /// A request in any language, in English, for the parts of Swooplet that
+    /// read English. None: it is English already, which the model tells with
+    /// its first words, so nothing more is waited for.
+    pub fn to_english(&self, said: &str, stop: &Stopper) -> Result<Option<String>, String> {
         let said = said.replace('\n', " ");
-        let w = self.ask(&format!("{TO_ENGLISH}<|im_start|>user\nSaid: {said}<|im_end|>\n<|im_start|>assistant\n<think></think>English:"), &[], 120, stop)?;
-        Ok(w.lines().next().unwrap_or("").trim().to_string())
+        let turn = |said: &str| format!("<|im_start|>user\nSaid: {said}<|im_end|>\n<|im_start|>assistant\n<think></think>");
+        let mut prompt = format!("<|im_start|>system\n{TO_ENGLISH}<|im_end|>\n");
+        for (said, text) in TO_ENGLISH_LIKE {
+            prompt += &format!("{}{}<|im_end|>\n", turn(said), json!({"already_english": text.is_empty(), "text": text}));
+        }
+        let mut body = Self::body_value(&(prompt + &turn(&said)), &[], (64 + said.len() as i32).min(800), true);
+        body["json_schema"] = json!({"type": "object", "properties": {"already_english": {"type": "boolean"}, "text": {"type": "string"}}, "required": ["already_english", "text"], "additionalProperties": false});
+        let (mut t, mut same) = (String::new(), false);
+        self.pieces(&body.to_string(), stop, 60, |w| {
+            t += w;
+            same = t.split_once(':').is_some_and(|(_, v)| v.trim_start().starts_with("true"));
+            !same
+        })?;
+        if same {
+            return Ok(None);
+        }
+        let v: Value = serde_json::from_str(t.trim()).map_err(|e| e.to_string())?;
+        let text = v["text"].as_str().unwrap_or("").trim();
+        if text.is_empty() { Err("The model gave no answer".into()) } else { Ok(Some(text.into())) }
+    }
+    /// Counts a question, and breaks off the quiet one: the model does one thing at a time.
+    fn first(&self) -> Open {
+        self.open.fetch_add(1, SeqCst);
+        if let Some(q) = self.quiet.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            q.stop();
+        }
+        Open(self.open.clone())
+    }
+    /// A question that must never be in the way. It is only asked when the
+    /// model has nothing else to do, and any other question breaks it off.
+    /// None: it was not asked, or broken off.
+    fn when_idle<T>(&self, ask: impl FnOnce(&Model, &Stopper) -> T) -> Option<T> {
+        let stop = Stopper::default();
+        {
+            let mut quiet = self.quiet.lock().unwrap_or_else(|e| e.into_inner());
+            if self.open.load(SeqCst) > 0 || self.choosing.load(SeqCst) > 0 || quiet.is_some() {
+                return None;
+            }
+            *quiet = Some(stop.clone());
+        }
+        let answer = ask(&Model { quietly: true, ..self.clone() }, &stop);
+        let mut quiet = self.quiet.lock().unwrap_or_else(|e| e.into_inner());
+        if stop.job() != 0 {
+            return None; // `quiet` may be a newer one by now
+        }
+        quiet.take();
+        Some(answer)
+    }
+    /// The steps of a request in the language it was said in, for the person
+    /// to read. `said`: their own words, which show the language. Only asked
+    /// when the model is idle. None: it was not; Some(None): the answer is no
+    /// use. A step that came back unchanged is empty.
+    pub fn steps_as_said(&self, said: &str, steps: &[String]) -> Option<Option<Vec<String>>> {
+        let ask = json!({"said": said, "steps": steps});
+        let prompt = format!("<|im_start|>system\n{STEPS_AS_SAID}<|im_end|>\n<|im_start|>user\n{ask}<|im_end|>\n<|im_start|>assistant\n<think></think>");
+        self.when_idle(|m, stop| {
+            // word by word: the server notices a hang-up at the next word
+            let mut body = Self::body_value(&prompt, &[], (32 + 32 * steps.len() as i32).min(800), true);
+            body["json_schema"] = json!({"type": "array", "items": {"type": "string"}, "minItems": steps.len(), "maxItems": steps.len()});
+            let mut t = String::new();
+            m.pieces(&body.to_string(), stop, 30, |w| {
+                t += w;
+                stop.job() == 0
+            }).ok()?;
+            let all: Vec<String> = serde_json::from_str(t.trim()).ok()?;
+            if all.len() != steps.len() {
+                return None;
+            }
+            let all: Vec<String> = all.iter().zip(steps).map(|(a, b)| if a.trim().to_lowercase() == b.trim().to_lowercase() { String::new() } else { a.trim().to_string() }).collect();
+            all.iter().any(|a| !a.is_empty()).then_some(all)
+        })
     }
     /// The answer, and how sure the model is of the place in it.
     pub fn sure(&self, prompt: &str, media: &[String], n: i32, stop: &Stopper) -> Result<(String, Option<Hint>), String> {
@@ -993,6 +1091,54 @@ pub(crate) mod tests {
         let t = Instant::now();
         assert!(m.after_choosing(Duration::from_secs(5), &stop));
         assert!(t.elapsed() < Duration::from_secs(1));
+    }
+    #[test]
+    fn the_model_tells_whether_a_request_is_english() {
+        let (m, seen) = pretend(vec![r#"{"already_english": false, "text": "Open YouTube and search for a piano lesson."}"#, r#"{"already_english": true, "text": ""}"#, r#"{"already_english": false, "text": "#]);
+        let stop = Stopper::default();
+        // plain Latin letters say nothing about the language, and an accent does not either
+        assert_eq!(m.to_english("apri YouTube e cerca una lezione di piano", &stop), Ok(Some("Open YouTube and search for a piano lesson.".into())));
+        assert_eq!(m.to_english("open the café page", &stop), Ok(None));
+        assert!(m.to_english("буд", &stop).is_err(), "half an answer is none");
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+    #[test]
+    fn steps_in_the_persons_language_in_one_call() {
+        let steps = ["Open YouTube".to_string(), "play some music".to_string()];
+        let (m, seen) = pretend(vec![r#"["apri YouTube", "metti un po' di musica"]"#, r#"["only one"]"#, "not a list", r#"["Open YouTube", "metti musica"]"#]);
+        let said = "apri YouTube e metti un po' di musica";
+        assert_eq!(m.steps_as_said(said, &steps), Some(Some(vec!["apri YouTube".into(), "metti un po' di musica".into()])));
+        let body = seen.lock().unwrap()[0].clone();
+        assert!(body["prompt"].as_str().unwrap().contains(said) && body["stream"] == true);
+        assert_eq!((&body["json_schema"]["minItems"], &body["json_schema"]["maxItems"]), (&json!(2), &json!(2)));
+        assert_eq!(m.steps_as_said(said, &steps), Some(None), "another number of steps");
+        assert_eq!(m.steps_as_said(said, &steps), Some(None), "no list");
+        assert_eq!(m.steps_as_said(said, &steps), Some(Some(vec!["".into(), "metti musica".into()])), "still English");
+        assert_eq!(seen.lock().unwrap().len(), 4);
+    }
+    #[test]
+    fn a_quiet_question_is_never_in_the_way() {
+        let (m, seen) = pretend(vec!["SLOW", "done"]);
+        let steps = ["save it".to_string()];
+        // an action is being chosen, or a question is open: it is not asked at all
+        let turn = m.choosing();
+        assert_eq!(m.steps_as_said("salva", &steps), None);
+        drop(turn);
+        let open = m.first();
+        assert_eq!(m.steps_as_said("salva", &steps), None);
+        drop(open);
+        assert!(seen.lock().unwrap().is_empty());
+        // the model is at it when an action is needed: it is broken off at once
+        let other = m.clone();
+        let quiet = std::thread::spawn(move || other.steps_as_said("salva", &["save it".to_string()]));
+        while seen.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let t = Instant::now();
+        assert_eq!(m.ask("click what?", &[], 5, &Stopper::default()).unwrap(), "done");
+        assert_eq!(quiet.join().unwrap(), None);
+        assert!(t.elapsed() < Duration::from_secs(2));
+        assert_eq!(m.open.load(SeqCst), 0);
     }
     #[test]
     fn a_long_question_steps_aside_for_an_action_and_is_asked_again() {

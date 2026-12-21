@@ -42,6 +42,8 @@ svg.i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-widt
 /* long sentences keep their end in view, as the words come */
 #said { display: flex; justify-content: flex-start; pointer-events: none; }
 #said.long { justify-content: flex-end; mask-image: linear-gradient(90deg, transparent, #000 28px); -webkit-mask-image: linear-gradient(90deg, transparent, #000 28px); }
+/* right to left: the newest words are at the left, so the fade is at the right */
+#said.long:dir(rtl) { mask-image: linear-gradient(270deg, transparent, #000 28px); -webkit-mask-image: linear-gradient(270deg, transparent, #000 28px); }
 #said span { flex: none; white-space: pre; }
 #said .guess { color: var(--soft); filter: blur(0.6px); }
 /* a light passes over the words while it works */

@@ -23,32 +23,64 @@ struct Now {
     sure: f32,
     changes: u32,
 }
-/// Below this Earlybird does not know the language: its words while a sentence
-/// is spoken were on average at least 0.38 sure on 30 English sentences and at
-/// most 0.28 on 22 Chinese ones. The least sure word alone does not tell them
-/// apart: an English sentence went down to 0.08 on the way.
-pub const FOREIGN: f32 = 0.33;
+/// Earlybird only knows English, so how sure it is of its words tells whether
+/// it is that. The least sure word alone does not: an English sentence went
+/// down to 0.08 on the way, so it is the average over the sentence that counts.
+/// From here on it is more sure than not, and is believed at once.
+const CLEAR: f32 = 0.5;
+/// Below this it was no English sentence that was measured (they had 0.38 or
+/// more). In between, a language that sounds close to English can be as sure
+/// as an English sentence that is not clear: there the model has to listen.
+const LOST: f32 = 0.33;
 /// Louder than this is no silence (of 32768).
 const QUIET: u16 = 600;
 /// How many times the words must have changed before their average counts.
 const SURE_AFTER: u32 = 3;
-/// Is the sentence in another language, by the average sureness of its words so far?
-pub fn foreign(sure: f32, changes: u32) -> bool {
-    changes >= SURE_AFTER && sure / (changes as f32) < FOREIGN
+/// What Earlybird's words of a sentence are worth.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Zone {
+    /// English
+    Clear,
+    /// only the model can tell
+    Unsure,
+    /// not English
+    Lost,
+}
+/// By the average sureness of the words, each time that they changed.
+fn zone(sure: f32, changes: u32) -> Zone {
+    match sure / changes.max(1) as f32 {
+        _ if changes == 0 => Zone::Clear, // no words at all, so nothing to get wrong
+        x if x >= CLEAR => Zone::Clear,
+        x if x >= LOST => Zone::Unsure,
+        // a word or two are too few to be sure that it is not
+        _ if changes < SURE_AFTER => Zone::Unsure,
+        _ => Zone::Lost,
+    }
+}
+/// A sentence that was written down from its sound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Written {
+    /// the person's own words, in their language and script: only to show them
+    pub said: String,
+    /// the same in English: only for the job
+    pub text: String,
+    /// it was said in English
+    pub english: bool,
 }
 /// Writes down a sentence in any language, from its sound.
-pub type Writer = Arc<dyn Fn(&[i16]) -> Option<String> + Send + Sync>;
+pub type Writer = Arc<dyn Fn(&[i16]) -> Option<Written> + Send + Sync>;
 #[derive(Clone)]
 pub struct Live {
     bird: Arc<Mutex<Option<Arc<Bird>>>>,
     now: Arc<Mutex<Now>>,
     parts: Sender<Part>,
     writer: Arc<Mutex<Option<Writer>>>,
-    /// the sentence that was written down last, by its turn, first piece and length
-    written: Arc<Mutex<Option<((u64, usize, usize), String)>>>,
+    /// The sentence that was written down last, by its turn, first piece and
+    /// length. None: it was English after all, so Earlybird's words count.
+    written: Arc<Mutex<Option<((u64, usize, usize), Option<Written>)>>>,
 }
 impl Live {
-    /// `folders`: where its files may be. `tell` gets the sentence, the words so far, whether they changed, and whether the sentence is in another language, every 80 ms.
+    /// `folders`: where its files may be. `tell` gets the sentence, the words so far, whether they changed, and whether they can not be believed (another language, maybe), every 80 ms.
     pub fn start(folders: Vec<PathBuf>, tell: impl Fn((u64, usize), &Words, bool, Option<bool>) + Send + 'static) -> Live {
         let (parts, rx) = channel();
         let live = Live { bird: Arc::default(), now: Arc::default(), parts, writer: Arc::default(), written: Arc::default() };
@@ -76,15 +108,15 @@ impl Live {
     pub fn feed(&self, p: Part) {
         let _ = self.parts.send(p);
     }
-    /// What is used when Earlybird does not know the language.
-    pub fn set_writer(&self, w: impl Fn(&[i16]) -> Option<String> + Send + Sync + 'static) {
+    /// What is used when Earlybird may not know the language.
+    pub fn set_writer(&self, w: impl Fn(&[i16]) -> Option<Written> + Send + Sync + 'static) {
         *self.writer.lock().unwrap() = Some(Arc::new(w));
     }
-    /// Were the words of this sentence written down from its sound (another language)?
-    pub fn written(&self, s: &Speech) -> bool {
-        matches!(&*self.written.lock().unwrap(), Some(((turn, from, _), _)) if (*turn, *from) == (s.turn, s.from))
+    /// The sentence in another language, when its words were written down from its sound.
+    pub fn written(&self, s: &Speech) -> Option<Written> {
+        self.written.lock().unwrap().as_ref().filter(|((turn, from, _), _)| (*turn, *from) == (s.turn, s.from)).and_then(|(_, w)| w.clone())
     }
-    /// What was said. None: the speech part is missing.
+    /// What was said, for the job: in English when it was in another language. None: the speech part is missing.
     pub fn words(&self, s: &Speech) -> Option<String> {
         let b = self.bird.lock().unwrap().clone()?;
         let (words, sure, changes) = {
@@ -98,35 +130,39 @@ impl Live {
         };
         let (heard, sure, changes) = match (words, sure) {
             (Some(w), Some(sure)) => (w, sure, changes),
-            (None, Some(sure)) if foreign(sure, changes) => (Words::default(), sure, changes),
-            (None, Some(_)) => return Some(Stream::all(b, &s.sound).text),
+            (None, Some(sure)) if changes >= SURE_AFTER => match zone(sure, changes) {
+                Zone::Lost => (Words::default(), sure, changes),
+                _ => (Stream::all(b, &s.sound), sure, changes),
+            },
             _ => piece_by_piece(b, &s.sound),
         };
-        if !foreign(sure, changes) {
+        let zone = zone(sure, changes);
+        if zone == Zone::Clear {
             return Some(heard.text);
         }
-        // Part of a sentence in another language: nothing is done on a part,
+        // Part of a sentence, maybe in another language: nothing is done on a part,
         // and the whole of it is written down when it is over.
         if !s.last {
             return Some(heard.text);
         }
+        Some(self.write(s, zone).map_or(heard.text, |w| w.text))
+    }
+    /// Writes a whole sentence down, once. None: Earlybird's words count.
+    fn write(&self, s: &Speech, zone: Zone) -> Option<Written> {
         // Held while writing: another call for the same sentence waits for it.
         let mut written = self.written.lock().unwrap();
         if let Some(((turn, from, len), w)) = &*written {
             // the same sentence, with at most some silence after it
             if (*turn, *from) == (s.turn, s.from) && s.sound.len() >= *len && s.sound[*len..].iter().all(|x| x.unsigned_abs() < QUIET) {
-                return Some(w.clone());
+                return w.clone();
             }
         }
-        let key = (s.turn, s.from, s.sound.len());
         let writer = self.writer.lock().unwrap().clone();
-        match writer.and_then(|w| w(&s.sound)) {
-            Some(w) => {
-                *written = Some((key, w.clone()));
-                Some(w)
-            }
-            None => Some(heard.text),
-        }
+        let w = writer.and_then(|w| w(&s.sound))?;
+        // English that was only not clear goes on as English always does
+        let w = Some(w).filter(|w| !w.english || zone == Zone::Lost);
+        *written = Some(((s.turn, s.from, s.sound.len()), w.clone()));
+        w
     }
 }
 /// The words of a whole sentence as they come live, with how sure they were each time they changed.
@@ -171,8 +207,8 @@ fn listen(b: Arc<Bird>, rx: Receiver<Part>, now: &Mutex<Now>, tell: impl Fn((u64
         n.words = w.clone();
         *now.lock().unwrap() = Now { words: w.clone(), ..n };
         if !w.text.is_empty() {
-            // the language: None while it is too early to tell
-            tell((n.turn, n.from), &w, new, (n.changes >= SURE_AFTER).then(|| foreign(n.sure, n.changes)));
+            // can they be believed: None while it is too early to tell
+            tell((n.turn, n.from), &w, new, (n.changes >= SURE_AFTER).then(|| zone(n.sure, n.changes) != Zone::Clear));
         }
     }
 }
@@ -183,13 +219,49 @@ mod tests {
     use std::time::Duration;
     #[test]
     fn another_language_by_the_average() {
-        // measured: English sentences averaged 0.38 or more, Chinese 0.28 or less
-        assert!(!foreign(0.38 * 10.0, 10));
-        assert!(foreign(0.28 * 10.0, 10));
+        // measured on whole sentences: English averaged 0.38 or more, another language 0.28 or less
+        assert_eq!(zone(0.6 * 10.0, 10), Zone::Clear);
+        assert_eq!(zone(0.38 * 10.0, 10), Zone::Unsure);
+        assert_eq!(zone(0.28 * 10.0, 10), Zone::Lost);
         // one word that is not sure is no other language
-        assert!(!foreign(0.08 + 0.5 * 9.0, 10));
-        // too early to tell
-        assert!(!foreign(0.0, 2));
+        assert_eq!(zone(0.08 + 0.6 * 9.0, 10), Zone::Clear);
+        // a word or two: believed when they are clear, and never given up on
+        assert_eq!((zone(0.9, 1), zone(0.1, 1), zone(0.0, 0)), (Zone::Clear, Zone::Unsure, Zone::Clear));
+    }
+    #[test]
+    fn another_language_keeps_the_own_words_beside_the_english() {
+        let live = Live::start(vec!["/nowhere".into()], |_, _, _, _| {});
+        let calls = Arc::new(Mutex::new(0));
+        let n = calls.clone();
+        live.set_writer(move |_| {
+            *n.lock().unwrap() += 1;
+            Some(Written { said: "打开YouTube".into(), text: "Open YouTube".into(), english: false })
+        });
+        let s = Speech { sound: vec![1000; PIECE], turn: 4, from: 0, last: true };
+        assert_eq!(live.written(&s), None);
+        assert_eq!(live.write(&s, Zone::Lost).unwrap().text, "Open YouTube", "the job gets the English");
+        assert_eq!(live.written(&s).unwrap().said, "打开YouTube", "the box gets the person's words");
+        // with some silence after it, it is still the same sentence
+        let longer = Speech { sound: [vec![1000; PIECE], vec![0; PIECE]].concat(), turn: 4, from: 0, last: true };
+        assert_eq!(live.write(&longer, Zone::Lost).unwrap().said, "打开YouTube");
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert_eq!(live.written(&Speech { turn: 5, ..s }), None);
+    }
+    #[test]
+    fn a_sentence_that_was_not_clear_but_english_stays_as_it_was_heard() {
+        let live = Live::start(vec!["/nowhere".into()], |_, _, _, _| {});
+        let calls = Arc::new(Mutex::new(0));
+        let n = calls.clone();
+        live.set_writer(move |_| {
+            *n.lock().unwrap() += 1;
+            Some(Written { said: "open notes".into(), text: "open notes".into(), english: true })
+        });
+        let s = Speech { sound: vec![1000; PIECE], turn: 1, from: 0, last: true };
+        assert_eq!((live.write(&s, Zone::Unsure), live.written(&s)), (None, None));
+        assert_eq!(live.write(&s, Zone::Unsure), None);
+        assert_eq!(*calls.lock().unwrap(), 1, "the model listens once");
+        // where Earlybird was lost, what the model wrote is better
+        assert_eq!(live.write(&Speech { turn: 2, ..s }, Zone::Lost).unwrap().text, "open notes");
     }
     /// SWOOPLET_BIRD_TEST: a file made by train/bird_check.py
     #[test]

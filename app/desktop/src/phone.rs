@@ -98,6 +98,58 @@ impl Seal {
         s.read_exact(&mut x).ok()?;
         self.open(&x)
     }
+    /// Like read, but with a short socket timeout: keeps waiting while the phone is still welcome.
+    /// On Windows a blocking read is not woken by shutdown() from another thread, so the caller polls.
+    fn read_poll(&mut self, s: &mut TcpStream, most: usize, alive: impl Fn() -> bool) -> Option<Vec<u8>> {
+        let idle = Duration::from_secs(25);
+        let mut len = [0u8; 4];
+        let mut got = 0usize;
+        let mut since = std::time::Instant::now();
+        while got < 4 {
+            if !alive() {
+                return None;
+            }
+            match s.read(&mut len[got..]) {
+                Ok(0) => return None,
+                Ok(n) => {
+                    got += n;
+                    since = std::time::Instant::now();
+                }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    if since.elapsed() > idle {
+                        return None;
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        let n = u32::from_be_bytes(len) as usize;
+        if !(16..=most).contains(&n) {
+            return None;
+        }
+        let mut x = vec![0u8; n];
+        let mut got = 0usize;
+        let mut since = std::time::Instant::now();
+        while got < n {
+            if !alive() {
+                return None;
+            }
+            match s.read(&mut x[got..]) {
+                Ok(0) => return None,
+                Ok(k) => {
+                    got += k;
+                    since = std::time::Instant::now();
+                }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    if since.elapsed() > idle {
+                        return None;
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        self.open(&x)
+    }
 }
 pub fn random() -> Key {
     let mut k = [0u8; 32];
@@ -362,7 +414,15 @@ fn meet(phones: &Arc<Phones>, key: &Key, line: TcpStream, mut from: Seal, mut to
         }
     });
     got(id, Got::Here);
-    while let Some(m) = from.read(&mut ear, 64 * 1024) {
+    let _ = ear.set_read_timeout(Some(Duration::from_millis(200)));
+    let alive = || {
+        let same_key = { *phones.key.lock().unwrap() == Some(*key) };
+        if !same_key {
+            return false;
+        }
+        phones.list.lock().unwrap().iter().any(|p| p.id == id)
+    };
+    while let Some(m) = from.read_poll(&mut ear, 64 * 1024, &alive) {
         if m.first() == Some(&0) {
             got(id, Got::Sound(m[1..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect()));
             continue;

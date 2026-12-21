@@ -35,6 +35,9 @@ impl Native {
     pub fn screen(&self) -> Option<Screen> {
         None
     }
+    pub fn menus(&self) -> Option<Vec<String>> {
+        None
+    }
     pub fn shot(&self, _: Option<[f64; 4]>, _: u32, _: u32) -> Result<String, String> {
         Err("Swooplet cannot see the screen on this system yet".into())
     }

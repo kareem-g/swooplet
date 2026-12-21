@@ -3,6 +3,7 @@ use futures_util::future::{BoxFuture, join, join_all, join3};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+use swooplet_brain::menus::{self, Entry};
 use swooplet_brain::run::Rect;
 use zbus::Connection;
 use zbus::zvariant::{DynamicDeserialize, DynamicType, OwnedObjectPath, OwnedValue, Value};
@@ -558,22 +559,19 @@ impl Ax {
         let (bus, path) = all.into_iter().find(|r| r.0 == 2)?.1.into_iter().next()?;
         Some(self.name(&Node { bus, path: path.as_str().into() }).await).filter(|s| !s.trim().is_empty())
     }
-    /// "File > New" and the thing to press for it.
-    pub fn menus(&self, bars: &[Node]) -> Vec<(String, Node)> {
-        zbus::block_on(async {
-            let mut all = vec![];
-            for b in bars {
-                let tops = self.kids(b).await;
-                let parts = join_all(tops.iter().map(|top| async move {
-                    let (title, kids) = join(self.name(top), self.kids(top)).await;
-                    let of = join_all(kids.iter().map(|k| join(self.name(k), self.state(k)))).await;
-                    kids.into_iter().zip(of).filter(|(_, (n, s))| !n.is_empty() && s & state::SENSITIVE != 0).map(|(k, (n, _))| (format!("{title} > {n}"), k)).collect::<Vec<_>>()
-                }))
-                .await;
-                all.extend(parts.into_iter().flatten());
+    /// The titles of these menu bars, to begin a walk through the menus.
+    pub fn menu_titles(&self, bars: &[Node]) -> menus::Walk<Node> {
+        menus::Walk::new(zbus::block_on(join_all(bars.iter().map(|b| self.kids(b)))).into_iter().flatten().collect())
+    }
+    /// Goes on with the walk through the menus, submenus as well, for as long as there is time.
+    pub fn menus(&self, walk: &mut menus::Walk<Node>, until: Instant) {
+        while !walk.done() && Instant::now() < until {
+            let asks = walk.batch(100);
+            let said = zbus::block_on(join_all(asks.iter().map(|a| join3(self.name(&a.node), self.state(&a.node), self.kids(&a.node)))));
+            for (ask, (name, state, inside)) in asks.into_iter().zip(said) {
+                walk.tell(ask, Entry { name, usable: state & state::SENSITIVE != 0, inside });
             }
-            all
-        })
+        }
     }
 
     // ---------- doing ----------

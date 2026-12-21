@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use swooplet_brain::apps::AppEntry;
 use swooplet_brain::ears::base64;
+use swooplet_brain::menus::{Entry, Walk};
 use swooplet_brain::run::{Act, Rect, Spot};
 use swooplet_brain::words::{How, Item, Platform, Row, Screen};
 use tauri::{AppHandle, Manager, WebviewWindow};
@@ -344,25 +345,22 @@ struct Menus {
     read: Option<Instant>,
     /// the front window, by title and size, when they were read
     window: String,
-    items: Vec<(String, El)>,
-    /// where the reading stopped for lack of time: menu, item
-    unread: Option<(usize, usize)>,
+    walk: Walk<El>,
 }
-fn menu_items(app: &El, until: Instant, m: &mut Menus) {
-    let Some(bar) = app.el("AXMenuBar") else { return m.unread = None };
-    let (from_top, from_item) = m.unread.take().unwrap_or((0, 0));
-    for (t, top) in bar.els("AXChildren").into_iter().skip(1).enumerate().skip(from_top) {
-        let title = top.text("AXTitle");
-        let skip = if t == from_top { from_item } else { 0 };
-        for (i, item) in top.els("AXChildren").first().map(|m| m.els("AXChildren")).unwrap_or_default().into_iter().enumerate().skip(skip) {
-            if Instant::now() > until {
-                return m.unread = Some((t, i));
-            }
-            let name = item.text("AXTitle");
-            if !name.is_empty() && item.get("AXEnabled").as_ref().and_then(number) != Some(0.0) {
-                m.items.push((format!("{title} > {name}"), item));
-            }
-        }
+/// Goes on with the walk through the menus, submenus as well, for as long as there is time.
+fn menu_items(walk: &mut Walk<El>, until: Instant) {
+    let names = CFArray::from_CFTypes(&["AXTitle", "AXEnabled", "AXChildren"].map(CFString::new));
+    while Instant::now() < until {
+        let Some(ask) = walk.next() else { return };
+        let v = ask.node.many(&names);
+        let of = |i: usize| v.get(i).and_then(Option::as_ref);
+        let e = Entry {
+            name: of(0).map(text).unwrap_or_default(),
+            usable: of(1).and_then(number) != Some(0.0),
+            // the entries are in a menu, and that is the one thing in the item
+            inside: of(2).map(els).unwrap_or_default().first().map(|m| m.els("AXChildren")).unwrap_or_default(),
+        };
+        walk.tell(ask, e);
     }
 }
 // ---------- installed apps ----------
@@ -1939,11 +1937,21 @@ impl Native {
         if m.read.is_none_or(|at| at.elapsed() > Duration::from_secs(20)) || m.window != window {
             *m = Menus { window: window.to_string(), ..Menus::default() };
         }
-        if m.read.is_none() || m.unread.is_some() {
-            menu_items(app, Instant::now() + Duration::from_millis(400), m);
-            m.read.get_or_insert_with(Instant::now);
+        if m.read.is_none() {
+            m.read = Some(Instant::now());
+            // the first one is the Apple menu
+            m.walk = Walk::new(app.el("AXMenuBar").map(|bar| bar.els("AXChildren").into_iter().skip(1).collect()).unwrap_or_default());
         }
-        m.items.iter().map(|m| m.0.clone()).collect()
+        menu_items(&mut m.walk, Instant::now() + Duration::from_millis(400));
+        m.walk.found.iter().map(|m| m.0.clone()).collect()
+    }
+    /// All menu items of the front app: what `screen` had no time for is read now.
+    pub fn menus(&self) -> Option<Vec<String>> {
+        let pid = self.target()?.processIdentifier();
+        let mut all = self.menus.borrow_mut();
+        let m = all.get_mut(&pid)?;
+        menu_items(&mut m.walk, Instant::now() + Duration::from_millis(1500));
+        Some(m.walk.found.iter().map(|m| m.0.clone()).collect())
     }
     pub fn screen(&self) -> Option<Screen> {
         let d = CGDisplay::main();
@@ -2013,7 +2021,7 @@ impl Native {
             Act::Open(name) => self.open_app(name, false),
             Act::Menu(path) => {
                 let pid = self.target().ok_or("No app is open")?.processIdentifier();
-                let item = self.menus.borrow().get(&pid).and_then(|m| m.items.iter().find(|x| swooplet_brain::words::tidy(&x.0) == *path).map(|x| x.1.clone()));
+                let item = self.menus.borrow().get(&pid).and_then(|m| m.walk.found.iter().find(|x| swooplet_brain::words::menu_name(&x.0) == *path).map(|x| x.1.clone()));
                 let ok = item.ok_or("That menu is gone")?.do_it("AXPress");
                 self.menus.borrow_mut().remove(&pid); // its names and what is greyed out may change
                 if ok { Ok(()) } else { Err("The menu did not open".into()) }

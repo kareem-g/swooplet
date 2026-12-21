@@ -78,7 +78,7 @@ pub struct Screen {
     /// guessed from wording
     pub dialog: bool,
     pub items: Vec<Item>,
-    /// "File > New Window"
+    /// "File > New Window", and then what is in submenus: "View > Show > Ruler"
     pub menus: Vec<String>,
     /// the programs shown to the model (open ones first)
     pub apps: Vec<String>,
@@ -115,6 +115,12 @@ pub fn tidy(s: &str) -> String {
     let s = s.replace('\u{2026}', "...");
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if s.chars().count() > 40 { s.chars().take(40).collect::<String>().trim().to_string() } else { s }
+}
+
+/// What a menu entry is called in the list, and when it is pressed. Each part
+/// of a submenu is shortened by itself, or the end, which says what it does, is lost.
+pub fn menu_name(path: &str) -> String {
+    if path.matches(" > ").count() < 2 { tidy(path) } else { path.split(" > ").map(tidy).collect::<Vec<_>>().join(" > ") }
 }
 
 /// One row for an installed-app entry; the stable app id travels in
@@ -185,7 +191,7 @@ fn named(said: &[String], menu: &str) -> bool {
     let name = words_of(menu.rsplit(" > ").next().unwrap_or(menu));
     name.iter().map(|w| w.chars().count()).sum::<usize>() > 2 && name.iter().all(|w| said.contains(w))
 }
-fn words_of(s: &str) -> Vec<String> {
+pub(crate) fn words_of(s: &str) -> Vec<String> {
     s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
 /// The list of what is on the screen, in the screen's own order. There is
@@ -195,7 +201,7 @@ pub fn make_list_for(screen: &Screen, said: &str) -> List {
     let mut rows: Vec<Row> = Vec::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut add = |id: u64, role: &'static str, name: &str, value: &str| -> bool {
-        let name = tidy(name);
+        let name = if role == "menu" { menu_name(name) } else { tidy(name) };
         if name.is_empty() {
             return false;
         }
@@ -218,7 +224,7 @@ pub fn make_list_for(screen: &Screen, said: &str) -> List {
     menus.truncate(MOST_MENUS);
     menus.sort_unstable();
     for i in menus {
-        add(0, "menu", &tidy(&screen.menus[i]), "");
+        add(0, "menu", &screen.menus[i], "");
     }
     let mut n = 0;
     for x in &screen.items {
@@ -583,6 +589,17 @@ mod tests {
         assert_eq!(l.rows[15].name, "View > Line Numbers");
         assert!(!make_list_for(&s, "turn on the numbers").text.contains("Line Numbers"));
         assert_eq!(make_list_for(&s, "scroll down").text, make_list(&s).text);
+    }
+    #[test]
+    fn an_entry_deep_in_the_menus_keeps_the_end_of_its_name() {
+        let path = "Format > Text Appearance and Layout Options > Show The Line Numbers Of This Document";
+        assert_eq!(menu_name(path), "Format > Text Appearance and Layout Options > Show The Line Numbers Of This Document");
+        assert_eq!(menu_name("File > New"), "File > New");
+        // directly in a menu: as in training
+        let long = "File > Export This Very Long Document As Something";
+        assert_eq!(menu_name(long), tidy(long));
+        let s = Screen { menus: vec![path.into()], ..Default::default() };
+        assert_eq!(make_list(&s).rows[0].name, menu_name(path));
     }
     #[test]
     fn app_entries_become_rows_with_stable_id_in_value() {

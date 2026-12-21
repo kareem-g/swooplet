@@ -87,6 +87,9 @@ impl Native {
     pub fn screen(&self) -> Option<Screen> {
         self.linux.screen()
     }
+    pub fn menus(&self) -> Option<Vec<String>> {
+        self.linux.menus()
+    }
     /// Where Swooplet's own windows are.
     fn own(&self) -> Vec<Rect> {
         ["pill", "card", "settings"].iter().filter_map(|n| self.app.get_webview_window(n)).filter(|w| w.is_visible().unwrap_or(false)).filter_map(|w| w.outer_position().ok().zip(w.outer_size().ok())).map(|(p, s)| Rect { x: p.x as f64, y: p.y as f64, w: s.width as f64, h: s.height as f64 }).collect()

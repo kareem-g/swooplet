@@ -91,6 +91,9 @@ pub struct Mark {
 pub trait Host {
     fn platform(&self) -> Platform;
     fn screen(&self) -> Option<Screen>;
+    /// Every entry in the menus of the app in front, submenus as well, also
+    /// those that `screen` had no time for. None: `screen` told all there is.
+    fn menus(&self) -> Option<Vec<String>> { None }
     /// A picture (JPEG or PNG in base64) of the whole screen or of a part (x, y, width, height), made `w` x `h`.
     fn shot(&self, part: Option<[f64; 4]>, w: u32, h: u32) -> Result<String, String>;
     /// A copy of `shot` with the model-only 1000-unit coordinate grid drawn on
@@ -501,6 +504,12 @@ const PAGE_TIMEOUT: Duration = Duration::from_secs(9);
 /// the person means. Measured on 26 requests: right ones 0.11 and up (but for
 /// two), wrong ones up to 0.05 (but for one).
 const FITS: f64 = 0.1;
+/// From here on no other part of the menus is asked about.
+const SURE_FIT: f64 = 0.5;
+/// How many menu entries the model reads at once.
+const MENU_PAGE: usize = 90;
+/// No other page of them is begun after this long; the likely ones are on the first.
+const MENU_TIME: Duration = Duration::from_millis(1500);
 /// For so long after cutting in, "never mind" is about what was cut.
 const CUT: Duration = Duration::from_secs(12);
 const SCHEMA_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1187,14 +1196,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
         let a = m.ask_within(&prompt, &format!("root ::= \"click \" ({})\n", rows.join(" | ")), 12, &self.stopper).ok()?;
         let Some(Step::Click(_, To::Row(n))) = parse(&a).into_iter().next() else { return None };
         let r = self.row(n).ok()?;
-        let fit = |name: &str| {
-            let ask = format!(
-                "<|im_start|>system\nYou answer yes or no.<|im_end|>\n<|im_start|>user\nApp: {}\nThe person said: {what}\nButton: {}\n\nDoes clicking this button do what the person said? Answer only yes or no.<|im_end|>\n<|im_start|>assistant\n",
-                crate::words::safe(&self.screen.app),
-                crate::words::safe(name)
-            );
-            crate::decide::yes_of(&m.first_logits(&ask, &self.stopper).ok()?)
-        };
+        let fit = |name: &str| self.fits(m, &what, name);
         let mut fits = fit(&r.name)?;
         let mut good = fits >= FITS;
         // "Pause keyboard shortcut k": what comes after the word that was said
@@ -1207,6 +1209,62 @@ impl<H: Host, T: Tell> Brain<H, T> {
         }
         self.tell.trace("named_otherwise", json!({"said": said.words(), "control": r.name, "fits": fits}));
         good.then_some(a)
+    }
+
+    /// How well pressing the control with this name does what was said, 0 to 1.
+    fn fits(&self, m: &crate::net::Model, what: &str, name: &str) -> Option<f64> {
+        let ask = format!(
+            "<|im_start|>system\nYou answer yes or no.<|im_end|>\n<|im_start|>user\nApp: {}\nThe person said: {what}\nButton: {}\n\nDoes clicking this button do what the person said? Answer only yes or no.<|im_end|>\n<|im_start|>assistant\n",
+            crate::words::safe(&self.screen.app),
+            crate::words::safe(name)
+        );
+        crate::decide::yes_of(&m.first_logits(&ask, &self.stopper).ok()?)
+    }
+
+    /// The menu entry that does what the person said, as the click on it. The
+    /// list on the screen has room for a few entries only, and an entry can
+    /// say it in other words, so here the model reads all of them, submenus
+    /// as well, page by page. It gets a row in the list if it had none.
+    fn in_the_menus(&mut self, said: &Said, job: u64) -> Option<String> {
+        let mind = self.mind().ok()?.clone();
+        let mut seen = std::collections::HashSet::new();
+        let all: Vec<String> = self.host.menus().unwrap_or_else(|| self.screen.menus.clone()).iter().map(|m| crate::words::menu_name(m)).filter(|m| !m.is_empty() && seen.insert(m.to_lowercase())).collect();
+        let what = crate::words::safe(said.words());
+        let mut best: Option<(f64, &String)> = None;
+        let began = Instant::now();
+        for page in crate::menus::nearest(said.words(), &all).chunks(MENU_PAGE) {
+            if !self.stopper.alive(job) { return None; }
+            let list = page.iter().enumerate().map(|(i, &m)| format!("{:03} menu {}", i + 1, all[m])).collect::<Vec<_>>().join("\n");
+            let answer = match &mind {
+                Mind::Local(m) => {
+                    let rows: Vec<String> = (1..=page.len()).map(|n| format!("\"{n:03}\"")).collect();
+                    let prompt = format!("{} {what}{}", crate::words::list_prompt(&list), crate::words::ANSWER);
+                    m.ask_within(&prompt, &format!("root ::= \"click \" ({})\n", rows.join(" | ")), 12, &self.stopper)
+                }
+                Mind::Provider(_) => mind.act(&list, &said.ask(), &self.stopper),
+            };
+            let Some(Step::Click(How::Click, To::Row(n))) = parse(&answer.ok()?).into_iter().next() else { continue };
+            let Some(&entry) = n.checked_sub(1).and_then(|n| page.get(n)) else { continue };
+            // "Name" says nothing without the submenu it is in: "Sort By > Name"
+            let parts: Vec<&str> = all[entry].split(" > ").collect();
+            let name = parts[parts.len().saturating_sub(2).max(1).min(parts.len() - 1)..].join(" > ");
+            let fits = match &mind {
+                Mind::Local(m) => self.fits(m, &what, &name).unwrap_or(0.0),
+                Mind::Provider(_) => 1.0, // it can say that nothing fits, and did not
+            };
+            if best.is_none_or(|b| fits > b.0) { best = Some((fits, &all[entry])); }
+            if fits >= SURE_FIT || began.elapsed() > MENU_TIME { break; }
+        }
+        let (fits, name) = best?;
+        self.tell.trace("in_the_menus", json!({"said": said.words(), "entries": all.len(), "menu": name, "fits": fits}));
+        if fits < FITS || !self.stopper.alive(job) { return None; }
+        let n = self.list.rows.iter().position(|r| r.role == "menu" && r.name == *name).unwrap_or_else(|| {
+            self.list.rows.push(Row { id: 0, role: "menu", name: name.clone(), value: String::new(), same: 0 });
+            let n = self.list.rows.len();
+            self.list.text += &format!("\n{n:03} menu {name}");
+            n - 1
+        });
+        Some(format!("click {:03}", n + 1))
     }
 
     /// Does the steps of one request in order, the same way as steps that
@@ -4832,7 +4890,7 @@ impl<H: Host, T: Tell> Brain<H, T> {
             return Ok(true);
         }
         if unsure && !talk && matches!(parse(&a).first(), Some(Step::Look | Step::Wait)) {
-            if let Some(found) = self.named_otherwise(said, &list_text, job) {
+            if let Some(found) = self.named_otherwise(said, &list_text, job).or_else(|| self.in_the_menus(said, job)) {
                 a = found;
             }
             if !self.stopper.alive(job) || self.takeover() { return Ok(false); }
@@ -5648,8 +5706,17 @@ impl<H: Host, T: Tell> Brain<H, T> {
             self.tell.step(0, Progress::Done, "Looked at the screen");
         }
         let mut all = String::new();
-        let before = self.before.take().filter(|b| b.2.elapsed() < Duration::from_secs(240));
         let mind = self.mind()?.clone();
+        // Only a question that goes on with the last answer gets to see it.
+        let before = self.before.take().filter(|b| b.2.elapsed() < Duration::from_secs(240)).filter(|(asked, answered, _)| match &mind {
+            _ if said.words().trim().is_empty() => false,
+            Mind::Local(m) => {
+                let goes_on = crate::judge::goes_on(m, asked, answered, said.words(), &self.stopper);
+                self.tell.trace("goes_on", json!({"said": said.words(), "asked": asked, "goes_on": goes_on}));
+                goes_on == Some(true)
+            }
+            Mind::Provider(_) => true,
+        });
         mind.tell(picture.clone(), &said.ask(), before.as_ref().map(|b| (b.0.as_str(), b.1.as_str())), Some((self.screen.app.as_str(), self.screen.title.as_str())), &self.stopper, |t| {
             all += t;
             self.stopper.alive(job)
@@ -7045,6 +7112,8 @@ mod tests {
         refresh_entries: RefCell<Option<Vec<crate::apps::AppEntry>>>,
         /// Simulate a live interactive desktop for responsive fast paths.
         responsive: bool,
+        /// every entry in the menus, when the screen does not show them all
+        all_menus: Option<Vec<String>>,
     }
     fn item(id: u64, role: &'static str, name: &str) -> Item {
         Item { id, role, name: name.into(), value: String::new() }
@@ -7080,6 +7149,7 @@ mod tests {
     impl Host for std::rc::Rc<Pretend> {
         fn digits(&self, _words: &str) -> Option<String> { self.in_digits.clone() }
         fn platform(&self) -> Platform { Platform::Mac }
+        fn menus(&self) -> Option<Vec<String>> { self.all_menus.clone() }
         fn screen(&self) -> Option<Screen> {
             let i = |id, role, name: &str, value: &str| Item { id, role, name: name.into(), value: value.into() };
             let replacement = self.override_items.borrow().clone();
@@ -8829,6 +8899,67 @@ mod tests {
         let _ = b.run(&Said::Text("keep this".into()));
         assert!(!p.did.borrow().iter().any(|a| matches!(a, Act::Click(_, Spot::Row(_)))), "{:?}", p.did.borrow());
         assert!(p.events.borrow().iter().any(|(e, d)| e == "named_otherwise" && d["fits"] == 0.0));
+    }
+
+    /// A live desktop with a full set of menus, and what the model was asked.
+    fn with_menus(answers: Vec<&'static str>) -> (std::rc::Rc<Pretend>, Brain<std::rc::Rc<Pretend>, std::rc::Rc<Pretend>>, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        let mut menus: Vec<String> = (0..120).map(|i| format!("Edit > Thing {i}")).collect();
+        menus.push("View > Show > Display Line Numbers".into());
+        let p = std::rc::Rc::new(Pretend { responsive: true, all_menus: Some(menus), ..Default::default() });
+        let (m, seen) = pretend(answers);
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        b.classifier = Some(AutoDecider::arc("content", "plain_text"));
+        (p, b, seen)
+    }
+    #[test]
+    fn a_menu_entry_that_is_not_on_the_list_is_found_in_the_submenus() {
+        let split = r#"ONLY:{"steps":["turn on the line numbers"]}"#;
+        // look; it is no talk; no button does it; the menu entry does
+        let (p, mut b, seen) = with_menus(vec!["look", "yes ~ 0.1", "no ~ 0.1", "yes ~ 0.1", split, "ONLY:click 003", "ONLY:click 001"]);
+        assert_eq!(b.run(&Said::Text("turn on the line numbers".into())), Outcome::Done, "{:?}", p.events.borrow());
+        assert_eq!(p.did.borrow().clone(), vec![Act::Menu("View > Show > Display Line Numbers".into())], "{:?}", p.events.borrow());
+        let seen = seen.lock().unwrap();
+        let pages: Vec<&str> = seen.iter().filter(|v| v.get("grammar").is_some()).filter_map(|v| v["prompt"].as_str()).filter(|p| p.contains("menu Edit > Thing")).collect();
+        assert_eq!(pages.len(), 1, "the likely entries are read first");
+        assert!(pages[0].contains("001 menu View > Show > Display Line Numbers\n002 menu Edit > Thing 0\n"), "{}", pages[0]);
+        assert!(!pages[0].contains("Thing 100"), "a page is no longer than the model can read");
+    }
+    #[test]
+    fn a_menu_entry_that_does_not_do_it_is_not_pressed() {
+        let split = r#"ONLY:{"steps":["turn on the line numbers"]}"#;
+        let (p, mut b, _) = with_menus(vec!["look", "yes ~ 0.1", "no ~ 0.1", "no ~ 0.1", "no ~ 0.1", split, "ONLY:click 003", "ONLY:click 004", "ONLY:click 005"]);
+        let _ = b.run(&Said::Text("turn on the line numbers".into()));
+        assert!(!p.did.borrow().iter().any(|a| matches!(a, Act::Menu(_))), "{:?}", p.did.borrow());
+        assert!(p.events.borrow().iter().any(|(e, d)| e == "in_the_menus" && d["fits"] == 0.0), "{:?}", p.events.borrow());
+    }
+
+    /// Asks about the screen right after an answer about a book. `lean`: which
+    /// of the two the model picks, in each order. Gives the question as sent with the picture.
+    fn after_the_book(lean: &[&'static str]) -> (String, String) {
+        let p = std::rc::Rc::new(Pretend { responsive: true, ..Default::default() });
+        let (m, seen) = pretend([&["tell"], lean, &["It says hello."]].concat());
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        b.classifier = Some(AutoDecider::arc("content", "plain_text"));
+        b.before = Some(("Who wrote Dune?".into(), "Frank Herbert wrote Dune.".into(), Instant::now()));
+        assert_eq!(b.run(&Said::Text("what does this text say?".into())), Outcome::Done, "{:?}", p.events.borrow());
+        assert_eq!(b.before.as_ref().map(|b| b.1.as_str()), Some("It says hello."));
+        let seen = seen.lock().unwrap();
+        let asked = seen.iter().find(|v| v["messages"].to_string().contains("image_url")).expect("it looked at the screen").to_string();
+        let told = p.told.borrow().clone();
+        (asked, told)
+    }
+    #[test]
+    fn a_new_question_about_the_screen_does_not_see_the_last_answer() {
+        let (asked, told) = after_the_book(&["B ~ 0.1", "A ~ 0.1"]);
+        assert!(asked.contains("what does this text say?") && !asked.contains("Dune"), "{asked}");
+        assert!(told.contains("It says hello."), "{told}");
+        // the model leans to neither, or does not say: the screen
+        assert!(!after_the_book(&["A ~ 0.1", "A ~ 0.1"]).0.contains("Dune"));
+        assert!(!after_the_book(&["maybe"]).0.contains("Dune"));
+    }
+    #[test]
+    fn a_question_that_goes_on_with_the_last_answer_sees_it() {
+        assert!(after_the_book(&["A ~ 0.1", "B ~ 0.1"]).0.contains("Frank Herbert wrote Dune."));
     }
 
     #[test]

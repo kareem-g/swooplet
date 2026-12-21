@@ -554,28 +554,22 @@ struct Place {
     name: String,
 }
 
-struct MenuEntry {
-    path: String,
-    el: IUIAutomationElement,
-    ancestors: Vec<IUIAutomationElement>,
-}
-struct MenuAsk {
-    el: IUIAutomationElement,
-    path: String,
-    deep: usize,
-    ancestors: Vec<IUIAutomationElement>,
-}
 struct MenuCache {
     sig: String,
     read_at: Instant,
-    queue: VecDeque<MenuAsk>,
-    found: Vec<MenuEntry>,
-    titles: Vec<(String, IUIAutomationElement)>,
+    /// top-level menu titles and where they are, for the agent cursor
+    titles: Vec<(String, Rect)>,
+    /// top-level titles not read yet (kept as elements; they stay valid while the menu is closed)
+    pending: VecDeque<IUIAutomationElement>,
+    found: Vec<String>,
 }
 impl Default for MenuCache {
     fn default() -> Self {
-        MenuCache { sig: String::new(), read_at: Instant::now(), queue: VecDeque::new(), found: Vec::new(), titles: Vec::new() }
+        MenuCache { sig: String::new(), read_at: Instant::now(), titles: Vec::new(), pending: VecDeque::new(), found: Vec::new() }
     }
+}
+fn norm_label(s: &str) -> String {
+    s.trim().to_lowercase().replace('&', "").trim_end_matches("...").trim().to_string()
 }
 
 enum Req {
@@ -585,7 +579,7 @@ enum Req {
     MenuRect { path: String },
     ClickRow { id: u64, how: How },
     SetRow { id: u64, value: String },
-    PressMenu { path: String },
+    PressMenu { hwnd: isize, path: String },
     ScrollEdge { hwnd: isize, bottom: bool },
     FocusedField,
     FocusedRect,
@@ -905,6 +899,60 @@ impl UiaWorker {
         out
     }
 
+    fn try_expand(&self, el: &IUIAutomationElement) -> Option<bool> {
+        unsafe {
+            let ec = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId).ok()?;
+            let state = ec.CurrentExpandCollapseState().ok()?.0;
+            if state == 3 {
+                return None; // leaf
+            }
+            if state == 1 {
+                return Some(false); // already expanded
+            }
+            if ec.Expand().is_ok() {
+                std::thread::sleep(Duration::from_millis(25));
+                return Some(true);
+            }
+            Some(false)
+        }
+    }
+    fn collapse(&self, el: &IUIAutomationElement) {
+        unsafe {
+            if let Ok(ec) = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
+                let _ = ec.Collapse();
+            }
+        }
+    }
+    fn read_menu_children(&self, parent: &IUIAutomationElement, prefix: &str, out: &mut Vec<String>, until: Instant, depth: usize) {
+        if depth > 5 || Instant::now() >= until || out.len() >= 500 {
+            return;
+        }
+        for k in self.menu_children(parent, 120) {
+            if Instant::now() >= until || out.len() >= 500 {
+                break;
+            }
+            let name = el_name(&k);
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let enabled = el_enabled(&k);
+            let path = if prefix.is_empty() { name.to_string() } else { format!("{prefix} > {name}") };
+            match self.try_expand(&k) {
+                Some(by_us) => {
+                    self.read_menu_children(&k, &path, out, until, depth + 1);
+                    if by_us {
+                        self.collapse(&k);
+                    }
+                }
+                None => {
+                    if enabled {
+                        out.push(menu_name(&path));
+                    }
+                }
+            }
+        }
+    }
     fn read_menus(&mut self, hwnd: isize, bars: &[IUIAutomationElement], sig: &str, until: Instant) {
         let fresh = match self.menus.get(&hwnd) {
             Some(m) => m.sig != sig || m.read_at.elapsed() > Duration::from_secs(20),
@@ -914,44 +962,42 @@ impl UiaWorker {
             let mut cache = MenuCache { sig: sig.to_string(), read_at: Instant::now(), ..Default::default() };
             if let Some(bar) = bars.first() {
                 for c in self.menu_children(bar, 32) {
-                    cache.titles.push((el_name(&c), c.clone()));
-                    cache.queue.push_back(MenuAsk { el: c.clone(), path: String::new(), deep: 0, ancestors: Vec::new() });
+                    let name = el_name(&c);
+                    if name.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(r) = el_rect(&c) {
+                        cache.titles.push((name.clone(), r));
+                    }
+                    cache.pending.push_back(c);
                 }
             }
             self.menus.insert(hwnd, cache);
         }
         self.advance_menus(hwnd, until);
     }
-
     fn advance_menus(&mut self, hwnd: isize, until: Instant) {
         loop {
             if Instant::now() >= until {
                 return;
             }
-            let ask = {
+            let title = {
                 let Some(cache) = self.menus.get_mut(&hwnd) else { return };
                 if cache.found.len() >= 600 {
                     return;
                 }
-                let Some(ask) = cache.queue.pop_front() else { return };
-                ask
+                let Some(t) = cache.pending.pop_front() else { return };
+                t
             };
-            let name = el_name(&ask.el);
-            let usable = el_enabled(&ask.el);
-            let kids = self.menu_children(&ask.el, 160);
-            let path = if ask.path.is_empty() { name.clone() } else if name.is_empty() { ask.path.clone() } else { format!("{} > {}", ask.path, name) };
-            let title = ask.deep == 0;
-            let Some(cache) = self.menus.get_mut(&hwnd) else { return };
-            if !kids.is_empty() {
-                if ask.deep < 6 {
-                    let mut ancestors = ask.ancestors.clone();
-                    ancestors.push(ask.el.clone());
-                    for k in kids {
-                        cache.queue.push_back(MenuAsk { el: k, path: path.clone(), deep: ask.deep + 1, ancestors: ancestors.clone() });
-                    }
-                }
-            } else if !title && usable && !name.trim().is_empty() {
-                cache.found.push(MenuEntry { path, el: ask.el.clone(), ancestors: ask.ancestors.clone() });
+            let name = el_name(&title);
+            let mut got = Vec::new();
+            let by_us = self.try_expand(&title).unwrap_or(false);
+            self.read_menu_children(&title, name.trim(), &mut got, until, 1);
+            if by_us {
+                self.collapse(&title);
+            }
+            if let Some(cache) = self.menus.get_mut(&hwnd) {
+                cache.found.extend(got);
             }
         }
     }
@@ -999,11 +1045,10 @@ impl UiaWorker {
             }
         }
         dialog = dialog || st.dialog;
-        let title = window_title(h_from(hwnd));
-        let sig = format!("{hwnd}|{title}|{:?}", rect_of_window(h_from(hwnd)));
+        let sig = format!("{hwnd}|{:?}", rect_of_window(h_from(hwnd)));
         let menu_until = Instant::now() + Duration::from_millis(400);
         self.read_menus(hwnd, &st.menu_bars, &sig, menu_until);
-        let menus = self.menus.get(&hwnd).map(|m| m.found.iter().map(|e| menu_name(&e.path)).collect()).unwrap_or_default();
+        let menus = self.menus.get(&hwnd).map(|m| m.found.clone()).unwrap_or_default();
         self.places = st.places;
         data.items = st.items;
         data.menus = menus;
@@ -1204,33 +1249,88 @@ impl UiaWorker {
         }
     }
 
-    fn press_menu(&mut self, hwnd: isize, path: &str) -> MenuPress {
-        let Some(cache) = self.menus.get(&hwnd) else {
-            return MenuPress::Err("That menu is gone".into());
-        };
-        let Some(entry) = cache.found.iter().find(|e| menu_name(&e.path) == path) else {
-            return MenuPress::Err("That menu is gone".into());
-        };
-        let ancestors = entry.ancestors.clone();
-        let leaf = entry.el.clone();
-        unsafe {
-            for a in &ancestors {
-                if let Ok(ec) = a.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
-                    let _ = ec.Expand();
-                    std::thread::sleep(Duration::from_millis(40));
-                } else if let Ok(inv) = a.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
-                    let _ = inv.Invoke();
-                    std::thread::sleep(Duration::from_millis(40));
+    fn menu_bar(&self, root: &IUIAutomationElement) -> Option<IUIAutomationElement> {
+        let mut queue = VecDeque::from([(root.clone(), 0u32)]);
+        let until = Instant::now() + Duration::from_millis(300);
+        while let Some((e, d)) = queue.pop_front() {
+            if Instant::now() > until || d > 8 {
+                break;
+            }
+            if el_ct(&e) == 50010 {
+                return Some(e);
+            }
+            if let Some(c) = opt(|| unsafe { self.walker.GetFirstChildElement(&e) }) {
+                let mut cur = Some(c);
+                let mut k = 0;
+                while let Some(ch) = cur {
+                    if k > 40 {
+                        break;
+                    }
+                    k += 1;
+                    queue.push_back((ch.clone(), d + 1));
+                    cur = opt(|| unsafe { self.walker.GetNextSiblingElement(&ch) });
                 }
             }
+        }
+        None
+    }
+    fn press_menu(&mut self, hwnd: isize, path: &str) -> MenuPress {
+        let Ok(root) = (unsafe { self.uia.ElementFromHandle(h_from(hwnd)) }) else {
+            return MenuPress::Err("That menu is gone".into());
+        };
+        let Some(bar) = self.menu_bar(&root) else {
+            return MenuPress::Err("That menu is gone".into());
+        };
+        let segs: Vec<String> = path.split(" > ").map(norm_label).filter(|s| !s.is_empty()).collect();
+        if segs.is_empty() {
+            return MenuPress::Err("That menu is gone".into());
+        }
+        let mut children = self.menu_children(&bar, 64);
+        let mut ancestors: Vec<IUIAutomationElement> = Vec::new();
+        let mut leaf: Option<IUIAutomationElement> = None;
+        for (i, seg) in segs.iter().enumerate() {
+            let Some(el) = children.iter().find(|c| norm_label(&el_name(c)) == *seg).cloned() else {
+                for a in ancestors.iter().rev() {
+                    self.collapse(a);
+                }
+                return MenuPress::Err("That menu is gone".into());
+            };
+            if i + 1 == segs.len() {
+                leaf = Some(el);
+                break;
+            }
+            if self.try_expand(&el).is_some() {
+                ancestors.push(el.clone());
+                std::thread::sleep(Duration::from_millis(20));
+                children = self.menu_children(&el, 160);
+            } else {
+                for a in ancestors.iter().rev() {
+                    self.collapse(a);
+                }
+                return MenuPress::Err("That menu is gone".into());
+            }
+        }
+        let Some(leaf) = leaf else {
+            for a in ancestors.iter().rev() {
+                self.collapse(a);
+            }
+            return MenuPress::Err("That menu is gone".into());
+        };
+        unsafe {
             if let Ok(inv) = leaf.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
                 if inv.Invoke().is_ok() {
+                    for a in ancestors.iter().rev() {
+                        self.collapse(a);
+                    }
                     self.menus.remove(&hwnd);
                     return MenuPress::Done;
                 }
             }
             if let Ok(legacy) = leaf.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId) {
                 if legacy.DoDefaultAction().is_ok() {
+                    for a in ancestors.iter().rev() {
+                        self.collapse(a);
+                    }
                     self.menus.remove(&hwnd);
                     return MenuPress::Done;
                 }
@@ -1241,14 +1341,20 @@ impl UiaWorker {
                 }
             }
         }
+        for a in ancestors.iter().rev() {
+            self.collapse(a);
+        }
         MenuPress::Err("The menu did not open".into())
     }
 
     fn menu_rect(&self, path: &str) -> Option<Rect> {
-        let title = path.split(" > ").next()?;
-        let cache = self.menus.values().find(|m| m.titles.iter().any(|(n, _)| n == title))?;
-        let (_, el) = cache.titles.iter().find(|(n, _)| n == title)?;
-        el_rect(el)
+        let title = norm_label(path.split(" > ").next()?);
+        for cache in self.menus.values() {
+            if let Some((_, r)) = cache.titles.iter().find(|(n, _)| norm_label(n) == title) {
+                return Some(*r);
+            }
+        }
+        None
     }
 
     fn scrollable(&self, hwnd: isize) -> Option<IUIAutomationElement> {
@@ -1453,7 +1559,7 @@ impl UiaClient {
                         Req::Screen { hwnd } => Resp::Screen(worker.screen(hwnd)),
                         Req::Menus { hwnd } => {
                             worker.advance_menus(hwnd, Instant::now() + Duration::from_millis(1500));
-                            Resp::Menus(worker.menus.get(&hwnd).map(|m| m.found.iter().map(|e| menu_name(&e.path)).collect()).unwrap_or_default())
+                            Resp::Menus(worker.menus.get(&hwnd).map(|m| m.found.clone()).unwrap_or_default())
                         }
                         Req::Rect { id } => Resp::Rect(worker.rect(id)),
                         Req::MenuRect { path } => Resp::MenuRect(worker.menu_rect(&path)),
@@ -1462,10 +1568,7 @@ impl UiaClient {
                             Err(e) => Resp::Err(e),
                         },
                         Req::SetRow { id, value } => Resp::Set(worker.set_row(id, &value)),
-                        Req::PressMenu { path } => {
-                            let hwnd = target_hwnd().map(hval).unwrap_or(0);
-                            Resp::MenuPress(worker.press_menu(hwnd, &path))
-                        }
+                        Req::PressMenu { hwnd, path } => Resp::MenuPress(worker.press_menu(hwnd, &path)),
                         Req::ScrollEdge { hwnd, bottom } => Resp::Bool(worker.scroll_edge(hwnd, bottom)),
                         Req::FocusedField => Resp::Bool(worker.focused_field()),
                         Req::FocusedRect => Resp::FocusedRect(worker.focused_rect()),
@@ -2455,7 +2558,8 @@ impl Core {
                 self.open_app(name)
             }
             Act::Menu(path) => {
-                match self.uia.ask(Req::PressMenu { path: path.clone() }, Duration::from_millis(2500))? {
+                let target = target_hwnd().ok_or("No app is open")?;
+                match self.uia.ask(Req::PressMenu { hwnd: hval(target), path: path.clone() }, Duration::from_millis(3000))? {
                     Resp::MenuPress(MenuPress::Done) => Ok(()),
                     Resp::MenuPress(MenuPress::ClickAt(r)) => {
                         let p = self.to_global_point(r.middle().0, r.middle().1);

@@ -45,7 +45,7 @@ use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    AttachThreadInput, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken,
     QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::Variant::VARIANT;
@@ -54,7 +54,7 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationRangeValuePattern,
     IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern, IUIAutomationTextPattern,
     IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern, IUIAutomationWindowPattern,
-    TreeScope_Descendants, TreeScope_Subtree, UIA_ExpandCollapsePatternId, UIA_InvokePatternId,
+    TreeScope_Descendants, TreeScope_Subtree, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_InvokePatternId,
     UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_RangeValuePatternId,
     UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     UIA_WindowPatternId,
@@ -179,6 +179,30 @@ fn process_elevated(pid: u32) -> bool {
         let _ = unsafe { CloseHandle(token) };
     }
     let _ = unsafe { CloseHandle(proc) };
+    elevated
+}
+
+fn self_elevated() -> bool {
+    let mut token = windows::Win32::Foundation::HANDLE::default();
+    let mut elevated = false;
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_ok() {
+            let mut info = TOKEN_ELEVATION::default();
+            let mut len = 0u32;
+            if GetTokenInformation(
+                token,
+                TokenElevation,
+                Some(&mut info as *mut _ as *mut c_void),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            )
+            .is_ok()
+            {
+                elevated = info.TokenIsElevated != 0;
+            }
+            let _ = CloseHandle(token);
+        }
+    }
     elevated
 }
 
@@ -570,6 +594,7 @@ enum Req {
     Signature { hwnd: isize },
     PasswordRects,
     ScrollPercent { hwnd: isize },
+    DumpTree { hwnd: isize },
 }
 enum Resp {
     Screen(ScreenData),
@@ -584,6 +609,7 @@ enum Resp {
     Sig(u64),
     Rects(Vec<Rect>),
     Percent(Option<f64>),
+    Text(String),
     Err(String),
 }
 #[derive(Default)]
@@ -887,13 +913,9 @@ impl UiaWorker {
         if fresh {
             let mut cache = MenuCache { sig: sig.to_string(), read_at: Instant::now(), ..Default::default() };
             if let Some(bar) = bars.first() {
-                let mut child = opt(|| unsafe { self.walker.GetFirstChildElement(bar) });
-                while let Some(c) = child {
-                    if el_ct(&c) == 50011 {
-                        cache.titles.push((el_name(&c), c.clone()));
-                        cache.queue.push_back(MenuAsk { el: c.clone(), path: String::new(), deep: 0, ancestors: Vec::new() });
-                    }
-                    child = opt(|| unsafe { self.walker.GetNextSiblingElement(&c) });
+                for c in self.menu_children(bar, 32) {
+                    cache.titles.push((el_name(&c), c.clone()));
+                    cache.queue.push_back(MenuAsk { el: c.clone(), path: String::new(), deep: 0, ancestors: Vec::new() });
                 }
             }
             self.menus.insert(hwnd, cache);
@@ -964,6 +986,18 @@ impl UiaWorker {
             nodes: 0,
         };
         self.walk(&mut st, &el, 0, false);
+        if st.menu_bars.is_empty() {
+            if let Ok(cond) = unsafe { self.uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(50010)) } {
+                if let Ok(list) = unsafe { el.FindAll(TreeScope_Subtree, &cond) } {
+                    let n = unsafe { list.Length().unwrap_or(0) };
+                    for i in 0..n.min(4) {
+                        if let Ok(b) = unsafe { list.GetElement(i) } {
+                            st.menu_bars.push(b);
+                        }
+                    }
+                }
+            }
+        }
         dialog = dialog || st.dialog;
         let title = window_title(h_from(hwnd));
         let sig = format!("{hwnd}|{title}|{:?}", rect_of_window(h_from(hwnd)));
@@ -1327,6 +1361,34 @@ impl UiaWorker {
         let _ = root;
         out
     }
+    fn dump_tree(&self, hwnd: isize) -> String {
+        let mut out = String::new();
+        let Ok(root) = (unsafe { self.uia.ElementFromHandle(h_from(hwnd)) }) else { return "no root".into() };
+        let mut queue = VecDeque::from([(root.clone(), 0u32)]);
+        let mut n = 0;
+        while let Some((e, d)) = queue.pop_front() {
+            if n > 140 {
+                break;
+            }
+            n += 1;
+            out.push_str(&format!("{}{} {:?} off={} en={}\n", "  ".repeat(d as usize), el_ct(&e), el_name(&e), el_offscreen(&e), el_enabled(&e)));
+            if d < 5 {
+                if let Some(c) = opt(|| unsafe { self.walker.GetFirstChildElement(&e) }) {
+                    let mut cur = Some(c);
+                    let mut k = 0;
+                    while let Some(ch) = cur {
+                        if k > 30 {
+                            break;
+                        }
+                        k += 1;
+                        queue.push_back((ch.clone(), d + 1));
+                        cur = opt(|| unsafe { self.walker.GetNextSiblingElement(&ch) });
+                    }
+                }
+            }
+        }
+        out
+    }
     fn signature(&self, hwnd: isize) -> u64 {
         let mut h: u64 = 0xcbf29ce484222325;
         let mut mix = |s: &str| {
@@ -1415,6 +1477,7 @@ impl UiaClient {
                         Req::Signature { hwnd } => Resp::Sig(worker.signature(hwnd)),
                         Req::PasswordRects => Resp::Rects(worker.password_rects()),
                         Req::ScrollPercent { hwnd } => Resp::Percent(worker.scroll_percent(hwnd)),
+                        Req::DumpTree { hwnd } => Resp::Text(worker.dump_tree(hwnd)),
                     };
                     let _ = reply.send(resp);
                 }
@@ -2253,7 +2316,7 @@ impl Core {
             self.elevated.store(true, Ordering::Release);
             return Some(s);
         }
-        if process_elevated(pid_of(target)) {
+        if process_elevated(pid_of(target)) && !self_elevated() {
             self.elevated.store(true, Ordering::Release);
             return Some(s);
         }
@@ -2328,7 +2391,7 @@ impl Core {
             return Err("This window runs as administrator, so Swooplet cannot control it. Close it and run the app without administrator rights.".into());
         }
         if let Some(h) = target_hwnd() {
-            if process_elevated(pid_of(h)) && !matches!(a, Act::Open(_)) {
+            if process_elevated(pid_of(h)) && !self_elevated() && !matches!(a, Act::Open(_)) {
                 return Err("This window runs as administrator, so Swooplet cannot control it. Close it and run the app without administrator rights.".into());
             }
         }
@@ -2848,6 +2911,12 @@ impl Core {
     }
     pub fn activate_window(&self, hwnd: isize) -> bool {
         activate_window(h_from(hwnd))
+    }
+    pub fn dump_tree(&self, hwnd: isize) -> String {
+        match self.uia.ask(Req::DumpTree { hwnd }, Duration::from_millis(1800)).ok() {
+            Some(Resp::Text(t)) => t,
+            _ => String::new(),
+        }
     }
     pub fn scroll_percent_of(&self, hwnd: isize) -> Option<f64> {
         match self.uia.ask(Req::ScrollPercent { hwnd }, Duration::from_millis(900)).ok()? {

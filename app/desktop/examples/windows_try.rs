@@ -154,6 +154,9 @@ fn host_tests(out: &Path) -> usize {
 
     // 3. a menu entry: Edit > Time/Date (or whatever the menus call it) inserts the date and time
     let menus = core.window_screen(note_hwnd).map(|s| s.menus).unwrap_or_default();
+    if menus.is_empty() {
+        println!("--- Notepad UIA tree ---\n{}", core.dump_tree(note_hwnd));
+    }
     let menu = menus.iter().find(|m| {
         let l = m.to_lowercase();
         (l.contains("time") && l.contains("date")) || l.contains("time/date") || l.contains("date/time")

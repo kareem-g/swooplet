@@ -27,5 +27,6 @@ pub mod real_bench;
 pub mod run;
 pub mod sums;
 pub mod update;
+pub mod view;
 pub mod web;
 pub mod words;

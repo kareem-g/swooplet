@@ -132,6 +132,10 @@ impl Host for Computer {
         self.own_cursor.set(Some(self.native.mouse()));
         r
     }
+    #[cfg(target_os = "macos")]
+    fn window_frame(&self) -> Option<swooplet_brain::view::WindowFrame> {
+        self.native.window_frame()
+    }
     fn frame_key(&self) -> Option<u64> {
         // Cheap fingerprint of the frame the live capture lane last produced:
         // used to verify closed-loop feedback without another screenshot.

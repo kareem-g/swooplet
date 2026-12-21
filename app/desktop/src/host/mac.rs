@@ -30,6 +30,7 @@ use swooplet_brain::apps::AppEntry;
 use swooplet_brain::drag::{self, Hand, What};
 use swooplet_brain::ears::base64;
 use swooplet_brain::run::{Act, Rect, Spot};
+use swooplet_brain::view::WindowFrame;
 use swooplet_brain::words::{How, Item, Platform, Row, Screen};
 use tauri::{AppHandle, Manager, WebviewWindow};
 
@@ -2040,6 +2041,18 @@ impl Native {
             *self.places.borrow_mut() = found.places;
         }
         Some(s)
+    }
+    /// Cheap state of the front window for state-bound visual clicks: app,
+    /// title, bounds in logical points and display scale, without an AX tree scan.
+    pub fn window_frame(&self) -> Option<WindowFrame> {
+        let d = CGDisplay::main();
+        let scale = d.display_mode().map(|m| m.pixel_width() as f64 / m.width().max(1) as f64).unwrap_or(1.0);
+        let f = self.target()?;
+        let app = f.localizedName().map(|n| n.to_string()).unwrap_or_default();
+        let pid = f.processIdentifier();
+        let w = window_of(&El::app(pid))?;
+        let r = w.rect()?;
+        Some(WindowFrame { app, title: w.text("AXTitle"), bounds: [r.x, r.y, r.w, r.h], scale })
     }
     pub fn shot(&self, part: Option<[f64; 4]>, w: u32, h: u32) -> Result<String, String> {
         picture(part, w, h, 0.9).map(|b| base64(&b))

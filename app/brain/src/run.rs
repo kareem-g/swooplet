@@ -26,6 +26,7 @@ use crate::plan::{
 use crate::planner::{self, Planner, PlanRequest, Request as PlannerRequest, VerifyRequest};
 use crate::policy::{ApprovalScope, PermissionKey, PermissionStore};
 use crate::progress::{ProgressLedger, StepOutcome};
+use crate::view::{self, ChangeTick, ChangeWatch, LookState, StaleReason, WindowFrame};
 use crate::net::{Hint, Stopper};
 use crate::web::{Page, Web};
 use crate::words::*;
@@ -100,6 +101,26 @@ pub trait Host {
     fn shot_grid(&self, part: Option<[f64; 4]>, w: u32, h: u32) -> Result<String, String> {
         let raw = self.shot(part, w, h)?;
         Ok(crate::grid::with_grid(&raw).unwrap_or(raw))
+    }
+    /// One capture returned both ungridded (the original) and with the grid.
+    fn shot_pair(&self, part: Option<[f64; 4]>, w: u32, h: u32) -> Result<(String, String), String> {
+        let raw = self.shot(part, w, h)?;
+        let grid = crate::grid::with_grid(&raw).unwrap_or_else(|_| raw.clone());
+        Ok((raw, grid))
+    }
+    /// The front window identity and geometry right now, in logical points.
+    /// Hosts override this with a cheap native query; the default derives it
+    /// from the ordinary screen read.
+    fn window_frame(&self) -> Option<WindowFrame> {
+        self.screen().map(|s| WindowFrame::from_screen(&s))
+    }
+    /// True when something else is in front of the target point, when the
+    /// host can tell cheaply without a picture.
+    fn point_covered(&self, _x: f64, _y: f64) -> bool { false }
+    /// A small fresh picture of a display-point region, for the cheap
+    /// preflight before a visual click. None when unavailable.
+    fn probe_shot(&self, part: [f64; 4]) -> Option<String> {
+        self.shot(Some(part), view::PROBE_PIXELS, view::PROBE_PIXELS).ok()
     }
     fn act(&self, a: &Act) -> Result<(), String>;
     /// Play, pause or stop the video or music on this computer.
@@ -416,6 +437,14 @@ pub struct Brain<H: Host, T: Tell> {
     unsplit: bool,
     /// the screen just before the last action, until it is read again
     before_act: Option<String>,
+    /// The state of the last looked-at picture (window, geometry, content
+    /// fingerprint and original pixels) for state-bound clicks and zoom.
+    last_look: Option<LookState>,
+    /// Small cheap pictures between steps / while waiting for a change in a
+    /// running task. Never sampled when no task runs, and never calls a model.
+    view_watch: ChangeWatch,
+    /// What the last visual action visibly changed, as a fact for the ledger.
+    last_visual_change: Option<String>,
     /// a step was stopped or failed after it had done something: nobody knows
     /// whether that worked until the screen is looked at
     unsure: bool,
@@ -523,6 +552,10 @@ const LEFT_OVER: u64 = 600;
 const REPLANS: u32 = 2;
 /// How often in one request a step that failed is looked at and done another way.
 const RECOVERIES: u32 = 3;
+/// How often a looked-at click may be chosen again when the screen changed.
+const MAX_CLICK_LOOKS: u32 = 3;
+/// Internal marker returned when a state-bound click was refused as stale.
+const STALE_LOOK: &str = "The screen changed while I was looking";
 const SCHEMA_TIMEOUT: Duration = Duration::from_secs(20);
 const DECISION_TIMEOUT: Duration = Duration::from_secs(6);
 const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -531,7 +564,7 @@ const VERIFY_TIMEOUT: Duration = Duration::from_secs(25);
 
 impl<H: Host, T: Tell> Brain<H, T> {
     pub fn new(host: H, tell: T, mind: Option<Mind>) -> Self {
-        Brain { host, tell, mind, coordinator: Coordinator::new(""), planner: None, planner_job: None, planner_hint: None, options: Options::default(), retry_policy: Some(RetryPolicy::default()), classifier: None, web: None, memory: None, last_failure: String::new(), context: Context::default(), context_tried: false, flushed: 0, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), last_analysis: String::new(), did: vec![], last_did: vec![], learned: None, drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0, pending: None, selected_all: false, blocked: None, goal: String::new(), ledger: ProgressLedger::new(), permissions: PermissionStore::new(), seen_tasks: Vec::new(), continuations: 0, next_remaining: None, early_start: false, last_shot: None, pasted: None, plan: None, obs_seq: 0, intent_cache: None, field_cache: None, last_focus: None, in_plan: false, typed_this_turn: false, default_ids: None, route_choice: None, later: vec![], heard: Arc::default(), cut: None, remark: false, unsplit: false, before_act: None, unsure: false, recovered: 0, left_over: None, steps: None, ahead: None }
+        Brain { host, tell, mind, coordinator: Coordinator::new(""), planner: None, planner_job: None, planner_hint: None, options: Options::default(), retry_policy: Some(RetryPolicy::default()), classifier: None, web: None, memory: None, last_failure: String::new(), context: Context::default(), context_tried: false, flushed: 0, stopper: Stopper::default(), screen: Screen::default(), list: List::default(), read: String::new(), last_analysis: String::new(), did: vec![], last_did: vec![], learned: None, drawn: vec![], pointing: false, penned: false, missing: "The model is still starting".into(), alone: true, before: None, line: None, now: 0, pending: None, selected_all: false, blocked: None, goal: String::new(), ledger: ProgressLedger::new(), permissions: PermissionStore::new(), seen_tasks: Vec::new(), continuations: 0, next_remaining: None, early_start: false, last_shot: None, pasted: None, plan: None, obs_seq: 0, intent_cache: None, field_cache: None, last_focus: None, in_plan: false, typed_this_turn: false, default_ids: None, route_choice: None, later: vec![], heard: Arc::default(), cut: None, remark: false, unsplit: false, before_act: None, last_look: None, view_watch: ChangeWatch::new(), last_visual_change: None, unsure: false, recovered: 0, left_over: None, steps: None, ahead: None }
     }
     /// Start a fresh approval session: Session grants are dropped, while
     /// Surface/Always grants remain bound to their exact surface keys.
@@ -724,6 +757,140 @@ impl<H: Host, T: Tell> Brain<H, T> {
             }
         }
     }
+    /// The front window frame right now, falling back to the last screen read.
+    fn current_window_frame(&self) -> WindowFrame {
+        self.host.window_frame().unwrap_or_else(|| WindowFrame::from_screen(&self.screen))
+    }
+    /// Capture one look as its original picture plus gridded copy and record
+    /// the state-bound view (window, geometry, content fingerprint).
+    fn capture_look(&mut self, crop: Option<VisualCrop>) -> Result<(LookState, String), Stop> {
+        let ((sw, sh), k) = (self.screen.size, self.screen.scale.max(1.0));
+        let active = crop.unwrap_or_else(|| VisualCrop::full(sw, sh));
+        let (w, h) = visual_shot_size(active, k, LOOK);
+        let (raw, grid) = self.host.shot_pair(crop.map(VisualCrop::part), w, h).map_err(Stop)?;
+        let state = LookState::from_picture(self.current_window_frame(), active.part(), &raw);
+        self.last_look = Some(state.clone());
+        Ok((state, grid))
+    }
+    /// Cheap check before a visual click chosen by looking: same window,
+    /// same geometry, target not covered, target area unchanged.
+    fn click_preflight(&self, state: &LookState, x: f64, y: f64) -> Result<(), StaleReason> {
+        let now = self.host.window_frame();
+        let covered = self.host.point_covered(x, y);
+        let target = view::target_probe_rect(x, y);
+        let unchanged = self
+            .host
+            .probe_shot(target)
+            .and_then(|picture| view::target_area_changed(state, target, &picture))
+            .map(|changed| !changed);
+        view::preflight(state, now.as_ref(), covered, unchanged)
+    }
+    /// Refuse a point click if the screen state it was chosen on changed.
+    fn require_click_state(&mut self, x: f64, y: f64) -> Result<(), Stop> {
+        let Some(state) = self.last_look.clone() else {
+            self.tell.trace("click_preflight", json!({"ok": false, "reason": "no_look"}));
+            return Err(Stop(STALE_LOOK.into()));
+        };
+        match self.click_preflight(&state, x, y) {
+            Ok(()) => {
+                self.tell.trace("click_preflight", json!({"ok": true, "x": x, "y": y}));
+                Ok(())
+            }
+            Err(reason) => {
+                self.tell.trace("click_preflight", json!({"ok": false, "reason": reason.as_str(), "x": x, "y": y}));
+                Err(Stop(STALE_LOOK.into()))
+            }
+        }
+    }
+    /// One small cheap picture for active viewing.
+    fn small_shot(&self) -> Result<String, String> {
+        let (sw, sh) = self.screen.size;
+        if sw < 10.0 || sh < 10.0 {
+            return Err("The screen has no usable size".into());
+        }
+        let (w, h) = visual_diff_shot_size(sw, sh);
+        self.host.shot(None, w, h)
+    }
+    /// Feed the small picture watcher; no model is called here.
+    fn watch_tick(&mut self) -> Option<ChangeTick> {
+        let picture = self.small_shot().ok()?;
+        let tick = self.view_watch.feed(&picture, DiffOptions::default()).ok()?;
+        if tick.changed {
+            self.tell.trace("view_changed", json!({
+                "fraction": tick.fraction,
+                "region": tick.region.map(|r| json!({"x": r.x, "y": r.y, "w": r.width, "h": r.height})),
+            }));
+        }
+        Some(tick)
+    }
+    /// Keep the view fresh between the steps of a longer task, with one
+    /// small picture and the existing change detection. Never on idle.
+    fn watch_between_steps(&mut self, job: u64) -> Result<(), Stop> {
+        if !self.stopper.alive(job) {
+            return Err(Stop("Stopped".into()));
+        }
+        let _ = self.watch_tick();
+        Ok(())
+    }
+    /// Wait until the screen visibly changes or `limit` passes. Uses only
+    /// small cheap pictures between accessibility reads; no model call.
+    fn wait_for_view_change(&mut self, before_screen: &str, frame_before: Option<u64>, job: u64, limit: Duration) -> Result<bool, Stop> {
+        let started = Instant::now();
+        let mut watch = ChangeWatch::new();
+        // Baseline small picture right after the action.
+        if let Ok(pic) = self.small_shot() {
+            let _ = watch.feed(&pic, DiffOptions::default());
+        }
+        let mut last_ax = Instant::now() - Duration::from_millis(250);
+        while started.elapsed() < limit {
+            self.sleep_alive(view::WATCH_EVERY.as_millis() as u64, job)?;
+            if frame_before.zip(self.host.frame_key()).is_some_and(|(a, b)| a != b) {
+                return Ok(true);
+            }
+            if let Ok(pic) = self.small_shot() {
+                if let Ok(tick) = watch.feed(&pic, DiffOptions::default()) {
+                    if tick.changed {
+                        self.tell.trace("view_changed", json!({"fraction": tick.fraction, "waiting": true}));
+                        return Ok(true);
+                    }
+                }
+            }
+            if last_ax.elapsed() >= Duration::from_millis(300) {
+                self.see_screen();
+                if screen_key(&self.screen) != before_screen {
+                    return Ok(true);
+                }
+                last_ax = Instant::now();
+            }
+        }
+        Ok(false)
+    }
+    /// Small-picture settle: wait until two consecutive small pictures stop
+    /// changing, bounded by `limit` and the job stopper.
+    fn wait_for_still_view(&mut self, job: u64, limit: Duration) -> Result<(), Stop> {
+        let started = Instant::now();
+        let mut watch = ChangeWatch::new();
+        let mut polls = 0u32;
+        let mut stable = 0u32;
+        while started.elapsed() < limit {
+            match self.small_shot().ok().and_then(|p| watch.feed(&p, DiffOptions::default()).ok()) {
+                Some(tick) => {
+                    polls += 1;
+                    if tick.changed {
+                        stable = 0;
+                    } else if polls >= 2 {
+                        stable += 1;
+                        if stable >= 2 {
+                            break;
+                        }
+                    }
+                }
+                None => break,
+            }
+            self.sleep_alive(view::WATCH_EVERY.as_millis() as u64, job)?;
+        }
+        Ok(())
+    }
     /// Looks at the screen and lets the model read it, so that the next answer comes quickly. Call it whenever nothing else is going on.
     pub fn look(&mut self) {
         let job = self.stopper.job();
@@ -883,6 +1050,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
         self.later.clear();
         self.unsplit = false;
         self.before_act = None;
+        self.last_look = None;
+        self.view_watch.clear();
+        self.last_visual_change = None;
         (self.unsure, self.recovered) = (false, 0);
         self.goal = goal.to_string();
         self.seen_tasks.clear();
@@ -1480,7 +1650,11 @@ impl<H: Host, T: Tell> Brain<H, T> {
                     verdict.detail.clone()
                 };
                 self.tell.step(idx, Progress::Done, &detail);
-                self.ledger.note_step(&subgoal_desc, false, &self.did[noted.min(self.did.len())..]);
+                let mut facts = self.did[noted.min(self.did.len())..].to_vec();
+                if let Some(change) = self.last_visual_change.take() {
+                    facts.push(change);
+                }
+                self.ledger.note_step(&subgoal_desc, false, &facts);
                 noted = self.did.len();
                 self.persist_plan();
                 // It got further. A long plan may meet a few surprises on its
@@ -1505,6 +1679,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
             }
             // Unmet: perform the current subgoal's work, then verify again.
             self.tell.step(idx, Progress::Now, &subgoal_desc);
+            if self.plan.as_ref().is_some_and(|p| p.subgoals.len() > 1) {
+                self.watch_between_steps(job)?;
+            }
             let before = self.did.len();
             match self.one_planned(&subgoal_desc, job) {
                 Ok(true) => trouble.clear(),
@@ -2292,14 +2469,11 @@ impl<H: Host, T: Tell> Brain<H, T> {
             }
             self.sleep_alive(120, job)?;
         }
-        let mut seen = 0;
-        for _ in 0..8 {
-            self.see_screen();
-            let now = self.screen.items.len();
-            if now == seen { break; }
-            seen = now;
-            self.sleep_alive(250, job)?;
-        }
+        // Wait until the small cheap picture holds still, bounded; then read
+        // the fresh screen once for the next step.
+        self.wait_for_still_view(job, Duration::from_millis(2000))?;
+        self.see_screen();
+        let seen = self.screen.items.len();
         self.tell.trace("page_ready", json!({"ms": began.elapsed().as_millis() as u64, "page": self.host.page(), "things": seen}));
         Ok(())
     }
@@ -2321,24 +2495,12 @@ impl<H: Host, T: Tell> Brain<H, T> {
             self.tell.trace("open_url_failed", json!({"url": url, "error": e}));
             return Err(Stop(e));
         }
-        let mut changed = false;
-        for _ in 0..25u32 {
-            self.sleep_alive(320, job)?;
-            // A loading page never settles; waiting for stillness only makes
-            // navigation look hung. Poll the observed screen directly.
-            if !self.host.responsive_actions() {
-                self.host.settle(&|| self.stopper.job() == job);
-            }
-            if !self.stopper.alive(job) {
-                return Err(Stop("Stopped".into()));
-            }
+        // Wait with small cheap pictures and the existing change detection;
+        // the wait ends as soon as the screen visibly changes or the page is
+        // ready. No model is called and no full scan happens on a timer.
+        let changed = self.wait_for_view_change(&before, frame_before, job, Duration::from_millis(8000))?;
+        if changed && !self.host.reads_pages() {
             self.see_screen();
-            if screen_key(&self.screen) != before
-                || frame_before.zip(self.host.frame_key()).is_some_and(|(a, b)| a != b)
-            {
-                changed = true;
-                break;
-            }
         }
         if self.host.reads_pages() { self.page_ready(page_before, job)?; }
         let after = screen_key(&self.screen);
@@ -2392,6 +2554,10 @@ impl<H: Host, T: Tell> Brain<H, T> {
         self.host.release_held();
         self.host.end();
         self.stopper.end();
+        // Nothing is watched while no task runs.
+        self.view_watch.clear();
+        self.last_look = None;
+        self.last_visual_change = None;
         self.planner_job = None;
         if !self.did.is_empty() {
             self.last_did = self.did.clone();
@@ -3960,26 +4126,58 @@ impl<H: Host, T: Tell> Brain<H, T> {
         Err(Stop("I tried that visible action and one alternate, but the screen did not change".into()))
     }
     /// One bounded visual/grid attempt. Returns the screen-identity success
-    /// result plus perceptual diff evidence.
+    /// result plus perceptual diff evidence. A point click chosen from the
+    /// looked-at picture carries its state; if the window, geometry, target
+    /// coverage or target area changed before the click, it is refused and
+    /// the screen is looked at and chosen again (bounded).
     fn execute_visual_instruction_once(&mut self, instruction: &str, job: u64, crop: Option<VisualCrop>) -> Result<VisualAttempt, Stop> {
         self.see_screen();
         let before = screen_key(&self.screen);
         let frame_before = self.host.frame_key();
-        let ((sw, sh), k) = (self.screen.size, self.screen.scale.max(1.0));
+        let ((sw, sh), _k) = (self.screen.size, self.screen.scale.max(1.0));
         let active_crop = crop.unwrap_or_else(|| VisualCrop::full(sw, sh));
-        let (w, h) = visual_shot_size(active_crop, k, LOOK);
-        let picture = self.host.shot_grid(crop.map(VisualCrop::part), w, h).map_err(Stop)?;
-        let mind = self.mind()?.clone();
-        let instruction_owned = instruction.to_string();
-        let text = self.run_bounded("act on the visible screen", job, ACT_TIMEOUT, move |stop| {
-            let ask = Ask { words: &instruction_owned, sound: None };
-            mind.picture(picture, &ask, &stop).map(|(t, _)| t)
-        })?;
-        self.tell.trace("visual_action_plan", json!({"instruction": instruction, "visual": text}));
-        let said = Said::Text(instruction.to_string());
-        let steps = self.guard_typed_steps(parse(&text), instruction, job)?;
-        let actionable = steps.iter().any(|s| matches!(s, Step::Click(..) | Step::Type(_) | Step::Key(..) | Step::Scroll(..)));
         let diff_shot = visual_diff_shot_size(sw, sh);
+        let said = Said::Text(instruction.to_string());
+        let mut chosen: Option<(Vec<Step>, LookState)> = None;
+        for attempt in 1..=MAX_CLICK_LOOKS {
+            if !self.stopper.alive(job) {
+                return Err(Stop("Stopped".into()));
+            }
+            let (state, picture) = self.capture_look(crop)?;
+            let mind = self.mind()?.clone();
+            let instruction_owned = instruction.to_string();
+            let text = self.run_bounded("act on the visible screen", job, ACT_TIMEOUT, move |stop| {
+                let ask = Ask { words: &instruction_owned, sound: None };
+                mind.picture(picture, &ask, &stop).map(|(t, _)| t)
+            })?;
+            self.tell.trace("visual_action_plan", json!({"instruction": instruction, "visual": text}));
+            let steps = self.guard_typed_steps(parse(&text), instruction, job)?;
+            let point = steps.iter().find_map(|s| match s {
+                Step::Click(_, To::Point(x, y)) => Some(active_crop.to_display(*x, *y)),
+                _ => None,
+            });
+            if let Some((x, y)) = point {
+                match self.click_preflight(&state, x, y) {
+                    Ok(()) => {
+                        self.tell.trace("click_preflight", json!({"ok": true, "x": x, "y": y, "attempt": attempt}));
+                    }
+                    Err(reason) => {
+                        self.tell.trace("click_preflight", json!({"ok": false, "reason": reason.as_str(), "x": x, "y": y, "attempt": attempt}));
+                        if attempt >= MAX_CLICK_LOOKS {
+                            return Err(Stop("The screen kept changing before I could click".into()));
+                        }
+                        self.sleep_alive((view::WATCH_EVERY.as_millis() as u64 / 2).max(1), job)?;
+                        continue;
+                    }
+                }
+            }
+            chosen = Some((steps, state));
+            break;
+        }
+        let Some((steps, state)) = chosen else {
+            return Err(Stop("The screen kept changing before I could click".into()));
+        };
+        let actionable = steps.iter().any(|s| matches!(s, Step::Click(..) | Step::Type(_) | Step::Key(..) | Step::Scroll(..)));
         let before_frame = if actionable { self.host.shot(None, diff_shot.0, diff_shot.1).ok() } else { None };
         let mut acted = false;
         for s in steps {
@@ -3989,6 +4187,10 @@ impl<H: Host, T: Tell> Brain<H, T> {
                 Step::Click(how, To::Point(x, y)) => {
                     let (x, y) = active_crop.to_display(x, y);
                     if self.gate(GateAction::Point, &said).is_some() {
+                        if let Err(reason) = self.click_preflight(&state, x, y) {
+                            self.tell.trace("click_preflight", json!({"ok": false, "reason": reason.as_str(), "x": x, "y": y, "before_click": true}));
+                            return Err(Stop(STALE_LOOK.into()));
+                        }
                         self.act(Act::Click(how, Spot::At(x, y)))?;
                         acted = true;
                         self.sleep_alive(220, job)?;
@@ -4049,6 +4251,12 @@ impl<H: Host, T: Tell> Brain<H, T> {
         } else {
             None
         };
+        // What visibly changed is kept as a compact fact for the step ledger.
+        if let Some(region) = diff.as_ref().and_then(|d| d.changed_region) {
+            if diff.as_ref().is_some_and(|d| d.changed_pixels > 0) {
+                self.last_visual_change = Some(format!("visible change at {},{} {}x{}", region.x, region.y, region.width, region.height));
+            }
+        }
         // Screen identity (app/window/accessibility rows) decides whether a
         // visual instruction actually changed the page; a host frame counter
         // or pixel diff alone can tick for any input/animation and must not
@@ -5430,7 +5638,23 @@ impl<H: Host, T: Tell> Brain<H, T> {
         Ok(true)
     }
     /// Look, and if that fails, settle and try once more before giving up.
+    /// A click refused because the screen changed is looked at again, bounded.
     fn see(&mut self, said: &Said, deep: u32, job: u64) -> Go {
+        for attempt in 0..MAX_CLICK_LOOKS {
+            match self.see_attempt(said, deep, job) {
+                Err(Stop(why)) if why == STALE_LOOK && self.stopper.alive(job) => {
+                    if attempt + 1 >= MAX_CLICK_LOOKS {
+                        return Err(Stop("The screen kept changing while I was looking".into()));
+                    }
+                    self.tell.trace("click_relook", json!({"say": said.words(), "attempt": attempt + 1}));
+                    self.sleep_alive((view::WATCH_EVERY.as_millis() as u64 / 2).max(1), job)?;
+                }
+                other => return other,
+            }
+        }
+        Err(Stop("The screen kept changing while I was looking".into()))
+    }
+    fn see_attempt(&mut self, said: &Said, deep: u32, job: u64) -> Go {
         let first = self.see_once(said, deep, job);
         if first.is_ok() && self.stopper.alive(job) {
             self.host.settle(&|| self.stopper.job() == job);
@@ -5482,6 +5706,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
             }
         } else if self.gate(GateAction::Point, said).is_none() {
             return Ok(false);
+        }
+        if !self.options.practice {
+            self.require_click_state(x, y)?;
         }
         self.act(Act::Click(how, Spot::At(x, y)))?;
         for s in &steps[1..] {
@@ -5539,6 +5766,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
         } else if self.gate(GateAction::Point, said).is_none() {
             return Ok(false);
         }
+        if !self.options.practice {
+            self.require_click_state(x, y)?;
+        }
         self.act(Act::Click(how, Spot::At(x, y)))?;
         for s in &steps[1..] {
             if matches!(s, Step::Type(_) | Step::Key(..) | Step::Scroll(..)) && self.stopper.alive(job) {
@@ -5565,11 +5795,61 @@ impl<H: Host, T: Tell> Brain<H, T> {
         let ((w, h), k) = (self.screen.size, self.screen.scale.max(1.0));
         self.ask_picture(a, None, fit(w * k, h * k, LOOK, 1.0))
     }
-    /// Looks again at a close-up around a point. Gives the better point and whether the thing is really there.
+    /// Looks again at a close-up around a point, zooming the ORIGINAL picture
+    /// when it is available (exact mapping back to screen points) and falling
+    /// back to a fresh cropped capture otherwise. Gives the better point and
+    /// whether the thing is really there.
     fn closer(&mut self, a: &Ask, x: f64, y: f64, first: Option<Hint>) -> Result<(f64, f64, Sure), String> {
         let ((sw, sh), k) = (self.screen.size, self.screen.scale.max(1.0));
         let (cw, ch) = (sw * CLOSE_PART, sh * CLOSE_PART);
         let (left, top) = ((x - cw / 2.0).clamp(0.0, sw - cw), (y - ch / 2.0).clamp(0.0, sh - ch));
+        if let Some(state) = self.last_look.clone() {
+            if state.frame.is_some() && state.region[2] > 0.0 && state.region[3] > 0.0 {
+                let rx0 = state.region[0].max(left);
+                let ry0 = state.region[1].max(top);
+                let rx1 = (state.region[0] + state.region[2]).min(left + cw);
+                let ry1 = (state.region[1] + state.region[3]).min(top + ch);
+                if rx1 > rx0 && ry1 > ry0 {
+                    let sx = state.image_width as f64 / state.region[2];
+                    let sy = state.image_height as f64 / state.region[3];
+                    let bx0 = ((rx0 - state.region[0]) * sx).floor().max(0.0) as u32;
+                    let by0 = ((ry0 - state.region[1]) * sy).floor().max(0.0) as u32;
+                    let bx1 = (((rx1 - state.region[0]) * sx).ceil() as u32).min(state.image_width);
+                    let by1 = (((ry1 - state.region[1]) * sy).ceil() as u32).min(state.image_height);
+                    if bx1 > bx0 && by1 > by0 {
+                        let (out_w, _) = fit(cw * k, ch * k, CLOSE, CLOSE_GROW);
+                        if let Ok(zoom) = state.zoom(Bounds::new(bx0, by0, bx1 - bx0, by1 - by0), out_w) {
+                            self.tell.trace("zoom_look", json!({
+                                "origin_x": zoom.origin.0, "origin_y": zoom.origin.1,
+                                "source_w": zoom.source.0, "source_h": zoom.source.1,
+                                "out_w": zoom.output.0, "out_h": zoom.output.1,
+                            }));
+                            let gridded = crate::grid::with_grid(&zoom.picture).unwrap_or_else(|_| zoom.picture.clone());
+                            let mind = self.mind()?.clone();
+                            let (t, close) = mind.picture(gridded, a, &self.stopper)?;
+                            let mut steps = parse(&t);
+                            steps.retain(|s| match s {
+                                Step::Risk(intent) => {
+                                    if intent.is_some() {
+                                        self.pending = intent.clone();
+                                    }
+                                    false
+                                }
+                                _ => true,
+                            });
+                            return Ok(match steps.first() {
+                                Some(Step::Click(_, To::Point(u, v))) => {
+                                    let (nx, ny) = zoom.display_from_normalized(*u, *v);
+                                    let apart = ((nx - x) / sw).hypot((ny - y) / sh);
+                                    (nx, ny, sure_of(first, close, apart))
+                                }
+                                _ => (x, y, if first.is_some() { Sure::Maybe } else { Sure::Yes }),
+                            });
+                        }
+                    }
+                }
+            }
+        }
         let (a, close) = self.ask_picture(a, Some([left, top, cw, ch]), fit(cw * k, ch * k, CLOSE, CLOSE_GROW))?;
         Ok(match a.first() {
             Some(Step::Click(_, To::Point(a, b))) => {
@@ -5580,7 +5860,10 @@ impl<H: Host, T: Tell> Brain<H, T> {
         })
     }
     fn ask_picture(&mut self, a: &Ask, part: Option<[f64; 4]>, (w, h): (u32, u32)) -> Result<(Vec<Step>, Option<Hint>), String> {
-        let (t, sure) = self.mind()?.picture(self.host.shot_grid(part, w, h)?, a, &self.stopper)?;
+        let (raw, gridded) = self.host.shot_pair(part, w, h)?;
+        let region = part.unwrap_or([0.0, 0.0, self.screen.size.0, self.screen.size.1]);
+        self.last_look = Some(LookState::from_picture(self.current_window_frame(), region, &raw));
+        let (t, sure) = self.mind()?.picture(gridded, a, &self.stopper)?;
         let mut steps = parse(&t);
         steps.retain(|s| match s {
             Step::Risk(intent) => {
@@ -5989,6 +6272,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
     /// `how`: another way to do this step, found after it had failed.
     fn part(&mut self, i: usize, p: &str, how: Option<&str>, job: u64) -> Go {
         let (top, deep) = (true, 0);
+        if self.ledger.total_steps() > 1 || self.context.task().steps.len() > 1 {
+            self.watch_between_steps(job)?;
+        }
         if self.poll_planner() {
             return Ok(self.coordinator.mode() == ControlMode::DoneQuiet);
         }
@@ -6024,7 +6310,10 @@ impl<H: Host, T: Tell> Brain<H, T> {
         self.stopper.beat();
         self.flush_did();
         let failed = !matches!(ok, Ok(true)) || (self.did.len() == before && !self.remark);
-        let facts = self.did[before.min(self.did.len())..].to_vec();
+        let mut facts = self.did[before.min(self.did.len())..].to_vec();
+        if let Some(change) = self.last_visual_change.take() {
+            facts.push(change);
+        }
         self.ledger.note_step(p, failed, &facts);
         if top {
             match &ok {
@@ -6198,7 +6487,9 @@ impl<H: Host, T: Tell> Brain<H, T> {
         self.see_screen();
         let ((sw, sh), k) = (self.screen.size, self.screen.scale.max(1.0));
         let (w, h) = fit(sw * k, sh * k, LOOK, 1.0);
-        let picture = self.host.shot_grid(None, w, h).map_err(Stop)?;
+        let (raw, picture) = self.host.shot_pair(None, w, h).map_err(Stop)?;
+        let state = LookState::from_picture(self.current_window_frame(), [0.0, 0.0, sw, sh], &raw);
+        self.last_look = Some(state.clone());
         let mind = self.mind()?.clone();
         let instruction = format!("click the option labeled {label}");
         let text = self.run_bounded("find the visible option", job, ACT_TIMEOUT, move |stop| {
@@ -6214,7 +6505,12 @@ impl<H: Host, T: Tell> Brain<H, T> {
             match s {
                 Step::Click(how, To::Point(x, y)) => {
                     if self.gate(GateAction::Point, said).is_some() {
-                        self.act(Act::Click(how, Spot::At(x * sw, y * sh)))?;
+                        let (px, py) = (x * sw, y * sh);
+                        if let Err(reason) = self.click_preflight(&state, px, py) {
+                            self.tell.trace("click_preflight", json!({"ok": false, "reason": reason.as_str(), "x": px, "y": py}));
+                            return Ok(false);
+                        }
+                        self.act(Act::Click(how, Spot::At(px, py)))?;
                         clicked = true;
                         break;
                     }
@@ -7265,6 +7561,13 @@ mod tests {
         refresh_entries: RefCell<Option<Vec<crate::apps::AppEntry>>>,
         /// Simulate a live interactive desktop for responsive fast paths.
         responsive: bool,
+        /// State-bound viewing test hooks: explicit window frame, coverage,
+        /// probe picture, and queued small frames.
+        window_state: RefCell<Option<crate::view::WindowFrame>>,
+        covered: std::cell::Cell<bool>,
+        stale_first_covered: std::cell::Cell<bool>,
+        probe: RefCell<Option<String>>,
+        small_frames: RefCell<Vec<String>>,
     }
     fn item(id: u64, role: &'static str, name: &str) -> Item {
         Item { id, role, name: name.into(), value: String::new() }
@@ -7330,6 +7633,12 @@ mod tests {
         }
         fn shot(&self, part: Option<[f64; 4]>, _: u32, _: u32) -> Result<String, String> {
             self.shots.borrow_mut().push(part);
+            {
+                let mut queue = self.small_frames.borrow_mut();
+                if !queue.is_empty() {
+                    return Ok(queue.remove(0));
+                }
+            }
             if let Some((before, after)) = &self.changing_shots {
                 return Ok(if self.frame.get() == 0 { before.clone() } else { after.clone() });
             }
@@ -7339,6 +7648,27 @@ mod tests {
             self.grid_parts.borrow_mut().push(part);
             let raw = self.shot(part, w, h)?;
             Ok(crate::grid::with_grid(&raw).unwrap_or(raw))
+        }
+        fn shot_pair(&self, part: Option<[f64; 4]>, w: u32, h: u32) -> Result<(String, String), String> {
+            self.grid_parts.borrow_mut().push(part);
+            let raw = self.shot(part, w, h)?;
+            let grid = crate::grid::with_grid(&raw).unwrap_or_else(|_| raw.clone());
+            Ok((raw, grid))
+        }
+        fn window_frame(&self) -> Option<crate::view::WindowFrame> {
+            if let Some(w) = self.window_state.borrow().clone() {
+                return Some(w);
+            }
+            self.screen().map(|s| crate::view::WindowFrame::from_screen(&s))
+        }
+        fn point_covered(&self, _x: f64, _y: f64) -> bool {
+            if self.stale_first_covered.replace(false) {
+                return true;
+            }
+            self.covered.get()
+        }
+        fn probe_shot(&self, _part: [f64; 4]) -> Option<String> {
+            self.probe.borrow().clone()
         }
         fn act(&self, a: &Act) -> Result<(), String> {
             self.did.borrow_mut().push(a.clone());
@@ -8382,6 +8712,94 @@ mod tests {
         assert!(last.action.starts_with("Visual retry"));
         assert!(p.told.borrow().contains("one alternate"), "{:?}", p.told.borrow());
     }
+    #[test]
+    fn a_stale_visual_click_is_refused_and_chosen_again() {
+        let p = std::rc::Rc::new(Pretend {
+            yes: true,
+            stale_first_covered: std::cell::Cell::new(true),
+            after_act: RefCell::new(vec![(Act::Click(How::Click, Spot::At(750.5, 200.4)), page_screen())]),
+            ..Default::default()
+        });
+        let (m, _) = pretend(vec!["click 250 500", "click 750 250"]);
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        b.screen = p.screen().unwrap();
+        let job = b.stopper.begin();
+        assert!(b.execute_visual_instruction("click the blue bird", job).is_ok(), "{:?}", p.events.borrow());
+        let did = p.did.borrow().clone();
+        assert_eq!(did.len(), 1, "the stale first click is refused, the new one is made: {did:?}");
+        match &did[0] {
+            Act::Click(_, Spot::At(x, y)) => {
+                assert!((*x - 750.5).abs() < 0.01 && (*y - 200.4).abs() < 0.01, "chosen again at the fresh place: {x},{y}");
+            }
+            other => panic!("expected a point click, got {other:?}"),
+        }
+        let events = p.events.borrow();
+        assert!(
+            events.iter().any(|(e, d)| e == "click_preflight" && d["ok"] == false && d["reason"] == "target_covered"),
+            "{:?}",
+            *events
+        );
+        assert!(events.iter().any(|(e, d)| e == "click_preflight" && d["ok"] == true), "{:?}", *events);
+    }
+
+    #[test]
+    fn a_click_that_keeps_going_stale_is_never_made() {
+        let p = std::rc::Rc::new(Pretend {
+            yes: true,
+            covered: std::cell::Cell::new(true),
+            ..Default::default()
+        });
+        let (m, _) = pretend(vec!["click 250 500", "click 250 500", "click 250 500", "click 250 500"]);
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        b.screen = p.screen().unwrap();
+        let job = b.stopper.begin();
+        assert!(b.execute_visual_instruction("click the blue bird", job).is_err());
+        assert!(p.did.borrow().is_empty(), "no click in the wrong place: {:?}", p.did.borrow());
+        let stale = p.events.borrow().iter().filter(|(e, d)| e == "click_preflight" && d["ok"] == false).count();
+        assert_eq!(stale, MAX_CLICK_LOOKS as usize, "bounded retries, then stop");
+    }
+
+    #[test]
+    fn zoom_in_closer_maps_a_scaled_display_point_back_to_screen_points() {
+        let raw = frame_png(160, 120, None);
+        let p = std::rc::Rc::new(Pretend::default());
+        let (m, _) = pretend(vec!["click 500 500"]);
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        b.screen = p.screen().unwrap();
+        // 1000x800 points at scale 2, original picture 160x120 pixels.
+        let window = crate::view::WindowFrame::from_screen(&b.screen);
+        b.last_look = Some(crate::view::LookState::from_picture(window, [0.0, 0.0, 1000.0, 800.0], &raw));
+        let (x, y, _) = b.closer(&Ask { words: "click the blue bird", sound: None }, 500.0, 400.0, None).unwrap();
+        // The zoom crop is 48x36 original pixels at (56,42); normalized 0.5005 maps
+        // back through the original pixels to exact logical points.
+        let want_x = (56.0 + 0.5005 * 48.0) * 1000.0 / 160.0;
+        let want_y = (42.0 + 0.5005 * 36.0) * 800.0 / 120.0;
+        assert!((x - want_x).abs() < 1e-6 && (y - want_y).abs() < 1e-6, "{x},{y} vs {want_x},{want_y}");
+        assert!(p.grid_parts.borrow().is_empty(), "the closer look zooms the original, it does not capture again");
+        assert!(p.events.borrow().iter().any(|(e, _)| e == "zoom_look"), "{:?}", p.events.borrow());
+    }
+
+    #[test]
+    fn waiting_for_view_change_ends_as_soon_as_the_screen_changes() {
+        let base = frame_png(320, 256, None);
+        let changed = frame_png(320, 256, Some((80, 60, 220, 180)));
+        let p = std::rc::Rc::new(Pretend {
+            small_frames: RefCell::new(vec![base, changed]),
+            ..Default::default()
+        });
+        let (m, seen) = pretend(vec![]);
+        let mut b = Brain::new(p.clone(), p.clone(), Some(Mind::Local(m)));
+        b.screen = p.screen().unwrap();
+        let job = b.stopper.begin();
+        let before = screen_key(&b.screen);
+        let started = Instant::now();
+        let changed = match b.wait_for_view_change(&before, None, job, Duration::from_millis(900)) { Ok(c) => c, Err(Stop(w)) => panic!("{w}") };
+        assert!(changed, "the change ends the wait");
+        assert!(started.elapsed() < Duration::from_millis(700), "it does not wait out the limit: {:?}", started.elapsed());
+        assert!(p.events.borrow().iter().any(|(e, _)| e == "view_changed"), "{:?}", p.events.borrow());
+        assert!(seen.lock().unwrap().is_empty(), "watching never calls the model");
+    }
+
     fn gate_fixture<H: Host, T: Tell>(
         b: &mut Brain<H, T>,
         host: &std::rc::Rc<Pretend>,

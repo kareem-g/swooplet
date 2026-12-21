@@ -95,6 +95,7 @@ impl Host for Computer {
         self.native.shot(part, w, h)
     }
     fn act(&self, a: &Act) -> Result<(), String> {
+        let mut drag = None;
         // the glass cursor swoops to where this will land, as it lands
         {
             let seq = next_seq();
@@ -121,9 +122,13 @@ impl Host for Computer {
                 }
                 e.ghost_enabled = set.agent_cursor_ghost;
                 crate::cursor_event(&self.app, &e);
+                drag = Some(e).filter(|e| e.kind == "dragStart");
             }
         }
         let r = self.native.act(a);
+        if let Some(end) = drag.filter(|_| r.is_ok()).and_then(|e| crate::cursor::dragged(&e, next_seq())) {
+            crate::cursor_event(&self.app, &end);
+        }
         self.own_cursor.set(Some(self.native.mouse()));
         r
     }

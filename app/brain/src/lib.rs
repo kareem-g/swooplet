@@ -9,6 +9,7 @@ pub mod bird;
 pub mod context;
 pub mod coordinator;
 pub mod dialog;
+pub mod drag;
 pub mod decide;
 pub mod ears;
 pub mod flow;

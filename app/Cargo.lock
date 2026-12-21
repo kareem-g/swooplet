@@ -4085,7 +4085,7 @@ dependencies = [
 
 [[package]]
 name = "swooplet"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "accessibility-sys",
  "block2",
@@ -4119,7 +4119,7 @@ dependencies = [
 
 [[package]]
 name = "swooplet-brain"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "image",
  "matrixmultiply",
@@ -4131,7 +4131,7 @@ dependencies = [
 
 [[package]]
 name = "swooplet-linux"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "async-io",
  "futures-util",

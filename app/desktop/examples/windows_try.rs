@@ -154,9 +154,17 @@ fn host_tests(out: &Path) -> usize {
 
     // 3. a menu entry: Edit > Time/Date (or whatever the menus call it) inserts the date and time
     let menus = core.window_screen(note_hwnd).map(|s| s.menus).unwrap_or_default();
-    if menus.is_empty() {
+    if !menus.iter().any(|m| m.to_lowercase().contains("time") || m.to_lowercase().contains("date")) {
         println!("--- Notepad UIA tree ---\n{}", core.dump_tree(note_hwnd));
         println!("--- Notepad menu probe ---\n{}", core.probe_menu(note_hwnd));
+        for needle in ["notepad", "calculator", "edge", "explorer"] {
+            println!("--- apps matching {needle}: {:?}", core.app_table(needle));
+        }
+        if let Some((id, name, target)) = core.app_table("notepad").into_iter().find(|e| e.1.to_lowercase().contains("notepad") || e.1.to_lowercase() == "notepad").map(|e| (e.0, e.1, e.3)) {
+            println!("--- resolve notepad id {:?} -> {:?}", id, core.resolve_debug(&id));
+            println!("--- resolve {name:?} -> {:?}", core.resolve_debug(&name));
+            let _ = target;
+        }
     }
     let menu = menus.iter().find(|m| {
         let l = m.to_lowercase();
@@ -253,27 +261,47 @@ impl<'a> AppTest<'a> {
             Err(e) => format!("shot failed: {e}"),
         }
     }
+    fn pill_window(&self) -> Option<(isize, u32, String, swooplet_brain::run::Rect)> {
+        let all = self.core.all_windows();
+        all.iter()
+            .find(|w| w.1 == self.app_pid && w.2 == "Swooplet")
+            .or_else(|| all.iter().find(|w| w.1 == self.app_pid && w.2.contains("Swooplet") && !w.2.contains("answer") && !w.2.to_lowercase().contains("cursor") && !w.2.to_lowercase().contains("settings") && !w.2.to_lowercase().contains("draw")))
+            .cloned()
+    }
     fn open_popup(&self) -> bool {
         // second instance: forwards --open to the running app, which shows and focuses the pill
         let _ = Command::new(self.exe).arg("--open").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
         sleep_ms(650);
-        // make sure the Swooplet pill has the keyboard even if another window took it
-        if let Some((h, _, title, _)) = self.core.all_windows().into_iter().find(|w| w.1 == self.app_pid && w.2.contains("Swooplet")) {
-            let _ = title;
+        // make sure the Swooplet pill has the keyboard and its text field is focused
+        if let Some((h, _, _, r)) = self.pill_window() {
             self.core.activate_window(h);
-            sleep_ms(250);
+            sleep_ms(200);
+            let _ = self.core.act(&Act::Click(How::Click, Spot::At(r.x + r.w / 2.0, r.y + r.h / 2.0)));
+            sleep_ms(150);
         }
         true
     }
-    fn send(&self, text: &str) -> usize {
-        let n = self.log_lines().len();
-        self.open_popup();
+    fn type_command(&self, text: &str) {
         let t = self.core.act(&Act::Type(text.into(), false));
         sleep_ms(200);
         let e = self.core.act(&Act::Key("enter".into(), 1));
         if let Err(err) = t.and(e) {
             println!("      could not type into popup: {err}");
         }
+    }
+    fn send(&self, text: &str) -> usize {
+        let n = self.log_lines().len();
+        self.open_popup();
+        self.type_command(text);
+        for _ in 0..20 {
+            sleep_ms(150);
+            if self.log_after(n).iter().any(|l| l.starts_with("think:") || l.starts_with("look:") || l.starts_with("done:") || l.starts_with("sorry:") || l.starts_with("answer:")) {
+                return n;
+            }
+        }
+        // the popup did not get it the first time: focus it again and retry once
+        self.open_popup();
+        self.type_command(text);
         n
     }
     /// Waits until the log shows the task ended (done/sorry/answer) after `since`.

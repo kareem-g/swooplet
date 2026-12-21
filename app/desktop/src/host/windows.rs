@@ -90,6 +90,17 @@ fn h_from(v: isize) -> HWND {
 fn hval(h: HWND) -> isize {
     h.0 as isize
 }
+/// Diagnostic lines go to SWOOPLET_LOG when it names a file (tests only; never normal runs).
+fn trace_line(msg: impl AsRef<str>) {
+    if let Ok(v) = std::env::var("SWOOPLET_LOG") {
+        if v != "1" {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(v) {
+                use std::io::Write;
+                let _ = writeln!(f, "[host] {}", msg.as_ref());
+            }
+        }
+    }
+}
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -1041,19 +1052,18 @@ impl UiaWorker {
     fn open_title(&self, title: &IUIAutomationElement) -> bool {
         unsafe {
             if let Ok(inv) = title.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
-                if inv.Invoke().is_ok() {
-                    std::thread::sleep(Duration::from_millis(70));
-                    return true;
-                }
+                let _ = inv.Invoke();
+                std::thread::sleep(Duration::from_millis(80));
             }
             if let Ok(ec) = title.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
-                if ec.Expand().is_ok() {
-                    std::thread::sleep(Duration::from_millis(70));
-                    return true;
+                let state = ec.CurrentExpandCollapseState().map(|s| s.0).unwrap_or(0);
+                if state != 1 {
+                    let _ = ec.Expand();
+                    std::thread::sleep(Duration::from_millis(80));
                 }
             }
         }
-        false
+        true
     }
     fn close_menu(&self, hwnd: isize, title: &IUIAutomationElement) {
         self.collapse(title);
@@ -1127,15 +1137,31 @@ impl UiaWorker {
             };
             let name = el_name(&title);
             let before: Vec<isize> = process_windows(pid).iter().map(|w| w.hwnd).collect();
-            let opened = self.open_title(&title);
+            self.open_title(&title);
             let mut got = Vec::new();
-            if opened {
-                // Some providers expose the items under the title, some in a popup window (class #32768).
-                self.read_popup_items(&title, name.trim(), &mut got, until, 1);
-                for root in self.popup_roots(pid, &before) {
-                    self.read_popup_items(&root, name.trim(), &mut got, until, 1);
+            // Some providers expose the items under the title, some in a popup window (class #32768).
+            self.read_popup_items(&title, name.trim(), &mut got, until, 1);
+            for root in self.popup_roots(pid, &before) {
+                self.read_popup_items(&root, name.trim(), &mut got, until, 1);
+            }
+            let mut clicked = false;
+            if got.is_empty() {
+                if let Some(r) = el_rect(&title) {
+                    let _ = mouse_click_at(r.middle().0 as i32, r.middle().1 as i32, false, 1);
+                    clicked = true;
+                    std::thread::sleep(Duration::from_millis(140));
+                    self.read_popup_items(&title, name.trim(), &mut got, until, 1);
+                    for root in self.popup_roots(pid, &before) {
+                        self.read_popup_items(&root, name.trim(), &mut got, until, 1);
+                    }
                 }
-                self.close_menu(hwnd, &title);
+            }
+            self.close_menu(hwnd, &title);
+            if clicked {
+                if let Some(r) = el_rect(&title) {
+                    let _ = mouse_click_at(r.middle().0 as i32, r.middle().1 as i32, false, 1);
+                }
+                std::thread::sleep(Duration::from_millis(40));
             }
             if let Some(cache) = self.menus.get_mut(&hwnd) {
                 cache.found.extend(got);
@@ -1448,14 +1474,26 @@ impl UiaWorker {
             return MenuPress::Err("That menu is gone".into());
         };
         let before: Vec<isize> = process_windows(pid).iter().map(|w| w.hwnd).collect();
-        if !self.open_title(&title) {
-            return MenuPress::Err("That menu did not open".into());
-        }
+        self.open_title(&title);
         let mut items: Vec<IUIAutomationElement> = Vec::new();
         for r in self.popup_roots(pid, &before) {
             items.extend(self.menu_items_under(&r, 160));
         }
         items.extend(self.menu_items_under(&title, 160));
+        if items.is_empty() {
+            if let Some(r) = el_rect(&title) {
+                let _ = mouse_click_at(r.middle().0 as i32, r.middle().1 as i32, false, 1);
+                std::thread::sleep(Duration::from_millis(160));
+                for r in self.popup_roots(pid, &before) {
+                    items.extend(self.menu_items_under(&r, 160));
+                }
+                items.extend(self.menu_items_under(&title, 160));
+            }
+        }
+        if items.is_empty() {
+            self.close_menu(hwnd, &title);
+            return MenuPress::Err("That menu did not open".into());
+        }
         for (si, seg) in segs.iter().enumerate().skip(1) {
             let Some(el) = items.iter().find(|c| norm_label(&el_name(c)) == *seg).cloned() else {
                 self.close_menu(hwnd, &title);
@@ -2472,6 +2510,9 @@ fn resolve_in(entries: &[AppEntry], reg: &Registry, query: &str) -> Option<AppEn
         return None;
     }
     let score = |e: &AppEntry| -> Option<u8> {
+        if e.id.eq_ignore_ascii_case(query.trim()) || e.stable_id().eq_ignore_ascii_case(query.trim()) || e.launch.eq_ignore_ascii_case(query.trim()) {
+            return Some(0);
+        }
         let names: Vec<String> = e.names.iter().map(|n| norm_app(n)).chain(std::iter::once(norm_app(&stem(entry_target(&e.id, e, &reg.launches))))).collect();
         let mut best: Option<u8> = None;
         for n in names {
@@ -3243,8 +3284,10 @@ impl Core {
             let reg = self.registry.lock().unwrap();
             reg.launches.get(&entry.id).cloned().unwrap_or_else(|| LaunchInfo { target: entry.launch.clone(), args: String::new(), cwd: String::new() })
         };
+        trace_line(format!("open_app name={name:?} -> id={:?} display={display:?} launch={:?} target={:?}", entry.id, entry.launch, launch.target));
         let windows = visible_windows();
         if let Some(w) = windows.iter().find(|w| self.window_matches(w, &entry, &launch)) {
+            trace_line(format!("open_app existing window {:?} {:?}", w.title, w.exe));
             if activate_window(h_from(w.hwnd)) {
                 *LAST_FRONT.lock().unwrap() = w.hwnd;
                 return Ok(());
@@ -3276,18 +3319,21 @@ impl Core {
         if (h.0 as isize) <= 32 {
             return Err(format!("{display} does not open"));
         }
+        trace_line(format!("open_app ShellExecuteW file={launch_file:?}"));
         let until = Instant::now() + Duration::from_secs(18);
         let mut activated = None;
         while Instant::now() < until {
             std::thread::sleep(Duration::from_millis(180));
             let now = visible_windows();
-            let found = now.iter().find(|w| self.window_matches(w, &entry, &launch)).or_else(|| now.iter().find(|w| !before.contains(&w.hwnd) && !w.minimized));
+            let found = now.iter().find(|w| self.window_matches(w, &entry, &launch));
             if let Some(w) = found {
+                trace_line(format!("open_app new window {:?} {:?}", w.title, w.exe));
                 activated = Some(w.hwnd);
                 break;
             }
         }
         let Some(hw) = activated else {
+            trace_line(format!("open_app no matching window; new windows: {:?}", visible_windows().iter().filter(|w| !before.contains(&w.hwnd)).map(|w| (w.title.clone(), w.exe.clone())).collect::<Vec<_>>()));
             return Err(format!("{display} did not open a window"));
         };
         std::thread::sleep(Duration::from_millis(250));
@@ -3359,6 +3405,22 @@ impl Core {
             Some(Resp::Text(t)) => t,
             _ => String::new(),
         }
+    }
+    /// Installed app entries matching a word (id, display name, launch, target) for tests.
+    pub fn app_table(&self, needle: &str) -> Vec<(String, String, String, String)> {
+        let (entries, launches) = self.snapshot();
+        let n = needle.to_lowercase();
+        entries
+            .iter()
+            .filter(|e| e.id.to_lowercase().contains(&n) || e.display_name().to_lowercase().contains(&n))
+            .map(|e| (e.id.clone(), e.display_name().to_string(), e.launch.clone(), entry_target(&e.id, e, &launches).to_string()))
+            .collect()
+    }
+    pub fn resolve_debug(&self, q: &str) -> Option<(String, String, String)> {
+        let (entries, launches) = self.snapshot();
+        let reg = Registry { entries: entries.clone(), launches: launches.clone(), scanned_at: Some(Instant::now()) };
+        let e = resolve_in(&entries, &reg, q)?;
+        Some((e.id.clone(), e.display_name().to_string(), entry_target(&e.id, &e, &launches).to_string()))
     }
     pub fn dump_tree(&self, hwnd: isize) -> String {
         match self.uia.ask(Req::DumpTree { hwnd }, Duration::from_millis(1800)).ok() {

@@ -73,12 +73,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    GetMenu, GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW, GetSubMenu, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
     IsIconic, IsWindow, IsWindowVisible, MoveWindow, PostMessageW, SetForegroundWindow, SetWindowDisplayAffinity,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SwitchToThisWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE,
-    HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED,
+    HMENU, HWND_TOPMOST, MF_BYPOSITION, MF_DISABLED, MF_GRAYED, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WS_CAPTION, WS_EX_APPWINDOW,
+    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_COMMAND, WS_CAPTION, WS_EX_APPWINDOW,
     WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
 };
 
@@ -573,7 +573,7 @@ fn norm_label(s: &str) -> String {
 }
 
 enum Req {
-    Screen { hwnd: isize },
+    Screen { hwnd: isize, read_menus: bool },
     Menus { hwnd: isize },
     Rect { id: u64 },
     MenuRect { path: String },
@@ -1002,7 +1002,7 @@ impl UiaWorker {
         }
     }
 
-    fn screen(&mut self, hwnd: isize) -> ScreenData {
+    fn screen(&mut self, hwnd: isize, read_menus: bool) -> ScreenData {
         self.places.clear();
         let mut data = ScreenData::default();
         if hwnd == 0 {
@@ -1046,8 +1046,24 @@ impl UiaWorker {
         }
         dialog = dialog || st.dialog;
         let sig = format!("{hwnd}|{:?}", rect_of_window(h_from(hwnd)));
-        let menu_until = Instant::now() + Duration::from_millis(400);
-        self.read_menus(hwnd, &st.menu_bars, &sig, menu_until);
+        if read_menus {
+            let menu_until = Instant::now() + Duration::from_millis(400);
+            self.read_menus(hwnd, &st.menu_bars, &sig, menu_until);
+        } else {
+            // Only the title positions are needed for the cursor; Win32 menus are read directly.
+            let mut cache = MenuCache { sig: sig.clone(), read_at: Instant::now(), ..Default::default() };
+            if let Some(bar) = st.menu_bars.first() {
+                for c in self.menu_children(bar, 32) {
+                    let name = el_name(&c);
+                    if !name.trim().is_empty() {
+                        if let Some(r) = el_rect(&c) {
+                            cache.titles.push((name, r));
+                        }
+                    }
+                }
+            }
+            self.menus.insert(hwnd, cache);
+        }
         let menus = self.menus.get(&hwnd).map(|m| m.found.clone()).unwrap_or_default();
         self.places = st.places;
         data.items = st.items;
@@ -1556,7 +1572,7 @@ impl UiaClient {
                 };
                 while let Ok((req, reply)) = rx.recv() {
                     let resp = match req {
-                        Req::Screen { hwnd } => Resp::Screen(worker.screen(hwnd)),
+                        Req::Screen { hwnd, read_menus } => Resp::Screen(worker.screen(hwnd, read_menus)),
                         Req::Menus { hwnd } => {
                             worker.advance_menus(hwnd, Instant::now() + Duration::from_millis(1500));
                             Resp::Menus(worker.menus.get(&hwnd).map(|m| m.found.clone()).unwrap_or_default())
@@ -2242,6 +2258,88 @@ fn resolve_in(entries: &[AppEntry], reg: &Registry, query: &str) -> Option<AppEn
     entries.iter().filter_map(|e| score(e).map(|s| (s, e))).min_by_key(|(s, e)| (*s, !e.running, e.display_name().to_lowercase())).map(|(_, e)| e.clone())
 }
 
+// ---------- Win32 menus (fast and exact for classic menu bars) ----------
+
+fn menu_label(hmenu: HMENU, pos: i32) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetMenuStringW(hmenu, pos as u32, Some(&mut buf), MF_BYPOSITION) };
+    if n <= 0 {
+        return String::new();
+    }
+    let s = String::from_utf16_lossy(&buf[..n as usize]);
+    let s = s.split('\t').next().unwrap_or(&s);
+    s.replace('&', "").trim().to_string()
+}
+fn hmenu_walk(hmenu: HMENU, prefix: &str, out: &mut Vec<String>, depth: usize) {
+    if depth > 5 || out.len() > 500 {
+        return;
+    }
+    let count = unsafe { GetMenuItemCount(Some(hmenu)) };
+    for i in 0..count.max(0) {
+        let name = menu_label(hmenu, i);
+        if name.is_empty() {
+            continue;
+        }
+        let path = if prefix.is_empty() { name.clone() } else { format!("{prefix} > {name}") };
+        let sub = unsafe { GetSubMenu(hmenu, i) };
+        if !sub.0.is_null() {
+            hmenu_walk(sub, &path, out, depth + 1);
+        } else {
+            let id = unsafe { GetMenuItemID(hmenu, i) };
+            let state = unsafe { GetMenuState(hmenu, i as u32, MF_BYPOSITION) };
+            if id != u32::MAX && (state & (MF_GRAYED.0 | MF_DISABLED.0)) == 0 {
+                out.push(menu_name(&path));
+            }
+        }
+    }
+}
+fn hmenu_menus(hwnd: HWND) -> Vec<String> {
+    let menu = unsafe { GetMenu(hwnd) };
+    if menu.0.is_null() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    hmenu_walk(menu, "", &mut out, 0);
+    out
+}
+/// Presses a Win32 menu command by its command id. None: this window has no Win32 menu or the path is not in it.
+fn hmenu_press(hwnd: HWND, path: &str) -> Option<Result<(), String>> {
+    let menu = unsafe { GetMenu(hwnd) };
+    if menu.0.is_null() {
+        return None;
+    }
+    let segs: Vec<String> = path.split(" > ").map(norm_label).collect();
+    let mut cur = menu;
+    for (si, seg) in segs.iter().enumerate() {
+        let count = unsafe { GetMenuItemCount(Some(cur)) };
+        let mut found = None;
+        for i in 0..count.max(0) {
+            if norm_label(&menu_label(cur, i)) == *seg {
+                found = Some(i);
+                break;
+            }
+        }
+        let Some(i) = found else { return None };
+        if si + 1 == segs.len() {
+            let id = unsafe { GetMenuItemID(cur, i) };
+            if id == u32::MAX {
+                return None;
+            }
+            let state = unsafe { GetMenuState(cur, i as u32, MF_BYPOSITION) };
+            if state & (MF_GRAYED.0 | MF_DISABLED.0) != 0 {
+                return Some(Err("That menu entry is disabled".into()));
+            }
+            return Some(unsafe { PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(id as usize), LPARAM(0)) }.map_err(|_| "The menu did not open".to_string()));
+        }
+        let sub = unsafe { GetSubMenu(cur, i) };
+        if sub.0.is_null() {
+            return None;
+        }
+        cur = sub;
+    }
+    None
+}
+
 // ---------- the host core (also usable from tests without a Tauri window) ----------
 
 pub struct Core {
@@ -2423,20 +2521,25 @@ impl Core {
             self.elevated.store(true, Ordering::Release);
             return Some(s);
         }
-        let resp = self.uia.ask(Req::Screen { hwnd: hval(target) }, Duration::from_millis(2200));
+        let hmenus = hmenu_menus(target);
+        let resp = self.uia.ask(Req::Screen { hwnd: hval(target), read_menus: hmenus.is_empty() }, Duration::from_millis(2200));
         if let Ok(Resp::Screen(data)) = resp {
             if data.denied {
                 self.elevated.store(true, Ordering::Release);
                 return Some(s);
             }
             s.items = data.items;
-            s.menus = data.menus;
+            s.menus = if hmenus.is_empty() { data.menus } else { hmenus };
             s.dialog = data.dialog || class_name(target) == "#32770";
         }
         Some(s)
     }
     pub fn menus(&self) -> Option<Vec<String>> {
         let h = target_hwnd()?;
+        let hm = hmenu_menus(h);
+        if !hm.is_empty() {
+            return Some(hm);
+        }
         match self.uia.ask(Req::Menus { hwnd: hval(h) }, Duration::from_millis(2200)).ok()? {
             Resp::Menus(v) => Some(v),
             _ => None,
@@ -2559,6 +2662,9 @@ impl Core {
             }
             Act::Menu(path) => {
                 let target = target_hwnd().ok_or("No app is open")?;
+                if let Some(res) = hmenu_press(target, path) {
+                    return res;
+                }
                 match self.uia.ask(Req::PressMenu { hwnd: hval(target), path: path.clone() }, Duration::from_millis(3000))? {
                     Resp::MenuPress(MenuPress::Done) => Ok(()),
                     Resp::MenuPress(MenuPress::ClickAt(r)) => {
@@ -3000,7 +3106,7 @@ impl Core {
         let mut s = Screen { title: window_title(h), size: (view.w, view.h), scale: 1.0, ..Default::default() };
         let exe = exe_of_pid(pid_of(h)).unwrap_or_default();
         s.app = if exe.is_empty() { s.title.clone() } else { stem(&exe) };
-        if let Ok(Resp::Screen(data)) = self.uia.ask(Req::Screen { hwnd }, Duration::from_millis(2200)) {
+        if let Ok(Resp::Screen(data)) = self.uia.ask(Req::Screen { hwnd, read_menus: true }, Duration::from_millis(2200)) {
             if data.denied {
                 return Some(s);
             }

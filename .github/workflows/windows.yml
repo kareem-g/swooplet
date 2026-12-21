@@ -120,6 +120,8 @@ jobs:
           Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs", "$env:ProgramData\Microsoft\Windows\Start Menu\Programs" -Recurse -Include *.lnk, *.url -ErrorAction SilentlyContinue | Select-Object -First 80 -ExpandProperty FullName
           foreach ($p in "$env:WINDIR\System32\notepad.exe", "$env:WINDIR\System32\calc.exe", "$env:WINDIR\explorer.exe", "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe") { "$p : $(Test-Path $p)" }
           Get-Process | Where-Object { $_.MainWindowTitle } | Select-Object Name, MainWindowTitle | Format-Table -AutoSize
+          try { Get-StartApps | Where-Object { $_.Name -match 'Calculator|Notepad|Edge|Explorer' } | Format-Table -AutoSize } catch { "Get-StartApps: $_" }
+          Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs", "$env:ProgramData\Microsoft\Windows\Start Menu\Programs" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'Calculator|Notepad|Edge|Explorer' } | Select-Object -ExpandProperty FullName
 
       - name: Real desktop test (host)
         run: |

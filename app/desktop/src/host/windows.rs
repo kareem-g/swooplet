@@ -589,6 +589,7 @@ enum Req {
     PasswordRects,
     ScrollPercent { hwnd: isize },
     DumpTree { hwnd: isize },
+    ProbeMenu { hwnd: isize },
 }
 enum Resp {
     Screen(ScreenData),
@@ -1483,6 +1484,66 @@ impl UiaWorker {
         let _ = root;
         out
     }
+    fn probe_menu(&self, hwnd: isize) -> String {
+        let mut out = String::new();
+        let Ok(root) = (unsafe { self.uia.ElementFromHandle(h_from(hwnd)) }) else { return "no root".into() };
+        let Some(bar) = self.menu_bar(&root) else { return "no menu bar element".into() };
+        let kids = self.menu_children(&bar, 10);
+        out.push_str(&format!("bar name={:?} ct={} kids={}\n", el_name(&bar), el_ct(&bar), kids.len()));
+        let pid = pid_of(h_from(hwnd));
+        let before: Vec<isize> = visible_windows().iter().filter(|w| w.pid == pid).map(|w| w.hwnd).collect();
+        for k in kids.iter().take(1) {
+            out.push_str(&format!("title name={:?} ct={} off={} en={} rect={:?}\n", el_name(k), el_ct(k), el_offscreen(k), el_enabled(k), el_rect(k)));
+            unsafe {
+                if let Ok(inv) = k.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                    out.push_str(&format!("invoke: {:?}\n", inv.Invoke().err().map(|e| e.code())));
+                } else {
+                    out.push_str("invoke: none\n");
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                out.push_str(&format!("children after invoke={} windows after invoke={:?}\n", self.menu_children(k, 20).len(), visible_windows().iter().filter(|w| w.pid == pid).map(|w| (w.hwnd, w.title.clone(), w.rect)).collect::<Vec<_>>()));
+                if let Ok(ec) = k.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
+                    let st = ec.CurrentExpandCollapseState().map(|s| s.0).unwrap_or(-1);
+                    let r = ec.Expand().err().map(|e| e.code());
+                    std::thread::sleep(Duration::from_millis(250));
+                    out.push_str(&format!("expand: state={st} result={r:?} children={} windows={:?}\n", self.menu_children(k, 20).len(), visible_windows().iter().filter(|w| w.pid == pid).map(|w| (w.hwnd, w.title.clone(), w.rect)).collect::<Vec<_>>()));
+                    for w in visible_windows().iter().filter(|w| w.pid == pid && !before.contains(&w.hwnd)) {
+                        out.push_str(&format!("new window {:x} {:?} rect={:?}\n", w.hwnd, w.title, w.rect));
+                        if let Ok(e) = self.uia.ElementFromHandle(h_from(w.hwnd)) {
+                            let mut q = VecDeque::from([(e, 0u32)]);
+                            let mut n = 0;
+                            while let Some((el, d)) = q.pop_front() {
+                                if n > 30 { break; }
+                                n += 1;
+                                out.push_str(&format!("  {}{} {:?} off={}\n", "  ".repeat(d as usize), el_ct(&el), el_name(&el), el_offscreen(&el)));
+                                if d < 3 {
+                                    if let Some(c) = opt(|| self.walker.GetFirstChildElement(&el)) {
+                                        let mut cur = Some(c);
+                                        let mut m = 0;
+                                        while let Some(ch) = cur {
+                                            if m > 15 { break; }
+                                            m += 1;
+                                            q.push_back((ch.clone(), d + 1));
+                                            cur = opt(|| self.walker.GetNextSiblingElement(&ch));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = ec.Collapse();
+                } else {
+                    out.push_str("expand: none\n");
+                }
+                if let Ok(leg) = k.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId) {
+                    out.push_str(&format!("legacy: name={:?} desc={:?} role={:?}\n", leg.CurrentName().map(|b| b.to_string()).ok(), leg.CurrentDescription().map(|b| b.to_string()).ok(), leg.CurrentRole().ok()));
+                } else {
+                    out.push_str("legacy: none\n");
+                }
+            }
+        }
+        out
+    }
     fn dump_tree(&self, hwnd: isize) -> String {
         let mut out = String::new();
         let Ok(root) = (unsafe { self.uia.ElementFromHandle(h_from(hwnd)) }) else { return "no root".into() };
@@ -1597,6 +1658,7 @@ impl UiaClient {
                         Req::PasswordRects => Resp::Rects(worker.password_rects()),
                         Req::ScrollPercent { hwnd } => Resp::Percent(worker.scroll_percent(hwnd)),
                         Req::DumpTree { hwnd } => Resp::Text(worker.dump_tree(hwnd)),
+                        Req::ProbeMenu { hwnd } => Resp::Text(worker.probe_menu(hwnd)),
                     };
                     let _ = reply.send(resp);
                 }
@@ -3121,6 +3183,12 @@ impl Core {
     }
     pub fn activate_window(&self, hwnd: isize) -> bool {
         activate_window(h_from(hwnd))
+    }
+    pub fn probe_menu(&self, hwnd: isize) -> String {
+        match self.uia.ask(Req::ProbeMenu { hwnd }, Duration::from_millis(2500)).ok() {
+            Some(Resp::Text(t)) => t,
+            _ => String::new(),
+        }
     }
     pub fn dump_tree(&self, hwnd: isize) -> String {
         match self.uia.ask(Req::DumpTree { hwnd }, Duration::from_millis(1800)).ok() {

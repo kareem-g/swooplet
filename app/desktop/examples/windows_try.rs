@@ -156,6 +156,7 @@ fn host_tests(out: &Path) -> usize {
     let menus = core.window_screen(note_hwnd).map(|s| s.menus).unwrap_or_default();
     if menus.is_empty() {
         println!("--- Notepad UIA tree ---\n{}", core.dump_tree(note_hwnd));
+        println!("--- Notepad menu probe ---\n{}", core.probe_menu(note_hwnd));
     }
     let menu = menus.iter().find(|m| {
         let l = m.to_lowercase();

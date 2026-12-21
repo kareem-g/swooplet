@@ -124,22 +124,31 @@ jobs:
           Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs", "$env:ProgramData\Microsoft\Windows\Start Menu\Programs" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'Calculator|Notepad|Edge|Explorer' } | Select-Object -ExpandProperty FullName
 
       - name: Real desktop test (host)
+        id: host
+        continue-on-error: true
         run: |
-          $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force out | Out-Null
           $try = "$PWD\app\target\release\examples\windows_try.exe"
-          & $try host "$PWD\out\host"
-          $code = $LASTEXITCODE
+          $code = 0
+          & $try host "$PWD\out\host"; if ($LASTEXITCODE) { $code = $LASTEXITCODE }
           Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process -Force
           exit $code
 
       - name: Real desktop test (Swooplet with the model)
+        id: app
+        continue-on-error: true
         run: |
-          $PSNativeCommandUseErrorActionPreference = $true
           $exe = (Get-Content "$PWD\installed-exe.txt").Trim()
           $try = "$PWD\app\target\release\examples\windows_try.exe"
-          & $try app $exe "$env:APPDATA\app.swooplet.desktop" "$PWD\out\app"
-          exit $LASTEXITCODE
+          $code = 0
+          & $try app $exe "$env:APPDATA\app.swooplet.desktop" "$PWD\out\app"; if ($LASTEXITCODE) { $code = $LASTEXITCODE }
+          exit $code
+
+      - name: Test results
+        if: always()
+        run: |
+          "host test: ${{ steps.host.outcome }}; app test: ${{ steps.app.outcome }}"
+          if ('${{ steps.host.outcome }}' -ne 'success' -or '${{ steps.app.outcome }}' -ne 'success') { exit 1 }
 
       - name: Screenshot of the runner desktop
         if: always()

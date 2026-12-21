@@ -4,22 +4,25 @@ import gc, hashlib, json, os, shutil, subprocess, sys, torch
 from pathlib import Path
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
-BASE, REV, NAME = "LiquidAI/LFM3-Omni-2B", "8a1db8d1217a2d50931d2b2e65038c9b362e2a83", "Swooplet-Omni-2B"
+BASE, REV, NAME = os.environ.get("BASE") or "LiquidAI/LFM3-Omni-2B", os.environ.get("REV", "8a1db8d1217a2d50931d2b2e65038c9b362e2a83") or None, os.environ.get("NAME") or "Swooplet-Omni-2B"
 lora, OUT, WORK = Path(sys.argv[1]), Path(sys.argv[2]), Path(os.environ.get("WORK", "/tmp/swooplet")); OUT.mkdir(parents=True, exist_ok=True); WORK.mkdir(parents=True, exist_ok=True); base, D, lc = WORK / "base", WORK / NAME, WORK / "llama.cpp"
-if not (base / "model.safetensors").exists():
+if not list(base.glob("model*.safetensors")):
     from huggingface_hub import snapshot_download
     snapshot_download(BASE, revision=REV, local_dir=base)
 sd = load_file(lora)
 with safe_open(lora, "pt") as f: k = float(f.metadata()["alpha_over_r"])
-names = {n[:-2] for n in sd}; top = str(base); done, new = set(), {}
-shutil.rmtree(D, ignore_errors=True); shutil.copytree(base, D, ignore=lambda d, fs: [f for f in fs if f in (".cache", ".git") or d == top and f in ("model.safetensors", "README.md", ".gitattributes")])      # the voice part has its own model.safetensors in a folder: that one stays
-with safe_open(base / "model.safetensors", "pt") as f:
-    for key in f.keys():
-        t = f.get_tensor(key); n = key.removesuffix(".weight")
-        if n in names: t = (t.float() + (sd[n + ".b"].float() @ sd[n + ".a"].float()) * k).to(torch.float16); assert torch.isfinite(t).all(), n; done.add(n)          # finer steps than the original bfloat16, so small changes are not rounded away
-        new[key] = t.contiguous()
-    meta = f.metadata()
-assert done == names, ("trained parts without a place in the file", sorted(names - done)[:5]); save_file(new, D / "model.safetensors", metadata=meta or {"format": "pt"}); print("merged", len(done), "layers into", D, flush=True); del new, sd; gc.collect()
+names = {n[:-2] for n in sd}; top = str(base); done = set(); files = sorted(f.name for f in base.glob("model*.safetensors"))          # bigger models come in several files
+shutil.rmtree(D, ignore_errors=True); shutil.copytree(base, D, ignore=lambda d, fs: [f for f in fs if f in (".cache", ".git") or d == top and f in (*files, "README.md", ".gitattributes")])      # the voice part has its own model.safetensors in a folder: that one stays
+for file in files:
+    new = {}
+    with safe_open(base / file, "pt") as f:
+        for key in f.keys():
+            t = f.get_tensor(key); n = key.removesuffix(".weight")
+            if n in names: t = (t.float() + (sd[n + ".b"].float() @ sd[n + ".a"].float()) * k).to(torch.float16); assert torch.isfinite(t).all(), n; done.add(n)          # finer steps than the original bfloat16, so small changes are not rounded away
+            new[key] = t.contiguous()
+        meta = f.metadata()
+    save_file(new, D / file, metadata=meta or {"format": "pt"}); del new; gc.collect()
+assert done == names, ("trained parts without a place in the file", sorted(names - done)[:5]); print("merged", len(done), "layers into", D, flush=True); del sd; gc.collect()
 def sh(c):
     p = subprocess.run(c, shell=True, capture_output=True, text=True, errors="replace")
     if p.returncode: raise RuntimeError((p.stdout + p.stderr)[-2500:])

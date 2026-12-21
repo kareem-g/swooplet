@@ -1,5 +1,7 @@
 # The all-in-one Swooplet: LFM3-Omni-2B (LiquidAI) taught to control a computer. Runs on Kaggle with both GPUs (see build_omni.py):
 #   SWOOPLET='{"TRAIN_MINUTES": 180}' torchrun --nproc_per_node 2 omni_train.py
+# One A100: add "BF16": true, "ACCUM": 16, "SAVE_MEMORY": false, "OUT": "folder that survives", "INPUT": "folder with the data" (see swooplet_A100.ipynb).
+# "RESUME": true goes on after a disconnect, from the newest save in OUT.
 # It learns from: screenshots (GroundCUA, AgentNet, Screen2AX), numbered lists of what is on the screen, and spoken commands (voice_make.py).
 # Only small add-on weights (LoRA) are trained; at the end they are added into the original file, so every name in it stays the same.
 import os, sys, json, math, random, re, time, hashlib, subprocess, shutil, io, gc, threading, collections, glob
@@ -12,7 +14,7 @@ HF, DATASET = "https://huggingface.co", "ServiceNow/GroundCUA"; BASE, REV = "Liq
 TRAIN_MINUTES, MAX_TOKENS, ACCUM = G.get("TRAIN_MINUTES", 30), 80 if SMOKE else G.get("MAX_TOKENS", 600), G.get("ACCUM", 8)        # picture size: 600 blocks of 32x32 = about 0.6 megapixels
 LR, LR_VISION, R, SEED = G.get("LR", 2e-4), G.get("LR_VISION", 1e-4), G.get("R", 32), 7; CLICKS = G.get("CLICKS", 12)
 SHARE = {"picture": 0.62, "list": 0.18, "voice": 0.15, "keep": 0.05, **G.get("SHARE", {})}
-WORK = Path(SMOKE) if SMOKE else Path("/tmp/swooplet"); OUT = WORK / "out" if SMOKE else Path("/kaggle/working/out")
+WORK = Path(SMOKE) if SMOKE else Path("/tmp/swooplet"); OUT = WORK / "out" if SMOKE else Path(G.get("OUT", "/kaggle/working/out")); HALF = "bfloat16" if G.get("BF16") else "float16"
 for d in (WORK, OUT): d.mkdir(parents=True, exist_ok=True)
 sys.path.insert(0, str(Path(__file__).parent))
 import numpy as np, requests, torch, torch.distributed as dist
@@ -144,7 +146,7 @@ def get_base():
 base = in_turn(get_base); processor = AutoProcessor.from_pretrained(base, trust_remote_code=True); tok = processor.tokenizer
 if SMOKE: model = AutoModelForMultimodalLM.from_config(AutoConfig.from_pretrained(base, trust_remote_code=True), trust_remote_code=True).float()
 else:
-    model, info = AutoModelForMultimodalLM.from_pretrained(base, dtype=torch.float16, trust_remote_code=True, use_kernels=False, output_loading_info=True)
+    model, info = AutoModelForMultimodalLM.from_pretrained(base, dtype=getattr(torch, HALF), trust_remote_code=True, use_kernels=False, output_loading_info=True)
     assert not [k for k in info["missing_keys"] if "lm_head" not in k] and not info["unexpected_keys"], info
 model.to(DEVICE).requires_grad_(False)
 class Lora(torch.nn.Module):                       # original layer + small trained part
@@ -162,9 +164,11 @@ for n, m in list(model.named_modules()):
     if TARGET.match(n) and isinstance(m, torch.nn.Linear): lora[n] = Lora(m, R, G.get("ALPHA", 32) / R); setattr(model.get_submodule(n.rsplit(".", 1)[0]), n.rsplit(".", 1)[1], lora[n])
 assert len(lora) > 10, "nothing to train"
 if WORLD > 1: [dist.broadcast(p.data, 0) for m in lora.values() for p in (m.a, m.b)]
-if G.get("START_FROM"):
+AGAIN = bool(G.get("RESUME")) and (OUT / "resume.pt").exists()
+if AGAIN or G.get("START_FROM"):
     from safetensors.torch import load_file
-    sd = load_file(find(G["START_FROM"])[0]); [(m.a.data.copy_(sd[n + ".a"]), m.b.data.copy_(sd[n + ".b"])) for n, m in lora.items()]; say("going on from", G["START_FROM"])
+    found = [OUT / "swooplet_lora.safetensors"] if AGAIN else find(G["START_FROM"]); assert found, "START_FROM was not found in INPUT"
+    sd = load_file(found[0]); [(m.a.data.copy_(sd[n + ".a"]), m.b.data.copy_(sd[n + ".b"])) for n, m in lora.items()]; say("going on from", found[0])
 if G.get("SAVE_MEMORY", True): model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 say(len(lora), "layers get a trained part,", round(sum(m.a.numel() + m.b.numel() for m in lora.values()) / 1e6, 1), "million numbers")
 ids = lambda s: tok(s, add_special_tokens=False)["input_ids"]
@@ -282,7 +286,7 @@ def sample(n):
     return x
 mac_order = sorted(mac)
 
-auto = lambda: torch.autocast(DEVICE, dtype=torch.float16, enabled=DEVICE == "cuda")
+auto = lambda: torch.autocast(DEVICE, dtype=getattr(torch, HALF), enabled=DEVICE == "cuda")
 PER_SCREEN = G.get("PER_SCREEN", 90)                 # about the number of answer tokens per screen, so every answer counts the same
 def loss_on(b):
     kind = b.pop("kind"); b = {k: v.to(DEVICE, non_blocking=True) for k, v in b.items()}; lab, c, g = b.pop("labels")[0, 1:], b.pop("center")[0, 1:], b.pop("sigma")[0, 1:]; m = lab != -100
@@ -351,11 +355,12 @@ if SHARE["keep"]: kept = collect(G.get("KEEP_MINUTES", 8)); say(len(kept), "answ
 
 # ---------- train ----------
 groups = [([p for n, m in lora.items() if ("language_model" in n) == lm for p in (m.a, m.b)], lr) for lm, lr in ((True, LR), (False, LR_VISION))]; params = [p for g, _ in groups for p in g]
-opt = torch.optim.AdamW([{"params": g, "lr": lr, "k": lr} for g, lr in groups if g], betas=(0.9, 0.98), weight_decay=0.01); scaler = torch.amp.GradScaler(DEVICE, init_scale=1024, enabled=DEVICE == "cuda")
+opt = torch.optim.AdamW([{"params": g, "lr": lr, "k": lr} for g, lr in groups if g], betas=(0.9, 0.98), weight_decay=0.01); scaler = torch.amp.GradScaler(DEVICE, init_scale=1024, enabled=DEVICE == "cuda" and HALF == "float16")          # bfloat16 needs no scaling
 def save():                                        # only the trained part, small enough to keep often
     if not MAIN: return
     from safetensors.torch import save_file
     save_file({f"{n}.{k}": getattr(m, k).detach().cpu().contiguous() for n, m in lora.items() for k in ("a", "b")}, OUT / "lora.tmp", metadata={"alpha_over_r": str(next(iter(lora.values())).k)}); os.replace(OUT / "lora.tmp", OUT / "swooplet_lora.safetensors")
+    torch.save({"opt": opt.state_dict(), "step": step, "next": nxt[0], "seconds": time.time() - t0}, OUT / "resume.tmp"); os.replace(OUT / "resume.tmp", OUT / "resume.pt")          # to go on after a disconnect
 pool, ready, nxt, stats, kinds = ThreadPoolExecutor(G.get("WORKERS", 3)), collections.deque(), [G.get("START_AT", 0) + RANK], collections.Counter(), collections.Counter()
 def safe(n):
     try: return sample(n)
@@ -374,7 +379,9 @@ def clock():                                       # both processes follow the f
     return v.tolist()
 if G.get("SCORE_FIRST"): say("BEFORE TRAINING", show(score(G["SCORE_FIRST"])))
 model.train(); step, run, t0, last_save, wait = 0, [], time.time(), time.time(), 0.0; budget, every, saves = TRAIN_MINUTES * 60, G.get("SAVE_MINUTES", 30) * 60, 0
-while not (SMOKE and step >= 3):
+if AGAIN: old = torch.load(OUT / "resume.pt", map_location="cpu"); opt.load_state_dict(old["opt"]); step, nxt[0] = old["step"], old["next"] + RANK; t0 -= old["seconds"]; say("resumed at step", step, "after", round(old["seconds"] / 60), "minutes")
+first, began = step, time.time()
+while not (SMOKE and step >= first + 3):
     now, since = clock()
     if now >= budget: break
     if since > every:                              # save often (quick), score now and then (takes minutes)
@@ -394,7 +401,7 @@ while not (SMOKE and step >= 3):
     if WORLD > 1: [w.wait() for w in [dist.all_reduce(p.grad.div_(WORLD), async_op=True) for p in params]]
     scaler.unscale_(opt); torch.nn.utils.clip_grad_norm_(params, 1.0); scaler.step(opt); scaler.update(); opt.zero_grad(set_to_none=True); step += 1
     if step % (10 if step < 60 else 50) == 0 or SMOKE:
-        el, n = time.time() - t0, step * ACCUM * WORLD; say(f"step {step} | {n} screens | loss {sum(run)/max(1,len(run)):.3f} | {el/60:.1f} min | {el/n:.2f}s per screen, {100*wait/el:.0f}% waiting for data | {torch.cuda.max_memory_allocated()/1e9 if DEVICE == 'cuda' else 0:.1f} GB | scale {scaler.get_scale():.0f} | {dict(kinds)} {dict(stats)}"); run = []
+        el, n = time.time() - began, (step - first) * ACCUM * WORLD; say(f"step {step} | {n} screens | loss {sum(run)/max(1,len(run)):.3f} | {(time.time() - t0)/60:.1f} min | {el/n:.2f}s per screen, {100*wait/el:.0f}% waiting for data | {torch.cuda.max_memory_allocated()/1e9 if DEVICE == 'cuda' else 0:.1f} GB | scale {scaler.get_scale():.0f} | {dict(kinds)} {dict(stats)}"); run = []
 pool.shutdown(wait=False, cancel_futures=True); bad = sum(int((~torch.isfinite(p)).sum()) for p in params); say("TRAINED", step, "steps |", step * ACCUM * WORLD, "screens | bad weights", bad); assert bad == 0
 save(); res = score(G.get("SCORE_PART", 1)); model.eval(); ASKS = ["make me a grocery list of milk, eggs, bread and two kilos of chicken", "write an email to my boss saying I'm sick today and can't come in", "write a to do list for moving to a new apartment"]
 if MAIN: res["writing"] = {q: free(q) for q in ASKS}; res["questions"] = {q: free(q, TESTS["GroundCUA held-out"][k][0]) for k, q in enumerate(TELL_TEST[:2])}

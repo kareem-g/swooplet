@@ -245,7 +245,7 @@ impl<'a> AppTest<'a> {
         if l.len() > n { l[n..].to_vec() } else { Vec::new() }
     }
     fn own_rects(&self) -> Vec<swooplet_brain::run::Rect> {
-        self.core.all_windows().into_iter().filter(|w| w.1 == self.app_pid).map(|w| w.3).collect()
+        self.core.all_windows().into_iter().filter(|w| w.1 == self.app_pid && !w.2.to_lowercase().contains("cursor")).map(|w| w.3).collect()
     }
     fn shot(&self, name: &str) -> String {
         match save_screenshot(&self.core, self.out, name, &self.own_rects()) {

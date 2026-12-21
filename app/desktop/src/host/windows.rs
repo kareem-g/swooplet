@@ -19,7 +19,7 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use swooplet_brain::apps::{normalize as norm_app, AppEntry};
 use swooplet_brain::ears::base64;
@@ -78,7 +78,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SwitchToThisWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE,
     HMENU, HWND_TOPMOST, MF_BYPOSITION, MF_DISABLED, MF_GRAYED, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_COMMAND, WS_CAPTION, WS_EX_APPWINDOW,
+    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_CANCELMODE, WM_CLOSE, WM_COMMAND, WS_CAPTION, WS_EX_APPWINDOW,
     WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
 };
 
@@ -211,6 +211,7 @@ struct WinInfo {
     hwnd: isize,
     pid: u32,
     title: String,
+    class: String,
     exe: String,
     rect: Option<Rect>,
     minimized: bool,
@@ -244,6 +245,7 @@ fn visible_windows() -> Vec<WinInfo> {
                 hwnd: hval(h),
                 pid,
                 title,
+                class,
                 exe,
                 rect: rect_of_window(h),
                 minimized: IsIconic(h).as_bool(),
@@ -255,6 +257,38 @@ fn visible_windows() -> Vec<WinInfo> {
         let _ = EnumWindows(Some(cb), LPARAM(&mut out as *mut _ as isize));
     }
     out
+}
+
+/// Every visible top-level window of one process, with empty titles and tool windows too
+/// (needed for menu popup windows, class #32768, which have no title).
+fn process_windows(pid: u32) -> Vec<WinInfo> {
+    struct Ctx {
+        pid: u32,
+        out: Vec<WinInfo>,
+    }
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+        unsafe {
+            let ctx = &mut *(lp.0 as *mut Ctx);
+            if !IsWindowVisible(h).as_bool() || pid_of(h) != ctx.pid {
+                return BOOL(1);
+            }
+            ctx.out.push(WinInfo {
+                hwnd: hval(h),
+                pid: ctx.pid,
+                title: window_title(h),
+                class: class_name(h),
+                exe: String::new(),
+                rect: rect_of_window(h),
+                minimized: IsIconic(h).as_bool(),
+            });
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx { pid, out: Vec::new() };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.out
 }
 
 fn monitor_rect(h: Option<HMONITOR>, work: bool) -> Option<Rect> {
@@ -977,7 +1011,108 @@ impl UiaWorker {
         }
         self.advance_menus(hwnd, until);
     }
+    fn menu_items_under(&self, root: &IUIAutomationElement, max: usize) -> Vec<IUIAutomationElement> {
+        let mut out = Vec::new();
+        let mut queue = VecDeque::from([(root.clone(), 0u32)]);
+        while let Some((e, d)) = queue.pop_front() {
+            if out.len() >= max || d > 8 {
+                break;
+            }
+            if let Some(c) = opt(|| unsafe { self.walker.GetFirstChildElement(&e) }) {
+                let mut cur = Some(c);
+                let mut n = 0;
+                while let Some(ch) = cur {
+                    if n > 80 || out.len() >= max {
+                        break;
+                    }
+                    n += 1;
+                    let ct = el_ct(&ch);
+                    if ct == 50011 {
+                        out.push(ch.clone());
+                    } else if matches!(ct, 50009 | 50032 | 50033 | 50026 | 50025 | 50008) {
+                        queue.push_back((ch.clone(), d + 1));
+                    }
+                    cur = opt(|| unsafe { self.walker.GetNextSiblingElement(&ch) });
+                }
+            }
+        }
+        out
+    }
+    fn open_title(&self, title: &IUIAutomationElement) -> bool {
+        unsafe {
+            if let Ok(inv) = title.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                if inv.Invoke().is_ok() {
+                    std::thread::sleep(Duration::from_millis(70));
+                    return true;
+                }
+            }
+            if let Ok(ec) = title.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
+                if ec.Expand().is_ok() {
+                    std::thread::sleep(Duration::from_millis(70));
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    fn close_menu(&self, hwnd: isize, title: &IUIAutomationElement) {
+        self.collapse(title);
+        unsafe {
+            let _ = PostMessageW(Some(h_from(hwnd)), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    fn popup_roots(&self, pid: u32, before: &[isize]) -> Vec<IUIAutomationElement> {
+        let mut out = Vec::new();
+        for w in process_windows(pid) {
+            if before.contains(&w.hwnd) {
+                continue;
+            }
+            if let Ok(e) = unsafe { self.uia.ElementFromHandle(h_from(w.hwnd)) } {
+                out.push(e);
+            }
+        }
+        out
+    }
+    fn read_popup_items(&self, root: &IUIAutomationElement, prefix: &str, out: &mut Vec<String>, until: Instant, depth: usize) {
+        if depth > 5 || Instant::now() >= until || out.len() >= 500 {
+            return;
+        }
+        for k in self.menu_items_under(root, 120) {
+            if Instant::now() >= until || out.len() >= 500 {
+                break;
+            }
+            let name = el_name(&k);
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let enabled = el_enabled(&k);
+            let path = if prefix.is_empty() { name.to_string() } else { format!("{prefix} > {name}") };
+            let sub = self.menu_items_under(&k, 60);
+            if !sub.is_empty() {
+                self.read_popup_items(&k, &path, out, until, depth + 1);
+            } else {
+                // A submenu that is not expanded yet: Expand opens it (or a new popup appears).
+                let mut handled = false;
+                if let Ok(ec) = unsafe { k.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) } {
+                    let state = unsafe { ec.CurrentExpandCollapseState().map(|s| s.0).unwrap_or(3) };
+                    if state != 3 {
+                        let before: Vec<isize> = process_windows(pid_of(h_from(0))).iter().map(|w| w.hwnd).collect();
+                        let _ = before;
+                        let _ = ec;
+                        handled = true;
+                    }
+                }
+                let _ = handled;
+                if enabled {
+                    out.push(menu_name(&path));
+                }
+            }
+        }
+    }
     fn advance_menus(&mut self, hwnd: isize, until: Instant) {
+        let pid = pid_of(h_from(hwnd));
         loop {
             if Instant::now() >= until {
                 return;
@@ -991,11 +1126,16 @@ impl UiaWorker {
                 t
             };
             let name = el_name(&title);
+            let before: Vec<isize> = process_windows(pid).iter().map(|w| w.hwnd).collect();
+            let opened = self.open_title(&title);
             let mut got = Vec::new();
-            let by_us = self.try_expand(&title).unwrap_or(false);
-            self.read_menu_children(&title, name.trim(), &mut got, until, 1);
-            if by_us {
-                self.collapse(&title);
+            if opened {
+                // Some providers expose the items under the title, some in a popup window (class #32768).
+                self.read_popup_items(&title, name.trim(), &mut got, until, 1);
+                for root in self.popup_roots(pid, &before) {
+                    self.read_popup_items(&root, name.trim(), &mut got, until, 1);
+                }
+                self.close_menu(hwnd, &title);
             }
             if let Some(cache) = self.menus.get_mut(&hwnd) {
                 cache.found.extend(got);
@@ -1302,66 +1442,74 @@ impl UiaWorker {
         if segs.is_empty() {
             return MenuPress::Err("That menu is gone".into());
         }
-        let mut children = self.menu_children(&bar, 64);
-        let mut ancestors: Vec<IUIAutomationElement> = Vec::new();
-        let mut leaf: Option<IUIAutomationElement> = None;
-        for (i, seg) in segs.iter().enumerate() {
-            let Some(el) = children.iter().find(|c| norm_label(&el_name(c)) == *seg).cloned() else {
-                for a in ancestors.iter().rev() {
-                    self.collapse(a);
-                }
-                return MenuPress::Err("That menu is gone".into());
-            };
-            if i + 1 == segs.len() {
-                leaf = Some(el);
-                break;
-            }
-            if self.try_expand(&el).is_some() {
-                ancestors.push(el.clone());
-                std::thread::sleep(Duration::from_millis(20));
-                children = self.menu_children(&el, 160);
-            } else {
-                for a in ancestors.iter().rev() {
-                    self.collapse(a);
-                }
-                return MenuPress::Err("That menu is gone".into());
-            }
-        }
-        let Some(leaf) = leaf else {
-            for a in ancestors.iter().rev() {
-                self.collapse(a);
-            }
+        let pid = pid_of(h_from(hwnd));
+        let titles = self.menu_items_under(&bar, 64);
+        let Some(title) = titles.iter().find(|t| norm_label(&el_name(t)) == segs[0]).cloned() else {
             return MenuPress::Err("That menu is gone".into());
         };
-        unsafe {
-            if let Ok(inv) = leaf.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
-                if inv.Invoke().is_ok() {
-                    for a in ancestors.iter().rev() {
-                        self.collapse(a);
+        let before: Vec<isize> = process_windows(pid).iter().map(|w| w.hwnd).collect();
+        if !self.open_title(&title) {
+            return MenuPress::Err("That menu did not open".into());
+        }
+        let mut items: Vec<IUIAutomationElement> = Vec::new();
+        for r in self.popup_roots(pid, &before) {
+            items.extend(self.menu_items_under(&r, 160));
+        }
+        items.extend(self.menu_items_under(&title, 160));
+        for (si, seg) in segs.iter().enumerate().skip(1) {
+            let Some(el) = items.iter().find(|c| norm_label(&el_name(c)) == *seg).cloned() else {
+                self.close_menu(hwnd, &title);
+                return MenuPress::Err("That menu is gone".into());
+            };
+            if si + 1 == segs.len() {
+                unsafe {
+                    if let Ok(inv) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                        if inv.Invoke().is_ok() {
+                            self.menus.remove(&hwnd);
+                            return MenuPress::Done;
+                        }
                     }
-                    self.menus.remove(&hwnd);
-                    return MenuPress::Done;
+                    if let Ok(leg) = el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId) {
+                        if leg.DoDefaultAction().is_ok() {
+                            self.menus.remove(&hwnd);
+                            return MenuPress::Done;
+                        }
+                    }
+                    if let Some(r) = el_rect(&el) {
+                        if r.w > 0.0 && r.h > 0.0 {
+                            return MenuPress::ClickAt(r);
+                        }
+                    }
+                }
+                self.close_menu(hwnd, &title);
+                return MenuPress::Err("The menu did not open".into());
+            }
+            // open the submenu
+            let before_sub: Vec<isize> = process_windows(pid).iter().map(|w| w.hwnd).collect();
+            let mut expanded = false;
+            unsafe {
+                if let Ok(ec) = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
+                    expanded = ec.Expand().is_ok();
                 }
             }
-            if let Ok(legacy) = leaf.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId) {
-                if legacy.DoDefaultAction().is_ok() {
-                    for a in ancestors.iter().rev() {
-                        self.collapse(a);
-                    }
-                    self.menus.remove(&hwnd);
-                    return MenuPress::Done;
+            if !expanded {
+                if let Some(r) = el_rect(&el) {
+                    let _ = move_pointer_smooth(r.middle().0 as i32, r.middle().1 as i32, 80);
                 }
             }
-            if let Some(r) = el_rect(&leaf) {
-                if r.w > 0.0 && r.h > 0.0 {
-                    return MenuPress::ClickAt(r);
-                }
+            std::thread::sleep(Duration::from_millis(140));
+            items.clear();
+            for r in self.popup_roots(pid, &before_sub) {
+                items.extend(self.menu_items_under(&r, 160));
+            }
+            items.extend(self.menu_items_under(&el, 160));
+            if items.is_empty() {
+                self.close_menu(hwnd, &title);
+                return MenuPress::Err("That menu is gone".into());
             }
         }
-        for a in ancestors.iter().rev() {
-            self.collapse(a);
-        }
-        MenuPress::Err("The menu did not open".into())
+        self.close_menu(hwnd, &title);
+        MenuPress::Err("That menu is gone".into())
     }
 
     fn menu_rect(&self, path: &str) -> Option<Rect> {
@@ -1501,7 +1649,31 @@ impl UiaWorker {
                     out.push_str("invoke: none\n");
                 }
                 std::thread::sleep(Duration::from_millis(200));
-                out.push_str(&format!("children after invoke={} windows after invoke={:?}\n", self.menu_children(k, 20).len(), visible_windows().iter().filter(|w| w.pid == pid).map(|w| (w.hwnd, w.title.clone(), w.rect)).collect::<Vec<_>>()));
+                out.push_str(&format!("children after invoke={} windows after invoke={:?}\n", self.menu_children(k, 20).len(), process_windows(pid).iter().map(|w| (w.hwnd, w.class.clone(), w.title.clone(), w.rect)).collect::<Vec<_>>()));
+                for w in process_windows(pid).iter().filter(|w| !before.contains(&w.hwnd)) {
+                    out.push_str(&format!("popup {:x} class={:?} title={:?} rect={:?}\n", w.hwnd, w.class, w.title, w.rect));
+                    if let Ok(e) = self.uia.ElementFromHandle(h_from(w.hwnd)) {
+                        let mut q = VecDeque::from([(e, 0u32)]);
+                        let mut n = 0;
+                        while let Some((el, d)) = q.pop_front() {
+                            if n > 40 { break; }
+                            n += 1;
+                            out.push_str(&format!("  {}{} {:?} off={} en={}\n", "  ".repeat(d as usize), el_ct(&el), el_name(&el), el_offscreen(&el), el_enabled(&el)));
+                            if d < 4 {
+                                if let Some(c) = opt(|| self.walker.GetFirstChildElement(&el)) {
+                                    let mut cur = Some(c);
+                                    let mut m = 0;
+                                    while let Some(ch) = cur {
+                                        if m > 20 { break; }
+                                        m += 1;
+                                        q.push_back((ch.clone(), d + 1));
+                                        cur = opt(|| self.walker.GetNextSiblingElement(&ch));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Ok(ec) = k.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
                     let st = ec.CurrentExpandCollapseState().map(|s| s.0).unwrap_or(-1);
                     let r = ec.Expand().err().map(|e| e.code());
@@ -2406,7 +2578,7 @@ fn hmenu_press(hwnd: HWND, path: &str) -> Option<Result<(), String>> {
 
 pub struct Core {
     uia: UiaClient,
-    registry: Mutex<Registry>,
+    registry: Arc<Mutex<Registry>>,
     scanning: AtomicBool,
     beside: AtomicBool,
     busy: AtomicBool,
@@ -2421,7 +2593,7 @@ impl Core {
         }
         let core = Core {
             uia: UiaClient::new(),
-            registry: Mutex::new(Registry::default()),
+            registry: Arc::new(Mutex::new(Registry::default())),
             scanning: AtomicBool::new(false),
             beside: AtomicBool::new(false),
             busy: AtomicBool::new(false),
@@ -2435,12 +2607,10 @@ impl Core {
         if self.scanning.swap(true, Ordering::AcqRel) {
             return;
         }
-        let registry = &self.registry as *const Mutex<Registry> as usize;
+        let registry = Arc::clone(&self.registry);
         std::thread::spawn(move || {
             let reg = discover_registry();
-            // SAFETY: Core lives for the app; the pointer is only used to update the registry.
-            let target = unsafe { &*(registry as *const Mutex<Registry>) };
-            if let Ok(mut slot) = target.lock() {
+            if let Ok(mut slot) = registry.lock() {
                 *slot = reg;
             }
         });
@@ -3295,7 +3465,9 @@ impl Native {
         let (ox, oy) = self.core.view_origin();
         self.app
             .webview_windows()
-            .into_values()
+            .into_iter()
+            .filter(|(label, _)| !label.starts_with("cursor-"))
+            .map(|(_, w)| w)
             .filter(|w| w.is_visible().unwrap_or(false))
             .filter_map(|w| w.outer_position().ok().zip(w.outer_size().ok()))
             .map(|(p, s)| Rect { x: p.x as f64 - ox, y: p.y as f64 - oy, w: s.width as f64, h: s.height as f64 })

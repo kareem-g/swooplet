@@ -4133,6 +4133,7 @@ dependencies = [
 name = "swooplet-linux"
 version = "0.2.4"
 dependencies = [
+ "async-io",
  "futures-util",
  "jpeg-encoder",
  "pipewire",

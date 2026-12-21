@@ -22,5 +22,7 @@ cheap preflight before a visual click and zoom mapping in
 adapter, visual preflight, coordinate transforms and zoom ideas. No NOCA
 source files are included.
 
+Parts of the Linux desktop backend follow NVIDIA NOCA, Apache-2.0, https://github.com/NVIDIA/NOCA.
+
 Other components keep their own licences, listed in the README
 "Thanks to" section and in LICENSE.md.

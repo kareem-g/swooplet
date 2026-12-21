@@ -1,7 +1,7 @@
 name: App
 on:
   push:
-    branches: [main]
+    branches: [main, task/10-linux]
     paths: ["app/**", ".github/workflows/app.yml"]
   workflow_dispatch:
 concurrency: { group: app, cancel-in-progress: true }
@@ -81,6 +81,7 @@ jobs:
         if: always()
         with: { name: linux-deb, path: app/target/release/bundle/deb/*.deb, if-no-files-found: ignore }
       - name: Release
+        if: github.ref == 'refs/heads/main'
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           deb=$(ls app/target/release/bundle/deb/*.deb) && dpkg-deb -I "$deb" && sha256sum "$deb"

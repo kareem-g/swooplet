@@ -185,13 +185,8 @@
       const accent = dark ? "#6cb2ff" : "#0a6cff";
 
       // target highlight / circle guide
-      if (s.guide) {
-        const r = s.guide.rect;
-        const gx = r.x - display.x, gy = r.y - display.y;
-        const pad = 8;
-        const w2 = Math.max(56, r.w + pad * 2), h2 = Math.max(56, r.h + pad * 2);
-        const cx = gx + r.w / 2, cy = gy + r.h / 2;
-        const pulse = reduced ? 0 : Math.sin(now / 280) * 2.5;
+      const box = s.guide && C.guideBox(s.guide.rect, display, reduced ? 0 : Math.sin(now / 280) * 2.5);
+      if (box) {
         ctx.save();
         ctx.globalAlpha = s.opacity;
         ctx.fillStyle = "rgba(108,178,255,0.10)";
@@ -199,12 +194,11 @@
         ctx.lineWidth = 2.5;
         if (s.guide.shape === "circle") {
           ctx.beginPath();
-          ctx.ellipse(cx, cy, w2 / 2 + pulse, h2 / 2 + pulse, 0, 0, Math.PI * 2);
-          ctx.fill(); ctx.stroke();
+          ctx.ellipse(box.x + box.w / 2, box.y + box.h / 2, box.w / 2, box.h / 2, 0, 0, Math.PI * 2);
         } else {
-          roundRect(ctx, cx - w2 / 2 - pulse / 2, cy - h2 / 2 - pulse / 2, w2 + pulse, h2 + pulse, Math.min(22, h2 / 2));
-          ctx.fill(); ctx.stroke();
+          roundRect(ctx, box.x, box.y, box.w, box.h, Math.min(22, box.h / 2));
         }
+        ctx.fill(); ctx.stroke();
         ctx.restore();
       }
 

@@ -84,6 +84,13 @@ impl Native {
     pub fn mouse(&self) -> (f64, f64) {
         self.linux.mouse()
     }
+    /// Where an act lands that names no spot: not told here yet.
+    pub fn place(&self, _: &Act) -> Option<Rect> {
+        None
+    }
+    pub fn window_rect(&self) -> Option<Rect> {
+        None
+    }
     pub fn screen(&self) -> Option<Screen> {
         self.linux.screen()
     }

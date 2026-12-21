@@ -1930,6 +1930,32 @@ impl Native {
     pub fn mouse(&self) -> (f64, f64) {
         pointer()
     }
+    /// The window that is worked in.
+    pub fn window_rect(&self) -> Option<Rect> {
+        self.front_window().ok()?.rect().filter(|r| r.w > 0.0 && r.h > 0.0)
+    }
+    /// Where an act lands that names no spot: what has the keyboard, the menu,
+    /// the button or the window; at least the mouse, so that something is seen.
+    pub fn place(&self, a: &Act) -> Option<Rect> {
+        let window = self.window_rect();
+        let own = || match a {
+            Act::Type(..) | Act::Key(..) => El::app(self.target()?.processIdentifier()).el("AXFocusedUIElement")?.rect().and_then(|r| crate::cursor::part_in(r, window?)),
+            // in full screen the menu bar is out of sight
+            Act::Menu(path) if self.full_screen() != Some(true) => self.menu_rect(path),
+            Act::Window(w) => match w.as_str() {
+                "close" => self.front_window().ok()?.el("AXCloseButton")?.rect(),
+                "minimize" => self.front_window().ok()?.el("AXMinimizeButton")?.rect(),
+                _ => None,
+            },
+            _ => None,
+        };
+        let there = own().filter(|r| r.w > 0.0 && r.h > 0.0);
+        // an app opens somewhere else than in the window in front
+        there.or(window.filter(|_| !matches!(a, Act::Open(_)))).or_else(|| {
+            let (x, y) = pointer();
+            Some(Rect { x, y, w: 0.0, h: 0.0 })
+        })
+    }
     /// The front app's menu items. They are kept for a while, as reading them
     /// is slow, but read again when the window changes (another page, full
     /// screen), and a reading that ran out of time goes on at the next look.

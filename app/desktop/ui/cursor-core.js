@@ -151,6 +151,21 @@ const CursorCore = (() => {
     };
   }
 
+  /**
+   * The lit frame round a target, in display-local points, or null when the
+   * target is not on this display. A small target gets air around it; a window
+   * that reaches the edges of the display keeps its frame inside them, or a
+   * full-screen window would be lit just out of sight.
+   */
+  function guideBox(r, d, pulse = 0) {
+    if (r.x + r.w < d.x || r.x > d.x + d.w || r.y + r.h < d.y || r.y > d.y + d.h) return null;
+    const pad = 8, inset = 4;
+    const w = Math.max(56, r.w + pad * 2) + pulse, h = Math.max(56, r.h + pad * 2) + pulse;
+    const cx = r.x - d.x + r.w / 2, cy = r.y - d.y + r.h / 2;
+    const x = Math.max(inset, cx - w / 2), y = Math.max(inset, cy - h / 2);
+    return { x, y, w: Math.max(0, Math.min(d.w - inset, cx + w / 2) - x), h: Math.max(0, Math.min(d.h - inset, cy + h / 2) - y) };
+  }
+
   // ---------- dynamic label: no built-in word/language table ----------
 
   /**
@@ -211,6 +226,24 @@ const CursorCore = (() => {
       return true;
     }
 
+    /** Lights the target's frame, when the host knows it. A window that moves takes its frame along. */
+    function light(e, nowMs, ms) {
+      if (!e.rect || !(e.rect.w > 0 || e.rect.h > 0)) return;
+      const from = e.kind === "window" && guide && guide.kind === "window" && !reduced ? guideNow(nowMs).rect : null;
+      guide = { shape: "highlight", kind: e.kind, rect: e.rect, from, startMs: nowMs, untilMs: nowMs + ms };
+    }
+    /** A ring where the act lands, when the pointer arrives there. */
+    function ring(e, nowMs, kind) {
+      ripples.push({ x: e.x, y: e.y, startMs: nowMs + (seg ? seg.ms : 0), kind });
+    }
+    function guideNow(nowMs) {
+      if (!guide || !guide.from) return guide;
+      const t = clamp((nowMs - guide.startMs) / DESIGN.moveMaxMs, 0, 1), k = easeInOutCubic(t);
+      const mix = (a, b) => a + (b - a) * k;
+      const a = guide.from, b = guide.rect;
+      return { ...guide, rect: { x: mix(a.x, b.x), y: mix(a.y, b.y), w: mix(a.w, b.w), h: mix(a.h, b.h) } };
+    }
+
     function goTo(x, y, nowMs) {
       const to = { x, y };
       if (!pos) { pos = to; seg = null; return; } // first appearance: no swoop from nowhere
@@ -239,6 +272,8 @@ const CursorCore = (() => {
         case "window":
           if (hasPoint) { goTo(e.x, e.y, nowMs); state = seg ? "moving" : "acting"; }
           else state = "acting";
+          light(e, nowMs, DESIGN.guideHoldMs + 400);
+          if (hasPoint && (e.kind === "menu" || e.kind === "set")) ring(e, nowMs, "click");
           break;
         case "guide":
         case "circle":
@@ -289,6 +324,10 @@ const CursorCore = (() => {
         case "key":
           if (hasPoint) goTo(e.x, e.y, nowMs);
           state = "typing";
+          if (e.kind === "key") {
+            light(e, nowMs, DESIGN.guideHoldMs);
+            if (hasPoint) ring(e, nowMs, "key");
+          }
           break;
         case "scroll":
           if (hasPoint) goTo(e.x, e.y, nowMs);
@@ -352,7 +391,7 @@ const CursorCore = (() => {
           return { x: r.x, y: r.y, kind: r.kind, t, radius: DESIGN.rippleFrom + (DESIGN.rippleTo - DESIGN.rippleFrom) * easeInOutCubic(t), alpha: (1 - t) * 0.55, started: nowMs >= r.startMs };
         }).filter((r) => r.started),
         trail: trail.map((t) => ({ x: t.x, y: t.y, alpha: 1 - (nowMs - t.t) / DESIGN.trailMs })),
-        guide,
+        guide: guideNow(nowMs),
         awake,
       };
     }
@@ -360,7 +399,7 @@ const CursorCore = (() => {
     return { event, tick, get state() { return state; } };
   }
 
-  return { DESIGN, clamp, easeInOutCubic, moveDuration, segment, displayForPoint, toLocal, visibleIn, normalizedForChosen, aspectFitRect, pointInAspectFit, labelPlacement, labelFor, createCursor };
+  return { DESIGN, clamp, easeInOutCubic, moveDuration, segment, displayForPoint, toLocal, visibleIn, normalizedForChosen, aspectFitRect, pointInAspectFit, labelPlacement, guideBox, labelFor, createCursor };
 })();
 
 if (typeof module !== "undefined" && module.exports) module.exports = CursorCore;

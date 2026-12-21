@@ -26,6 +26,8 @@ pub fn seen() -> Seen {
     Seen
 }
 use serde_json::json;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use swooplet_brain::run::{Act, Host, Mark, Rect, Spot};
 use swooplet_brain::words::{Platform, Screen};
 use tauri::{AppHandle, Emitter, Manager};
@@ -44,9 +46,8 @@ pub fn glimpse_live(r: Rect, masks: &[Rect]) -> Option<String> {
     #[cfg(not(target_os = "linux"))]
     return Some((r, masks)).and(None);
 }
+static SEQ: AtomicU64 = AtomicU64::new(0);
 fn next_seq() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     SEQ.fetch_add(1, Ordering::SeqCst) + 1
 }
 pub struct Computer {
@@ -59,10 +60,12 @@ pub struct Computer {
     /// pointer position just after our last action: if it moves away from
     /// this without us acting, the person took over (OpenSkydive takeover).
     own_cursor: std::cell::Cell<Option<(f64, f64)>>,
+    /// when the agent cursor last marked something
+    marked: std::cell::Cell<Option<Instant>>,
 }
 impl Computer {
     pub fn new(app: AppHandle) -> Self {
-        Computer { native: native::Native::new(app.clone()), app, seen: Default::default(), lang: Default::default(), own_cursor: Default::default() }
+        Computer { native: native::Native::new(app.clone()), app, seen: Default::default(), lang: Default::default(), own_cursor: Default::default(), marked: Default::default() }
     }
     /// Remembers the app in front, just before the popup opens.
     pub fn note(&self) {
@@ -75,6 +78,22 @@ impl Computer {
         return self.native.behind(r);
         #[cfg(not(target_os = "linux"))]
         return Some(r).and(None);
+    }
+    /// Pages count in points; X11 and Windows in dots.
+    fn dots(&self) -> f64 {
+        if cfg!(target_os = "macos") { 1.0 } else { self.app.primary_monitor().ok().flatten().map_or(1.0, |m| m.scale_factor()) }
+    }
+    /// Shows an event of the running command.
+    fn mark(&self, mut e: crate::cursor::CursorEvent) {
+        let set = self.app.state::<crate::App>().set();
+        let lang = self.lang.borrow().clone();
+        // Language is supplied by the harness or the person's settings,
+        // never guessed from the command's script/words.
+        e.lang = if lang.is_empty() { set.language.clone() } else { lang };
+        e.background = set.background;
+        e.ghost_enabled = set.agent_cursor_ghost;
+        crate::cursor_event(&self.app, &e);
+        self.marked.set(Some(Instant::now()));
     }
     fn paper(&self) -> Option<tauri::WebviewWindow> {
         let w = self.app.get_webview_window("draw")?;
@@ -96,34 +115,34 @@ impl Host for Computer {
     }
     fn act(&self, a: &Act) -> Result<(), String> {
         // the glass cursor swoops to where this will land, as it lands
-        {
-            let seq = next_seq();
-            let k = if cfg!(target_os = "macos") { 1.0 } else { self.app.primary_monitor().ok().flatten().map_or(1.0, |m| m.scale_factor()) };
+        let shown = self.app.state::<crate::App>().set().agent_cursor;
+        let k = if shown { self.dots() } else { 1.0 };
+        let points = |r: Rect| Rect { x: r.x / k, y: r.y / k, w: r.w / k, h: r.h / k };
+        if shown {
             let resolve = |spot: &Spot| -> Option<((f64, f64), Option<Rect>)> {
-                let r = match spot {
+                let r = points(match spot {
                     Spot::At(x, y) => Rect { x: *x, y: *y, w: 0.0, h: 0.0 },
                     Spot::Row(r) if r.role == "menu" => self.native.menu_rect(&r.name)?,
                     Spot::Row(r) => self.native.rect(r.id)?,
-                };
-                let r = Rect { x: r.x / k, y: r.y / k, w: r.w / k, h: r.h / k };
-                Some(((r.x + r.w / 2.0, r.y + r.h / 2.0), Some(r)))
+                });
+                Some((r.middle(), Some(r)))
             };
-            if let Some(mut e) = crate::cursor::for_act(a, seq, resolve) {
-                let set = self.app.state::<crate::App>().set();
-                let lang = self.lang.borrow().clone();
-                // Language is supplied by the harness or the person's settings,
-                // never guessed from the command's script/words.
-                e.lang = if lang.is_empty() { set.language.clone() } else { lang };
-                e.background = set.background;
+            #[allow(unused_mut)]
+            if let Some(mut e) = crate::cursor::for_act(a, next_seq(), resolve, |a| self.native.place(a).map(points)) {
                 #[cfg(target_os = "macos")]
                 if let Some(name) = matches!(a, Act::Open(_)).then(|| self.native.app_name(&e.name)).flatten() {
                     e.name = name; // not its id
                 }
-                e.ghost_enabled = set.agent_cursor_ghost;
-                crate::cursor_event(&self.app, &e);
+                self.mark(e);
             }
         }
         let r = self.native.act(a);
+        if shown && r.is_ok() {
+            // and a window is marked again where it went
+            if let Some(e) = crate::cursor::after_act(a, next_seq(), || self.native.window_rect().map(points)) {
+                self.mark(e);
+            }
+        }
         self.own_cursor.set(Some(self.native.mouse()));
         r
     }
@@ -165,7 +184,14 @@ impl Host for Computer {
         self.own_cursor.set(Some(self.native.mouse()));
     }
     fn end(&self) {
-        crate::cursor_event(&self.app, &crate::cursor::CursorEvent::new("hide", next_seq()));
+        // The last mark is seen before it goes. A mark that comes meanwhile stays.
+        let (app, last, wait) = (self.app.clone(), SEQ.load(Ordering::SeqCst), crate::cursor::stays(self.marked.take().map(|t| t.elapsed())));
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            if SEQ.compare_exchange(last, last + 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                crate::cursor_event(&app, &crate::cursor::CursorEvent::new("hide", last + 1));
+            }
+        });
         self.native.end();
     }
     fn draw(&self, marks: &[Mark]) {
@@ -194,6 +220,7 @@ impl Host for Computer {
                 e.rect = Some(Rect { x: r.x / k, y: r.y / k, w: r.w / k, h: r.h / k });
                 e.name = m.label.clone();
                 crate::cursor_event(&self.app, &e);
+                self.marked.set(Some(Instant::now()));
             }
         }
         let Some(w) = self.paper() else { return };

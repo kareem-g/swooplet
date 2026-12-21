@@ -15,6 +15,7 @@
 //! overlay simply never receives act events yet — guide/phone events work).
 
 use serde_json::{json, Value};
+use std::time::Duration;
 use swooplet_brain::run::{Act, Rect, Spot};
 use swooplet_brain::words::How;
 
@@ -38,6 +39,12 @@ pub struct CursorEvent {
 impl CursorEvent {
     pub fn new(kind: &'static str, seq: u64) -> Self {
         CursorEvent { kind, at: None, rect: None, name: String::new(), label: String::new(), lang: String::new(), background: false, ghost_enabled: true, seq }
+    }
+
+    /// On this frame: the pointer in its middle, and its edges lit when it has a size.
+    fn put(&mut self, r: Rect) {
+        self.at = Some(r.middle());
+        self.rect = (r.w > 0.0 && r.h > 0.0).then_some(r);
     }
 
     /// Wire shape for the overlay windows. The renderer shows `label` when the
@@ -95,7 +102,9 @@ impl CursorEvent {
 /// the desktop host resolves Row spots through its native rect/menu_rect,
 /// exactly as `Computer::draw` already does for marks. Typing and keys get
 /// no name — the label must never carry typed text (it may be a password).
-pub fn for_act(a: &Act, seq: u64, resolve: impl Fn(&Spot) -> Option<((f64, f64), Option<Rect>)>) -> Option<CursorEvent> {
+/// `place` answers for the acts that name no spot (keys, menus, windows...):
+/// the frame of what they land on, as far as the host can tell.
+pub fn for_act(a: &Act, seq: u64, resolve: impl Fn(&Spot) -> Option<((f64, f64), Option<Rect>)>, place: impl Fn(&Act) -> Option<Rect>) -> Option<CursorEvent> {
     let mut e = match a {
         Act::Click(How::Double, s) => spot_event("double", s, &resolve),
         Act::Click(How::Right, s) => spot_event("right", s, &resolve),
@@ -129,8 +138,45 @@ pub fn for_act(a: &Act, seq: u64, resolve: impl Fn(&Spot) -> Option<((f64, f64),
         Act::Window(_) => Some(CursorEvent::new("window", seq)),
         Act::Move(s) => spot_event("move", s, &resolve),
     }?;
+    if e.at.is_none() && e.kind != "dragStart" {
+        if let Some(r) = place(a) {
+            e.put(r);
+        }
+    }
     e.seq = seq;
     Some(e)
+}
+
+/// After an act that moves, resizes or opens a window: the window where it is
+/// now. None for the acts that leave no window of their own to show.
+pub fn after_act(a: &Act, seq: u64, window: impl Fn() -> Option<Rect>) -> Option<CursorEvent> {
+    match a {
+        Act::Open(_) => {}
+        // the window is gone; the one behind it did nothing
+        Act::Window(w) if matches!(w.as_str(), "close" | "minimize") => return None,
+        Act::Window(_) => {}
+        _ => return None,
+    }
+    let mut e = CursorEvent::new("window", seq);
+    e.put(window()?);
+    Some(e)
+}
+
+/// The part of `r` that lies in `window`. A web page says it is as high as all
+/// that can be scrolled, so its own middle is often far off the screen.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn part_in(r: Rect, window: Rect) -> Option<Rect> {
+    let (x, y) = (r.x.max(window.x), r.y.max(window.y));
+    let (w, h) = ((r.x + r.w).min(window.x + window.w) - x, (r.y + r.h).min(window.y + window.h) - y);
+    (w > 0.0 && h > 0.0).then_some(Rect { x, y, w, h })
+}
+
+/// Long enough to glide there and to be seen.
+const SEEN: Duration = Duration::from_millis(1500);
+/// How much longer the last mark stays when the task is over. A task of one
+/// key press ends within milliseconds: hidden at once, its mark was never seen.
+pub fn stays(since_last_mark: Option<Duration>) -> Duration {
+    since_last_mark.map_or(Duration::ZERO, |t| SEEN.saturating_sub(t))
 }
 
 /// Human-readable key/shortcut label for the cursor chip. Keeps the
@@ -193,10 +239,89 @@ mod tests {
         move |_| Some(((x, y), None))
     }
 
+    fn nowhere(_: &Act) -> Option<Rect> {
+        None
+    }
+    fn lost(_: &Spot) -> Option<((f64, f64), Option<Rect>)> {
+        None
+    }
+    const FRAME: Rect = Rect { x: 100.0, y: 50.0, w: 800.0, h: 600.0 };
+
+    #[test]
+    fn acts_without_a_spot_show_where_they_land() {
+        let acts = [
+            (Act::Key("space".into(), 1), "key", "Space"),
+            (Act::Type("hunter2".into(), false), "type", ""),
+            (Act::Menu("View > Zoom In".into()), "menu", "Zoom In"),
+            (Act::Window("left".into()), "window", ""),
+            (Act::Window("screen".into()), "window", ""),
+            (Act::Window("unscreen".into()), "window", ""),
+            (Act::Scroll("down".into(), 2), "scroll", ""),
+            (Act::Open("Notes".into()), "open", "Notes"),
+        ];
+        for (a, kind, name) in acts {
+            let e = for_act(&a, 4, lost, |asked| {
+                assert_eq!(*asked, a);
+                Some(FRAME)
+            }).unwrap();
+            assert_eq!((e.kind, e.name.as_str(), e.seq), (kind, name, 4));
+            assert_eq!(e.at, Some((500.0, 350.0)), "{kind}");
+            assert_eq!(e.json()["rect"]["w"], 800.0, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_pressed_control_is_marked_at_its_own_frame() {
+        // "Skip this ad" is pressed through accessibility; the mouse never goes there
+        let row = Row { id: 1, role: "button", name: "Skip".into(), value: String::new(), same: 0 };
+        let own = Rect { x: 700.0, y: 500.0, w: 80.0, h: 30.0 };
+        let e = for_act(&Act::Click(How::Click, Spot::Row(row)), 1, |_| Some((own.middle(), Some(own))), |_| Some(FRAME)).unwrap();
+        assert_eq!(e.at, Some((740.0, 515.0)));
+        assert_eq!(e.json()["rect"]["x"], 700.0);
+    }
+
+    #[test]
+    fn a_place_without_a_size_has_no_frame() {
+        let e = for_act(&Act::Open("Notes".into()), 1, lost, |_| Some(Rect { x: 9.0, y: 8.0, w: 0.0, h: 0.0 })).unwrap();
+        assert_eq!(e.at, Some((9.0, 8.0)));
+        assert!(e.json().get("rect").is_none());
+        // and nowhere at all is still an event: its key is shown where the pointer was
+        let e = for_act(&Act::Key("space".into(), 1), 1, lost, nowhere).unwrap();
+        assert!(e.at.is_none() && e.rect.is_none());
+    }
+
+    #[test]
+    fn a_moved_window_is_marked_where_it_went() {
+        for w in ["left", "right", "full", "screen", "unscreen", "next"] {
+            let e = after_act(&Act::Window(w.into()), 5, || Some(FRAME)).unwrap();
+            assert_eq!((e.kind, e.at, e.seq), ("window", Some((500.0, 350.0)), 5));
+        }
+        assert!(after_act(&Act::Open("Notes".into()), 5, || Some(FRAME)).is_some());
+        assert!(after_act(&Act::Open("Notes".into()), 5, || None).is_none());
+        for a in [Act::Window("close".into()), Act::Window("minimize".into()), Act::Key("space".into(), 1)] {
+            assert!(after_act(&a, 5, || panic!("not asked")).is_none());
+        }
+    }
+
+    #[test]
+    fn a_long_page_is_marked_in_its_window() {
+        let page = Rect { x: 100.0, y: -2000.0, w: 800.0, h: 9000.0 };
+        let r = part_in(page, FRAME).unwrap();
+        assert_eq!((r.x, r.y, r.w, r.h), (100.0, 50.0, 800.0, 600.0));
+        assert!(part_in(Rect { x: 0.0, y: 900.0, w: 10.0, h: 10.0 }, FRAME).is_none());
+    }
+
+    #[test]
+    fn the_last_mark_stays_long_enough_to_be_seen() {
+        assert_eq!(stays(Some(Duration::from_millis(5))), Duration::from_millis(1495));
+        assert_eq!(stays(Some(Duration::from_secs(4))), Duration::ZERO);
+        assert_eq!(stays(None), Duration::ZERO);
+    }
+
     #[test]
     fn click_on_main_display_keeps_global_coords() {
         // main at 1920,0: the event must carry 2720, not 800
-        let e = for_act(&Act::Click(How::Click, Spot::At(2720.0, 400.0)), 7, at(2720.0, 400.0)).unwrap();
+        let e = for_act(&Act::Click(How::Click, Spot::At(2720.0, 400.0)), 7, at(2720.0, 400.0), nowhere).unwrap();
         let v = e.json();
         assert_eq!(v["kind"], "click");
         assert_eq!(v["x"], 2720.0);
@@ -227,7 +352,7 @@ mod tests {
 
     #[test]
     fn typing_never_carries_the_text() {
-        let e = for_act(&Act::Type("hunter2".into(), false), 1, at(0.0, 0.0)).unwrap();
+        let e = for_act(&Act::Type("hunter2".into(), false), 1, at(0.0, 0.0), nowhere).unwrap();
         assert_eq!(e.kind, "type");
         assert!(e.name.is_empty());
         assert!(!e.json().to_string().contains("hunter2"));
@@ -236,7 +361,7 @@ mod tests {
     #[test]
     fn row_name_and_explicit_label() {
         let row = Row { id: 3, role: "button", name: "حفظ".into(), value: String::new(), same: 0 };
-        let e = for_act(&Act::Click(How::Click, Spot::Row(row)), 1, at(10.0, 10.0)).unwrap();
+        let e = for_act(&Act::Click(How::Click, Spot::Row(row)), 1, at(10.0, 10.0), nowhere).unwrap();
         assert_eq!(e.name, "حفظ");
         let mut e = CursorEvent::new("click", 2);
         e.label = "dynamic label".into();

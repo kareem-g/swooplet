@@ -308,37 +308,85 @@ impl Model {
     }
 }
 
+/// Reads one CRLF line from a socket with a short read timeout, checking for a stop meanwhile.
+/// A blocking read on Windows is not woken by shutdown() from another thread, so we poll.
+fn read_line_poll(from: &mut BufReader<TcpStream>, stop: Option<&Stopper>, job: u64, wait: Duration) -> std::io::Result<Option<String>> {
+    let mut out: Vec<u8> = Vec::new();
+    let started = Instant::now();
+    loop {
+        if let Some(s) = stop {
+            if s.job() != job {
+                return Err(Error::new(std::io::ErrorKind::ConnectionAborted, "stopped"));
+            }
+        }
+        match from.fill_buf() {
+            Ok([]) => {
+                return if out.is_empty() { Ok(None) } else { Ok(Some(String::from_utf8_lossy(&out).into_owned())) };
+            }
+            Ok(buf) => {
+                if let Some(i) = buf.iter().position(|&b| b == b'\n') {
+                    out.extend_from_slice(&buf[..=i]);
+                    from.consume(i + 1);
+                    return Ok(Some(String::from_utf8_lossy(&out).into_owned()));
+                }
+                let len = buf.len();
+                out.extend_from_slice(buf);
+                from.consume(len);
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                if started.elapsed() > wait {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// The body of an answer, with or without "chunked" pieces.
 struct Body {
     from: BufReader<TcpStream>,
     chunked: bool,
     left: Option<usize>,
     finished: bool,
+    stop: Option<Stopper>,
+    job: u64,
+    wait: Duration,
+    idle: Instant,
+}
+impl Body {
+    fn stopped(&self) -> bool {
+        self.stop.as_ref().is_some_and(|s| s.job() != self.job)
+    }
+    fn read_line(&mut self) -> std::io::Result<Option<String>> {
+        read_line_poll(&mut self.from, self.stop.as_ref(), self.job, self.wait)
+    }
 }
 impl Read for Body {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         if self.finished || out.is_empty() {
             return Ok(0);
         }
+        if self.stopped() {
+            return Err(Error::new(std::io::ErrorKind::ConnectionAborted, "stopped"));
+        }
         if self.chunked && self.left.unwrap_or(0) == 0 {
             if self.left.is_some() {
-                let mut crlf = String::new();
-                if self.from.read_line(&mut crlf)? == 0 {
+                if self.read_line()?.is_none() {
                     return Err(Error::new(std::io::ErrorKind::UnexpectedEof, "the model stopped answering"));
                 }
             }
             loop {
-                let mut l = String::new();
-                if self.from.read_line(&mut l)? == 0 {
+                let Some(l) = self.read_line()? else {
                     return Err(Error::new(std::io::ErrorKind::UnexpectedEof, "the model stopped answering"));
-                }
+                };
                 let n = usize::from_str_radix(l.trim().split(';').next().unwrap_or(""), 16).map_err(|_| Error::other("the model stopped answering"))?;
                 if n == 0 {
                     loop {
-                        let mut trailer = String::new();
-                        let got = self.from.read_line(&mut trailer)?;
-                        if got == 0 || trailer.trim().is_empty() {
-                            break;
+                        match self.read_line()? {
+                            None => break,
+                            Some(trailer) if trailer.trim().is_empty() => break,
+                            Some(_) => {}
                         }
                     }
                     self.chunked = false;
@@ -357,7 +405,20 @@ impl Read for Body {
             }
             return Ok(0);
         }
-        let n = self.from.read(&mut out[..most])?;
+        let n = loop {
+            if self.stopped() {
+                return Err(Error::new(std::io::ErrorKind::ConnectionAborted, "stopped"));
+            }
+            match self.from.read(&mut out[..most]) {
+                Ok(n) => break n,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    if self.idle.elapsed() > self.wait {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        };
         if n == 0 {
             if self.chunked || self.left.is_some() {
                 return Err(Error::new(std::io::ErrorKind::UnexpectedEof, "the model stopped answering"));
@@ -365,6 +426,7 @@ impl Read for Body {
             self.finished = true;
             return Ok(0);
         }
+        self.idle = Instant::now();
         if let Some(left) = &mut self.left {
             *left -= n;
             if *left == 0 && !self.chunked {
@@ -454,7 +516,9 @@ impl Model {
     fn exchange(&self, mut s: TcpStream, pooled: bool, method: &str, path: &str, body: &str, stop: Option<&Stopper>, wait: u64, started: Instant) -> Result<Reply, ExchangeError> {
         let away = |e: Error| ExchangeError { message: format!("The model is not answering ({e})"), retryable: pooled };
         s.set_nodelay(true).ok();
-        s.set_read_timeout(Some(Duration::from_secs(wait))).ok();
+        // A short poll interval; the full wait is enforced by read_line_poll and Body.
+        s.set_read_timeout(Some(Duration::from_millis(150))).ok();
+        let job = stop.map(Stopper::job).unwrap_or(0);
         if let Some(stop) = stop {
             *stop.0.line.lock().unwrap_or_else(|e| e.into_inner()) = s.try_clone().ok();
             // its stopper is new, so any other number means that it was broken off before it was asked
@@ -467,22 +531,18 @@ impl Model {
             return Err(away(e));
         }
         let mut from = BufReader::new(s);
-        let mut status = String::new();
-        match from.read_line(&mut status) {
-            Ok(0) => return Err(ExchangeError { message: "The model is not answering (connection closed)".into(), retryable: pooled }),
-            Ok(_) => {}
+        let header_wait = Duration::from_secs(wait);
+        let status = match read_line_poll(&mut from, stop, job, header_wait) {
+            Ok(Some(l)) if !l.trim().is_empty() => l,
+            Ok(_) => return Err(ExchangeError { message: "The model is not answering (connection closed)".into(), retryable: pooled }),
             Err(e) => return Err(away(e)),
-        }
-        if status.trim().is_empty() {
-            return Err(ExchangeError { message: "The model is not answering (connection closed)".into(), retryable: pooled });
-        }
+        };
         let (mut chunked, mut left, mut close, mut keep_alive_header) = (false, None, false, false);
         loop {
-            let mut l = String::new();
-            match from.read_line(&mut l) {
-                Ok(0) => break,
-                Ok(_) if l.trim().is_empty() => break,
-                Ok(_) => {
+            match read_line_poll(&mut from, stop, job, header_wait) {
+                Ok(None) => break,
+                Ok(Some(l)) if l.trim().is_empty() => break,
+                Ok(Some(l)) => {
                     let lower = l.to_lowercase();
                     chunked |= lower.starts_with("transfer-encoding:") && lower.contains("chunked");
                     if let Some(value) = lower.strip_prefix("connection:") {
@@ -500,7 +560,16 @@ impl Model {
         let version = status.split_whitespace().next().unwrap_or("");
         let keep_alive = if version.eq_ignore_ascii_case("HTTP/1.1") { !close } else { keep_alive_header && !close };
         let status_ok = status.split_whitespace().nth(1) == Some("200");
-        let mut body_reader = Body { from, chunked, left: if chunked { None } else { left }, finished: !chunked && left == Some(0) };
+        let mut body_reader = Body {
+            from,
+            chunked,
+            left: if chunked { None } else { left },
+            finished: !chunked && left == Some(0),
+            stop: stop.cloned(),
+            job,
+            wait: Duration::from_secs(wait),
+            idle: Instant::now(),
+        };
         if !status_ok {
             let mut t = String::new();
             let _ = body_reader.read_to_string(&mut t);
